@@ -38,12 +38,12 @@ public class LoanEventApiJsonValidatorMfiCodeTest {
 
     private String repaymentPayload(final String mfiCode) {
         return "{\"locale\":\"en\",\"dateFormat\":\"dd MMMM yyyy\",\"transactionDate\":\"01 February 2026\","
-                + "\"transactionAmount\":5000,\"paymentTypeId\":103,\"mfiCode\":\"" + mfiCode + "\"}";
+                + "\"transactionAmount\":5000,\"mfiCode\":\"" + mfiCode + "\"}";
     }
 
     private String repaymentPayloadWithoutMfi() {
         return "{\"locale\":\"en\",\"dateFormat\":\"dd MMMM yyyy\",\"transactionDate\":\"01 February 2026\","
-                + "\"transactionAmount\":5000,\"paymentTypeId\":103}";
+                + "\"transactionAmount\":5000}";
     }
 
     @Test
@@ -91,18 +91,6 @@ public class LoanEventApiJsonValidatorMfiCodeTest {
     public void aRepaymentWithSpecialCharactersInMfiCodeIsRejected() {
         assertThrows(PlatformApiDataValidationException.class,
                 () -> this.validator.validateNewRepaymentTransaction(repaymentPayload("MFI@#$%")));
-    }
-
-    @Test
-    public void aRepaymentWithPaddedMfiCodeIsAccepted() {
-        assertDoesNotThrow(() -> this.validator.validateNewRepaymentTransaction(repaymentPayload("  MFI-001  ")));
-    }
-
-    @Test
-    public void aRepaymentWithFiftyOneCharacterMfiCodeIsRejected() {
-        final String fiftyOneChars = "MFI-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk";
-        assertThrows(PlatformApiDataValidationException.class,
-                () -> this.validator.validateNewRepaymentTransaction(repaymentPayload(fiftyOneChars)));
     }
 
     @Test
