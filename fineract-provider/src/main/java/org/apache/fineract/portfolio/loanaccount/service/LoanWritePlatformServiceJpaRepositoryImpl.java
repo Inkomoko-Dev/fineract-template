@@ -1102,14 +1102,17 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             settlementReversed = true;
         }
 
-        if (!settlementReversed && !wasClosed) {
+        // A closed loan with no settlement transfer to reverse has not been reopened. Rebuilding it here would leave
+        // it closed while the caller reported reopenedLoanId.
+        if (!settlementReversed) {
             return false;
         }
 
         // Rebuild the loan from its remaining transactions. Accrual rows are kept: they are already posted to the
         // ledger and the FK on acc_gl_journal_entry.loan_transaction_id forbids deleting them.
         toppedUpLoan.restoreLoanScheduleAndTransactionsPreservingAccruals();
-        if (wasClosed && !toppedUpLoan.status().isClosed() && toppedUpLoan.getLoanSubStatus() != null) {
+        final boolean reopened = !toppedUpLoan.status().isClosed();
+        if (wasClosed && reopened && toppedUpLoan.getLoanSubStatus() != null) {
             // the loan is active again, so it is no longer foreclosed or pending disbursement
             toppedUpLoan.setLoanSubStatus(null);
         }
@@ -1122,7 +1125,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         this.journalEntryWritePlatformService.createJournalEntriesForLoan(accountingBridgeData);
 
         rebuildAndSyncDailyLateFeesForLoan(toppedUpLoanId, toppedUpLoan.getDisbursementDate(), DateUtils.getBusinessLocalDate());
-        return true;
+        return reopened;
     }
 
     private LoanTransaction findLoanTransactionById(final Loan loan, final Long loanTransactionId) {

@@ -233,6 +233,79 @@ class LoanWritePlatformServiceJpaRepositoryImplTest {
     }
 
     @Test
+    void reopenToppedUpLoanDoesNotReportAClosedLoanWhenNoSettlementIsReversed() {
+        final LoanWritePlatformServiceJpaRepositoryImpl service = mock(LoanWritePlatformServiceJpaRepositoryImpl.class,
+                CALLS_REAL_METHODS);
+
+        final Loan toppedUpLoan = mock(Loan.class);
+        when(toppedUpLoan.status()).thenReturn(LoanStatus.CLOSED_OBLIGATIONS_MET);
+        when(toppedUpLoan.findExistingTransactionIds()).thenReturn(new ArrayList<>());
+        when(toppedUpLoan.findExistingReversedTransactionIds()).thenReturn(new ArrayList<>());
+
+        final LoanAssembler loanAssembler = mock(LoanAssembler.class);
+        when(loanAssembler.assembleFrom(TOPPED_UP_LOAN_ID)).thenReturn(toppedUpLoan);
+        final AccountTransferRepository accountTransferRepository = mock(AccountTransferRepository.class);
+        when(accountTransferRepository.findAllByLoanId(TOPUP_LOAN_ID)).thenReturn(new ArrayList<>());
+
+        ReflectionTestUtils.setField(service, "loanAssembler", loanAssembler);
+        ReflectionTestUtils.setField(service, "accountTransferRepository", accountTransferRepository);
+
+        final Boolean reopened = ReflectionTestUtils.invokeMethod(service, "reopenToppedUpLoan", TOPUP_LOAN_ID,
+                TOPPED_UP_LOAN_ID);
+
+        assertFalse(reopened, "a closed loan with no reversed settlement must not be reported as reopened");
+        verify(toppedUpLoan, never()).restoreLoanScheduleAndTransactionsPreservingAccruals();
+    }
+
+    @Test
+    void reopenToppedUpLoanDoesNotReportReopenedWhenTheLoanStaysClosed() {
+        final LoanWritePlatformServiceJpaRepositoryImpl service = mock(LoanWritePlatformServiceJpaRepositoryImpl.class,
+                CALLS_REAL_METHODS);
+
+        final Loan toppedUpLoan = mock(Loan.class);
+        when(toppedUpLoan.getId()).thenReturn(TOPPED_UP_LOAN_ID);
+        when(toppedUpLoan.getCurrency()).thenReturn(KES);
+        when(toppedUpLoan.getDisbursementDate()).thenReturn(DISBURSEMENT_DATE);
+        when(toppedUpLoan.findExistingTransactionIds()).thenReturn(new ArrayList<>(List.of(SETTLEMENT_TRANSACTION_ID)));
+        when(toppedUpLoan.findExistingReversedTransactionIds()).thenReturn(new ArrayList<>());
+        when(toppedUpLoan.deriveAccountingBridgeData(any(), anyList(), anyList(), eq(false))).thenReturn(new LinkedHashMap<>());
+        when(toppedUpLoan.status()).thenReturn(LoanStatus.CLOSED_OBLIGATIONS_MET);
+
+        final LoanTransaction settlement = mock(LoanTransaction.class);
+        when(settlement.getId()).thenReturn(SETTLEMENT_TRANSACTION_ID);
+        when(settlement.getLoan()).thenReturn(toppedUpLoan);
+        when(settlement.isReversed()).thenReturn(false);
+        when(toppedUpLoan.getLoanTransactions()).thenReturn(new ArrayList<>(List.of(settlement)));
+
+        final AccountTransferTransaction accountTransfer = mock(AccountTransferTransaction.class);
+        when(accountTransfer.getToLoanTransaction()).thenReturn(settlement);
+        final AccountTransferRepository accountTransferRepository = mock(AccountTransferRepository.class);
+        when(accountTransferRepository.findAllByLoanId(TOPUP_LOAN_ID)).thenReturn(new ArrayList<>(List.of(accountTransfer)));
+
+        final LoanAssembler loanAssembler = mock(LoanAssembler.class);
+        when(loanAssembler.assembleFrom(TOPPED_UP_LOAN_ID)).thenReturn(toppedUpLoan);
+        final LoanRepositoryWrapper loanRepositoryWrapper = mock(LoanRepositoryWrapper.class);
+        final ApplicationCurrencyRepositoryWrapper applicationCurrencyRepository = mock(ApplicationCurrencyRepositoryWrapper.class);
+        when(applicationCurrencyRepository.findOneWithNotFoundDetection(KES)).thenReturn(mock(ApplicationCurrency.class));
+        final JournalEntryWritePlatformService journalEntryWritePlatformService = mock(JournalEntryWritePlatformService.class);
+        final LoanDailyLateFeeService loanDailyLateFeeService = mock(LoanDailyLateFeeService.class);
+
+        ReflectionTestUtils.setField(service, "loanAssembler", loanAssembler);
+        ReflectionTestUtils.setField(service, "accountTransferRepository", accountTransferRepository);
+        ReflectionTestUtils.setField(service, "loanRepositoryWrapper", loanRepositoryWrapper);
+        ReflectionTestUtils.setField(service, "applicationCurrencyRepository", applicationCurrencyRepository);
+        ReflectionTestUtils.setField(service, "journalEntryWritePlatformService", journalEntryWritePlatformService);
+        ReflectionTestUtils.setField(service, "loanDailyLateFeeService", loanDailyLateFeeService);
+
+        final Boolean reopened = ReflectionTestUtils.invokeMethod(service, "reopenToppedUpLoan", TOPUP_LOAN_ID,
+                TOPPED_UP_LOAN_ID);
+
+        assertFalse(reopened, "the loan is still closed, so the response must not report it as reopened");
+        verify(settlement).reverse();
+        verify(toppedUpLoan, never()).setLoanSubStatus(null);
+    }
+
+    @Test
     void chargeAdjustmentAllocationSplitsUpwardRestoreFromFeeReceivableIncrease() {
         final DisbursementChargeAdjustmentAllocation allocation = DisbursementChargeAdjustmentAllocation
                 .from(new BigDecimal("500.00"), new BigDecimal("1500.00"), new BigDecimal("1000.00"));
