@@ -858,6 +858,19 @@ public final class LoanApplicationTerms {
                         startDate = getInterestChargedFromLocalDate();
                     }
                     periodsInLoanTerm = calculatePeriodsBetweenDates(startDate, this.loanEndDate);
+                } else if (this.repaymentPeriodFrequencyType == PeriodFrequencyType.MONTHS && this.loanTermPeriodFrequencyType != null) {
+                    final Integer termMonths = LoanRepaymentFrequency.termInMonths(this.loanTermFrequency,
+                            this.loanTermPeriodFrequencyType.getValue());
+                    if (termMonths != null) {
+                        // The annual-rate divisor counts calendar months, even when installments span several months.
+                        periodsInLoanTerm = BigDecimal.valueOf(termMonths);
+                        // An installment inserted within a multi-month period does not extend the contracted term.
+                        final Integer repaymentCount = this.repaymentEvery == 1 ? this.actualNumberOfRepayments : this.numberOfRepayments;
+                        if (repaymentCount != null) {
+                            final long scheduleMonths = (long) repaymentCount * this.repaymentEvery;
+                            periodsInLoanTerm = periodsInLoanTerm.max(BigDecimal.valueOf(scheduleMonths));
+                        }
+                    }
                 }
             break;
         }
