@@ -125,10 +125,13 @@ class CreditDecisionLoanServiceDbTest {
                 + "date_value DATE NULL, string_value VARCHAR(100) NULL, enabled TINYINT(1), is_trap_door TINYINT(1), "
                 + "description VARCHAR(500))");
         jdbc.execute("CREATE TABLE m_code_value (id BIGINT AUTO_INCREMENT PRIMARY KEY, code_value VARCHAR(100))");
-        jdbc.execute("CREATE TABLE m_client (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), date_of_birth DATE, "
-                + "submittedon_date DATE, activation_date DATE, client_classification_cv_id BIGINT)");
+        jdbc.execute("CREATE TABLE m_office (id BIGINT AUTO_INCREMENT PRIMARY KEY, hierarchy VARCHAR(100))");
+        jdbc.execute("CREATE TABLE m_group (id BIGINT AUTO_INCREMENT PRIMARY KEY, office_id BIGINT)");
+        jdbc.execute("CREATE TABLE m_client (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), office_id BIGINT, "
+                + "date_of_birth DATE, submittedon_date DATE, activation_date DATE, client_classification_cv_id BIGINT)");
         jdbc.execute("CREATE TABLE m_loan (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), client_id BIGINT, "
-                + "product_id BIGINT, loan_status_id INT, loan_decision_state INT NULL, currency_code VARCHAR(3), principal_amount_proposed DECIMAL(19,6), "
+                + "group_id BIGINT, product_id BIGINT, loan_status_id INT, loan_decision_state INT NULL, currency_code VARCHAR(3), "
+                + "principal_amount DECIMAL(19,6), principal_amount_proposed DECIMAL(19,6), disbursedon_date DATE, submittedon_date DATE, "
                 + "term_frequency INT, term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, writtenoffon_date DATE)");
         jdbc.execute("CREATE TABLE m_loan_repayment_schedule (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, duedate DATE, "
                 + "obligations_met_on_date DATE, completed_derived TINYINT(1))");
@@ -171,6 +174,7 @@ class CreditDecisionLoanServiceDbTest {
         new Liquibase("CGLT-849_kill_switch.xml", files, database).update("");
         new Liquibase("CGLT-849_exception_override.xml", files, database).update("");
         new Liquibase("CGLT-849_log_next_step_widen.xml", files, database).update("");
+        new Liquibase("CGLT-883_decision_log_contract.xml", files, database).update("");
 
         context = mock(PlatformSecurityContext.class);
         actAs("credit.analyst");

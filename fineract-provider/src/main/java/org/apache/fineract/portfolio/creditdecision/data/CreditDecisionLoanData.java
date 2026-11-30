@@ -145,6 +145,41 @@ public final class CreditDecisionLoanData {
         private final boolean blocksContract;
         /** IC review is refused: only an IC_REVIEW_REQUIRED outcome goes through the IC levels. */
         private final boolean blocksIcReview;
+        /** CGLT-884: 16-parameter engine contract + assessment context for the loan-level Credit Decision tab. */
+        private final String decisionId;
+        private final String decisionScenario;
+        private final Integer trancheNumber;
+        private final String recommendedAction;
+        private final String failedRulesJson;
+        private final String passedRulesJson;
+        private final String notApplicableRulesJson;
+        private final String deferredRulesJson;
+        private final String failureReasonsJson;
+        private final String missingFieldsJson;
+        private final String policyVersion;
+        private final String decisionTimestamp;
+        private final String assessmentStatus;
+        private final String workflowState;
+        private final String currencyCode;
+        private final BigDecimal requestedAmount;
+        private final BigDecimal previousLoanAmount;
+        /** Prior completed assessment when a newer attempt is pending/failed, so it is clearly marked as previous. */
+        private final PriorAssessmentData priorCompleted;
+    }
+
+    @Getter
+    @Builder
+    public static class PriorAssessmentData {
+
+        private final Long logId;
+        private final String decisionId;
+        private final String requestId;
+        private final String decision;
+        private final String recommendedAction;
+        private final String assessmentStatus;
+        private final String policyVersion;
+        private final String decisionTimestamp;
+        private final String createdOn;
     }
 
     @Getter
