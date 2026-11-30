@@ -258,17 +258,23 @@ public class PartialWriteOffMakerCheckerIntegrationTest {
     @Test
     public void testSelfApprovalIsRejected() {
         final Integer loanID = createActiveLoan();
-        final TestUser maker = createMakerUser();
+        final TestUser maker = createPermissionUser("pwo_self_",
+                "\"PARTIALWRITEOFF_LOAN\":true,\"PARTIALWRITEOFF_LOAN_CHECKER\":true");
         final Integer commandId = submitPartialWriteOffAs(maker, loanID, "500.00");
 
-        final ResponseSpecification expectForbidden = new ResponseSpecBuilder().expectStatusCode(403).build();
-        final String response = Utils.performServerPost(maker.spec, expectForbidden,
-                "/fineract-provider/api/v1/makercheckers/" + commandId + "?command=approve&" + Utils.TENANT_IDENTIFIER,
-                "{\"note\":\"self approve\"}", null);
-        assertTrue(response.contains("error.msg.maker.checker.same.user") || response.toLowerCase().contains("cannot approve")
-                || response.toLowerCase().contains("own request"), "Self-approval must be blocked: " + response);
-        assertNotNull(this.makercheckersHelper.findPendingPartialWriteOff(loanID), "Pending entry must remain after failed self-approve");
-        assertFalse(hasPartialWriteOffTransaction(loanID), "Write-off must not execute on self-approve");
+        for (final String action : List.of("approve", "reject")) {
+            final String response = attemptCheckerAction(maker, commandId, action);
+            assertTrue(response.contains("error.msg.maker.checker.same.user"), response);
+            assertNotNull(this.makercheckersHelper.findPendingPartialWriteOff(loanID));
+            assertFalse(hasPartialWriteOffTransaction(loanID));
+        }
+    }
+
+    private String attemptCheckerAction(final TestUser checker, final Integer commandId, final String action) {
+        final ResponseSpecification forbidden = new ResponseSpecBuilder().expectStatusCode(403).build();
+        return Utils.performServerPost(checker.spec, forbidden,
+                "/fineract-provider/api/v1/makercheckers/" + commandId + "?command=" + action + "&" + Utils.TENANT_IDENTIFIER,
+                "{\"note\":\"denied checker action\"}", null);
     }
 
     @Test
@@ -295,13 +301,15 @@ public class PartialWriteOffMakerCheckerIntegrationTest {
 
         final Integer commandId = submitPartialWriteOffAs(maker, loanID, "100000.00");
 
-        final ResponseSpecification expectForbidden = new ResponseSpecBuilder().expectStatusCode(403).build();
-        final String denied = Utils.performServerPost(juniorChecker.spec, expectForbidden,
-                "/fineract-provider/api/v1/makercheckers/" + commandId + "?command=approve&" + Utils.TENANT_IDENTIFIER,
-                "{\"note\":\"junior should fail\"}", null);
-        assertTrue(denied.toLowerCase().contains("senior") || denied.toLowerCase().contains("authority")
-                || denied.toLowerCase().contains("not authorised"), "Junior checker must be denied above threshold: " + denied);
-        assertFalse(hasPartialWriteOffTransaction(loanID), "Write-off must not post after junior denial");
+        final TestUser superChecker = createPermissionUser("pwo_super_", "\"CHECKER_SUPER_USER\":true");
+        for (final TestUser unauthorized : List.of(juniorChecker, superChecker)) {
+            for (final String action : List.of("approve", "reject")) {
+                final String denied = attemptCheckerAction(unauthorized, commandId, action);
+                assertTrue(denied.contains("PARTIALWRITEOFF_LOAN_SENIOR_CHECKER"), denied);
+            }
+        }
+        assertFalse(hasPartialWriteOffTransaction(loanID));
+        assertNotNull(new MakercheckersHelper(seniorChecker.spec, this.responseSpec).findPendingPartialWriteOff(loanID));
 
         approveAs(seniorChecker, commandId, "{\"note\":\"senior approve\"}");
         assertTrue(hasPartialWriteOffTransaction(loanID), "Senior checker may approve 100k above 50k threshold");
@@ -322,12 +330,15 @@ public class PartialWriteOffMakerCheckerIntegrationTest {
     }
 
     private TestUser createCheckerUser(final boolean senior) {
+        return senior ? createPermissionUser("pwo_sr_", "\"PARTIALWRITEOFF_LOAN_SENIOR_CHECKER\":true")
+                : createPermissionUser("pwo_jr_", "\"PARTIALWRITEOFF_LOAN_CHECKER\":true");
+    }
+
+    private TestUser createPermissionUser(final String prefix, final String permissions) {
         final Integer roleId = RolesHelper.createRole(this.requestSpec, this.responseSpec);
-        final String permissions = senior
-                ? "{\"permissions\":{\"PARTIALWRITEOFF_LOAN_CHECKER\":true,\"PARTIALWRITEOFF_LOAN_SENIOR_CHECKER\":true,\"ALL_FUNCTIONS_READ\":true}}"
-                : "{\"permissions\":{\"PARTIALWRITEOFF_LOAN_CHECKER\":true,\"ALL_FUNCTIONS_READ\":true}}";
-        RolesHelper.updatePermissions(this.requestSpec, this.responseSpec, roleId, permissions);
-        return createUserWithRole(roleId, senior ? "pwo_sr_" : "pwo_jr_");
+        RolesHelper.updatePermissions(this.requestSpec, this.responseSpec, roleId,
+                "{\"permissions\":{" + permissions + ",\"ALL_FUNCTIONS_READ\":true}}");
+        return createUserWithRole(roleId, prefix);
     }
 
     private TestUser createUserWithRole(final Integer roleId, final String prefix) {

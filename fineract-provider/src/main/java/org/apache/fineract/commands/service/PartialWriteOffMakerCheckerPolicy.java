@@ -26,8 +26,6 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.fineract.commands.domain.CommandSource;
 import org.apache.fineract.infrastructure.configuration.domain.ConfigurationDomainService;
 import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
-import org.apache.fineract.infrastructure.security.exception.NoAuthorizationException;
-import org.apache.fineract.useradministration.domain.AppUser;
 import org.springframework.stereotype.Component;
 
 /**
@@ -42,6 +40,7 @@ public class PartialWriteOffMakerCheckerPolicy {
     public static final String SENIOR_CHECKER_PERMISSION = "PARTIALWRITEOFF_LOAN_SENIOR_CHECKER";
 
     private final ConfigurationDomainService configurationDomainService;
+    private final FromJsonHelper fromApiJsonHelper;
 
     public boolean isPartialWriteOffCommand(final CommandSource commandSource) {
         return commandSource != null && ACTION_PARTIAL_WRITE_OFF.equalsIgnoreCase(commandSource.getActionName());
@@ -70,19 +69,9 @@ public class PartialWriteOffMakerCheckerPolicy {
         return total;
     }
 
-    public void validateSeniorCheckerIfRequired(final CommandSource commandSource, final AppUser checker,
-            final FromJsonHelper fromApiJsonHelper) {
-        if (!isPartialWriteOffCommand(commandSource)) {
-            return;
-        }
-        final BigDecimal amount = extractWriteOffAmount(commandSource.json(), fromApiJsonHelper);
-        if (!requiresSeniorChecker(amount)) {
-            return;
-        }
-        if (checker.hasNotPermissionForAnyOf("CHECKER_SUPER_USER", SENIOR_CHECKER_PERMISSION)) {
-            throw new NoAuthorizationException(
-                    "User has no authority to be a senior checker for high-value partial write-off: " + SENIOR_CHECKER_PERMISSION);
-        }
+    public boolean requiresSeniorCheckerFor(final CommandSource commandSource) {
+        return isPartialWriteOffCommand(commandSource)
+                && requiresSeniorChecker(extractWriteOffAmount(commandSource.json(), this.fromApiJsonHelper));
     }
 
     private static BigDecimal nullToZero(final BigDecimal value) {

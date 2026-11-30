@@ -24,6 +24,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.gson.JsonParser;
@@ -32,6 +34,9 @@ import java.util.Locale;
 import org.apache.fineract.commands.domain.CommandSource;
 import org.apache.fineract.infrastructure.configuration.domain.ConfigurationDomainService;
 import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
+import org.apache.fineract.infrastructure.core.service.PlatformEmailService;
+import org.apache.fineract.useradministration.domain.AppUserRepository;
+import org.apache.fineract.useradministration.domain.RoleRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -58,7 +63,7 @@ public class PartialWriteOffMakerCheckerPolicyTest {
     @BeforeEach
     public void setUp() {
         when(this.configurationDomainService.retrievePartialWriteOffApprovalAmountThreshold()).thenReturn(50000L);
-        this.policy = new PartialWriteOffMakerCheckerPolicy(this.configurationDomainService);
+        this.policy = new PartialWriteOffMakerCheckerPolicy(this.configurationDomainService, this.fromApiJsonHelper);
     }
 
     @Test
@@ -104,6 +109,30 @@ public class PartialWriteOffMakerCheckerPolicyTest {
                 .thenReturn(new BigDecimal("5.25"));
 
         assertEquals(0, new BigDecimal("165.75").compareTo(this.policy.extractWriteOffAmount(json, this.fromApiJsonHelper)));
+    }
+
+    @Test
+    public void highValueNotificationsLookUpSeniorCheckerRolesOnly() {
+        final String json = "{\"locale\":\"en\",\"principalPortion\":100000}";
+        final CommandSource command = mock(CommandSource.class);
+        when(command.getActionName()).thenReturn("PARTIALWRITEOFF");
+        when(command.getPermissionCode()).thenReturn("PARTIALWRITEOFF_LOAN");
+        when(command.json()).thenReturn(json);
+        when(this.fromApiJsonHelper.parse(json)).thenReturn(JsonParser.parseString(json));
+        when(this.fromApiJsonHelper.extractLocaleParameter(any())).thenReturn(Locale.ENGLISH);
+        when(this.fromApiJsonHelper.extractBigDecimalNamed(eq("principalPortion"), any(), eq(Locale.ENGLISH)))
+                .thenReturn(new BigDecimal("100000"));
+        when(this.configurationDomainService.isMakerCheckerNotificationEnabled()).thenReturn(true);
+        final RoleRepository roles = mock(RoleRepository.class);
+        final MakerCheckerNotificationServiceImpl notifications = new MakerCheckerNotificationServiceImpl(
+                mock(AppUserRepository.class), roles, mock(PlatformEmailService.class), this.configurationDomainService, this.policy);
+        try {
+            notifications.notifyCheckers(command);
+            verify(roles).findRolesByPermission("PARTIALWRITEOFF_LOAN_SENIOR_CHECKER");
+            verify(roles, never()).findRolesByPermission("PARTIALWRITEOFF_LOAN_CHECKER");
+        } finally {
+            notifications.shutdownExecutor();
+        }
     }
 
     @Test

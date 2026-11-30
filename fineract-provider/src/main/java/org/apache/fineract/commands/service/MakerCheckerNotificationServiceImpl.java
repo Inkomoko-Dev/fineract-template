@@ -51,17 +51,21 @@ public class MakerCheckerNotificationServiceImpl implements MakerCheckerNotifica
     private final PlatformEmailService emailService;
     private final ExecutorService executor;
     private final ConfigurationDomainService configurationDomainService;
+    private final PartialWriteOffMakerCheckerPolicy partialWriteOffMakerCheckerPolicy;
 
 
     @Value("${mifos.system.base-url}")
     private String baseUrl;
 
 
-    public MakerCheckerNotificationServiceImpl(AppUserRepository appUserRepository, RoleRepository roleRepository, PlatformEmailService emailService, ConfigurationDomainService configurationDomainService) {
+    public MakerCheckerNotificationServiceImpl(AppUserRepository appUserRepository, RoleRepository roleRepository,
+            PlatformEmailService emailService, ConfigurationDomainService configurationDomainService,
+            PartialWriteOffMakerCheckerPolicy partialWriteOffMakerCheckerPolicy) {
         this.appUserRepository = appUserRepository;
         this.roleRepository = roleRepository;
         this.emailService = emailService;
         this.configurationDomainService = configurationDomainService;
+        this.partialWriteOffMakerCheckerPolicy = partialWriteOffMakerCheckerPolicy;
         this.executor = Executors.newFixedThreadPool(5);
     }
 
@@ -95,7 +99,9 @@ public class MakerCheckerNotificationServiceImpl implements MakerCheckerNotifica
     private void sendEmailToCheckers(CommandSource commandSource) {
         AppUser maker = commandSource.getMaker();
         Long officeId = commandSource.getOfficeId();
-        String permissionCode = commandSource.getPermissionCode() + "_CHECKER";
+        final String permissionCode = this.partialWriteOffMakerCheckerPolicy.requiresSeniorCheckerFor(commandSource)
+                ? PartialWriteOffMakerCheckerPolicy.SENIOR_CHECKER_PERMISSION
+                : commandSource.getPermissionCode() + "_CHECKER";
 
         List<Role> roles = roleRepository.findRolesByPermission(permissionCode);
         Set<AppUser> checkers = new HashSet<>();

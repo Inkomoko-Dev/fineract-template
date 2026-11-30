@@ -268,11 +268,7 @@ public class AuditReadPlatformServiceImpl implements AuditReadPlatformService {
         sqlBuilder.append(rm.schema(includeJson, officeAccessScope));
 
         if (currentUser.hasNotPermissionForAnyOf("ALL_FUNCTIONS", "CHECKER_SUPER_USER")) {
-            sqlBuilder.append(
-                    " join m_permission p on REPLACE(p.action_name, '_CHECKER', '')  = aud.action_name and p.entity_name = aud.entity_name and p.code like '%\\_CHECKER'")
-                    .append(" join m_role_permission rp on rp.permission_id = p.id")
-                    .append(" join m_role r on r.id = rp.role_id")
-                    .append(" join m_appuser_role ur on ur.role_id = r.id and ur.appuser_id = ").append(currentUser.getId());
+            addCheckerPermissionFilter(extraCriteria, currentUser);
         }
 
         sqlBuilder.append(extraCriteria.getSQLTemplate());
@@ -306,15 +302,27 @@ public class AuditReadPlatformServiceImpl implements AuditReadPlatformService {
         }
 
         if (isLimitedChecker) {
-            sql += " join m_permission p on REPLACE(p.action_name, '_CHECKER', '')  = aud.action_name and p.entity_name = aud.entity_name and p.code like '%\\_CHECKER'"
-                    + " join m_role_permission rp on rp.permission_id = p.id" + " join m_role r on r.id = rp.role_id "
-                    + " join m_appuser_role ur on ur.role_id = r.id and ur.appuser_id = " + currentUser.getId();
+            addCheckerPermissionFilter(extraCriteria, currentUser);
         }
         sql += extraCriteria.getSQLTemplate();
         sql += groupAndOrderBySQL;
         log.debug("sql: {}", sql);
 
         return this.jdbcTemplate.query(sql, rm, extraCriteria.getArguments()); // NOSONAR
+    }
+
+    private void addCheckerPermissionFilter(final SQLBuilder criteria, final AppUser currentUser) {
+        // The senior permission uses a distinct action name in Liquibase, but applies to the same inbox command.
+        criteria.addPredicate("""
+                EXISTS (SELECT 1 FROM m_permission p
+                    JOIN m_role_permission rp ON rp.permission_id = p.id
+                    JOIN m_appuser_role ur ON ur.role_id = rp.role_id
+                    WHERE ur.appuser_id = ? AND p.entity_name = aud.entity_name
+                        AND p.code LIKE '%\\_CHECKER'
+                        AND (REPLACE(p.action_name, '_CHECKER', '') = aud.action_name
+                            OR (p.code = ? AND aud.action_name = ?)))
+                """, List.of(currentUser.getId(), PartialWriteOffMakerCheckerPolicy.SENIOR_CHECKER_PERMISSION,
+                PartialWriteOffMakerCheckerPolicy.ACTION_PARTIAL_WRITE_OFF));
     }
 
     @Override
@@ -497,10 +505,16 @@ public class AuditReadPlatformServiceImpl implements AuditReadPlatformService {
 
         final Collection<AppUserData> appUsers = this.appUserReadPlatformService.retrieveSearchTemplate();
 
-        String sql = " SELECT distinct(action_name) as actionName, CASE WHEN action_name in ('CREATE', 'DELETE', 'UPDATE') THEN action_name ELSE 'ZZZ' END as classifier "
+        final String action = useType.equals("makerchecker")
+                ? "CASE WHEN p.code IN ('PARTIALWRITEOFF_LOAN_CHECKER', '%s') THEN '%s' ELSE p.action_name END"
+                        .formatted(PartialWriteOffMakerCheckerPolicy.SENIOR_CHECKER_PERMISSION,
+                                PartialWriteOffMakerCheckerPolicy.ACTION_PARTIAL_WRITE_OFF)
+                : "p.action_name";
+        String sql = " SELECT DISTINCT " + action
+                + " as actionName, CASE WHEN action_name in ('CREATE', 'DELETE', 'UPDATE') THEN action_name ELSE 'ZZZ' END as classifier "
                 + " FROM m_permission p ";
         sql += makercheckerCapabilityOnly(useType, currentUser);
-        sql += " order by classifier, action_name";
+        sql += " order by classifier, actionName";
         final ActionNamesMapper mapper = new ActionNamesMapper();
         final List<String> actionNames = this.jdbcTemplate.query(sql, mapper); // NOSONAR
 

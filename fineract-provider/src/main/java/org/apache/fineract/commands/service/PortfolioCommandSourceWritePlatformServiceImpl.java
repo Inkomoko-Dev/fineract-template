@@ -42,6 +42,7 @@ import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.infrastructure.jobs.service.SchedulerJobRunnerReadService;
+import org.apache.fineract.infrastructure.security.exception.NoAuthorizationException;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
 import org.apache.fineract.portfolio.client.domain.Client;
 import org.apache.fineract.portfolio.client.domain.ClientRepositoryWrapper;
@@ -249,7 +250,7 @@ public class PortfolioCommandSourceWritePlatformServiceImpl implements Portfolio
     @Override
     public Long deleteEntry(final Long makerCheckerId) {
 
-        // Four-eyes and senior amount gate do not apply to delete — makers may cancel their own pending entry.
+        // Deletion uses the standard checker permission.
         validateMakerCheckerTransaction(makerCheckerId, false);
         validateIsUpdateAllowed();
 
@@ -258,7 +259,7 @@ public class PortfolioCommandSourceWritePlatformServiceImpl implements Portfolio
         return makerCheckerId;
     }
 
-    private CommandSource validateMakerCheckerTransaction(final Long makerCheckerId, final boolean enforceFourEyesAndSeniorGate) {
+    private CommandSource validateMakerCheckerTransaction(final Long makerCheckerId, final boolean applyPartialWriteOffPolicy) {
 
         final CommandSource commandSourceInput = this.commandSourceRepository.findById(makerCheckerId)
                 .orElseThrow(() -> new CommandNotFoundException(makerCheckerId));
@@ -267,15 +268,21 @@ public class PortfolioCommandSourceWritePlatformServiceImpl implements Portfolio
         }
 
         final AppUser checker = this.context.authenticatedUser();
-        checker.validateHasCheckerPermissionTo(commandSourceInput.getPermissionCode());
-
-        if (enforceFourEyesAndSeniorGate) {
-            if (commandSourceInput.getMaker() != null && commandSourceInput.getMaker().getId().equals(checker.getId())) {
-                throw new GeneralPlatformDomainRuleException("error.msg.maker.checker.same.user",
-                        "The request creator cannot approve or reject their own request");
+        final boolean partialWriteOff = applyPartialWriteOffPolicy
+                && this.partialWriteOffMakerCheckerPolicy.isPartialWriteOffCommand(commandSourceInput);
+        if (partialWriteOff && this.partialWriteOffMakerCheckerPolicy.requiresSeniorCheckerFor(commandSourceInput)) {
+            final String seniorPermission = PartialWriteOffMakerCheckerPolicy.SENIOR_CHECKER_PERMISSION;
+            if (!checker.hasSpecificPermissionTo(seniorPermission)) {
+                throw new NoAuthorizationException("User has no authority to be a senior checker for high-value partial write-off: "
+                        + seniorPermission);
             }
-            this.partialWriteOffMakerCheckerPolicy.validateSeniorCheckerIfRequired(commandSourceInput, checker,
-                    this.fromApiJsonHelper);
+        } else {
+            checker.validateHasCheckerPermissionTo(commandSourceInput.getPermissionCode());
+        }
+
+        if (partialWriteOff && commandSourceInput.getMaker() != null && commandSourceInput.getMaker().getId().equals(checker.getId())) {
+            throw new GeneralPlatformDomainRuleException("error.msg.maker.checker.same.user",
+                    "The request creator cannot approve or reject their own request");
         }
 
         return commandSourceInput;
