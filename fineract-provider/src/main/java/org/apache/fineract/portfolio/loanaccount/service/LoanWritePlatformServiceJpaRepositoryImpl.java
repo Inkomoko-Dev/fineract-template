@@ -780,17 +780,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
     }
 
     private static LoanTransaction latestLivePayment(final Loan loan, final LoanTransaction fallback) {
-        LoanTransaction latest = null;
-        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
-            if (!(transaction.isRepaymentType() || transaction.isPayoff())) {
-                continue;
-            }
-            if (latest == null || transaction.getTransactionDate().isAfter(latest.getTransactionDate())
-                    || (transaction.getTransactionDate().isEqual(latest.getTransactionDate()) && transaction.getId() != null
-                            && latest.getId() != null && transaction.getId() > latest.getId())) {
-                latest = transaction;
-            }
-        }
+        final LoanTransaction latest = loan.getLatestLivePayment();
         return latest == null ? fallback : latest;
     }
 
