@@ -231,8 +231,13 @@ public class CreditDecisionApiResource {
     @Produces({ MediaType.APPLICATION_JSON })
     @Operation(summary = "Switch a profile Off or to Shadow (recorded only) at once, or ask for Live, which a second authorised person must approve")
     public String mode(@PathParam("profileId") final Long profileId, final String body) {
-        change();
-        return toApiJsonSerializer.serialize(service.setMode(profileId, parse(body, ModeRequest.class).getMode()));
+        final ModeRequest request = parse(body, ModeRequest.class);
+        if ("LIVE".equalsIgnoreCase(request.getMode() == null ? "" : request.getMode().trim())) {
+            approve();
+        } else {
+            change();
+        }
+        return toApiJsonSerializer.serialize(service.setMode(profileId, request.getMode()));
     }
 
     @POST
@@ -488,8 +493,13 @@ public class CreditDecisionApiResource {
         return toApiJsonSerializer.serialize(out);
     }
 
+    private static final java.util.List<String> READ_PERMISSIONS = java.util.List.of("READ_CREDITDECISION", "CREATE_CREDITDECISION",
+            "APPROVE_CREDITDECISION", "ACTIVATE_CREDITDECISION_CHECKER", "ALL_FUNCTIONS_READ");
+    private static final java.util.List<String> APPROVE_PERMISSIONS = java.util.List.of("APPROVE_CREDITDECISION",
+            "ACTIVATE_CREDITDECISION_CHECKER");
+
     private void read() {
-        context.authenticatedUser().validateHasReadPermission(RESOURCE);
+        context.authenticatedUser().validateHasPermissionTo("READ_CREDITDECISION", READ_PERMISSIONS);
     }
 
     private void change() {
@@ -497,7 +507,7 @@ public class CreditDecisionApiResource {
     }
 
     private void approve() {
-        context.authenticatedUser().validateHasPermissionTo("APPROVE_CREDITDECISION");
+        context.authenticatedUser().validateHasPermissionTo("APPROVE_CREDITDECISION", APPROVE_PERMISSIONS);
     }
 
     private <T> T parse(final String body, final Class<T> type) {

@@ -64,7 +64,10 @@ public class CreditDecisionPolicyWorkflow {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.task.missing",
                     "This version has no approval task in the Checker Inbox. Withdraw it and submit it again.");
         }
-        makerChecker.approve(taskId);
+        final boolean executedByCommandHandler = makerChecker.approve(taskId);
+        if (!executedByCommandHandler) {
+            service.approve(profileId, versionNo);
+        }
         return service.profile(profileId);
     }
 

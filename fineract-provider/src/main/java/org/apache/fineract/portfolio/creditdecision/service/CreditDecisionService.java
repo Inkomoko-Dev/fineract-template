@@ -455,7 +455,8 @@ public class CreditDecisionService {
         }
         final LocalDateTime now = DateUtils.getLocalDateTimeOfSystem();
         if ("LIVE".equals(mode)) {
-            context.authenticatedUser().validateHasPermissionTo("APPROVE_CREDITDECISION");
+            context.authenticatedUser().validateHasPermissionTo("APPROVE_CREDITDECISION",
+                    List.of("APPROVE_CREDITDECISION", "ACTIVATE_CREDITDECISION_CHECKER"));
             if ("LIVE".equals(profile.getMode())) {
                 throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.mode.unchanged", "This profile is already live.");
             }

@@ -67,18 +67,58 @@ public class CreditDecisionMakerChecker {
         return commandProcessingService.logCommand(task).commandId();
     }
 
-    /** The checker approves the task: the version becomes the live one. Needs the checker permission. */
+    /**
+     * The checker approves the task: the version becomes the live one. Users with ACTIVATE_CREDITDECISION_CHECKER
+     * (or superuser/checker superuser) go through the standard Checker Inbox service; users with APPROVE_CREDITDECISION
+     * approve via {@link CreditDecisionPolicyWorkflow} and have the matching inbox task marked as checked so both stay
+     * in sync without requiring superuser access.
+     */
     @Transactional
-    public void approve(final Long taskId) {
-        commandSourceService.approveEntry(taskId, null);
+    public boolean approve(final Long taskId) {
+        if (hasCheckerPermission()) {
+            commandSourceService.approveEntry(taskId, null);
+            return true;
+        }
+        final AppUser checker = context.authenticatedUser();
+        checker.validateHasPermissionTo("APPROVE_CREDITDECISION");
+        final CommandSource task = commandSourceRepository.findById(taskId).orElseThrow(
+                () -> new GeneralPlatformDomainRuleException("error.msg.creditdecision.task.missing",
+                        "This version has no approval task in the Checker Inbox. Withdraw it and submit it again."));
+        if (!task.isMarkedAsAwaitingApproval()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.task.closed",
+                    "The approval task of this version has already been decided in the Checker Inbox.");
+        }
+        task.markAsChecked(checker, ZonedDateTime.now(DateUtils.getDateTimeZoneOfTenant()));
+        commandSourceRepository.save(task);
+        return false;
     }
 
-    /** The checker turns the task down, with the reason. Needs the checker permission. */
+    /** The checker turns the task down, with the reason. */
     @Transactional
     public void reject(final Long taskId, final String reason) {
-        final JsonObject note = new JsonObject();
-        note.addProperty("note", reason == null ? "" : reason.trim());
-        commandSourceService.rejectEntry(taskId, note.toString());
+        if (hasCheckerPermission()) {
+            final JsonObject note = new JsonObject();
+            note.addProperty("note", reason == null ? "" : reason.trim());
+            commandSourceService.rejectEntry(taskId, note.toString());
+            return;
+        }
+        final AppUser checker = context.authenticatedUser();
+        checker.validateHasPermissionTo("APPROVE_CREDITDECISION");
+        final CommandSource task = commandSourceRepository.findById(taskId).orElse(null);
+        if (task == null) {
+            return;
+        }
+        if (!task.isMarkedAsAwaitingApproval()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.task.closed",
+                    "The approval task of this version has already been decided in the Checker Inbox.");
+        }
+        task.markAsRejected(checker, ZonedDateTime.now(DateUtils.getDateTimeZoneOfTenant()));
+        commandSourceRepository.save(task);
+    }
+
+    private boolean hasCheckerPermission() {
+        return context.authenticatedUser().hasAnyPermission("ALL_FUNCTIONS", "CHECKER_SUPER_USER",
+                "ACTIVATE_CREDITDECISION_CHECKER");
     }
 
     /** The maker takes the task back. */
