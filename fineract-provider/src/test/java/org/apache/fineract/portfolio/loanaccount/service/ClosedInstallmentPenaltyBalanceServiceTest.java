@@ -27,6 +27,7 @@ import com.google.gson.JsonParser;
 import java.math.BigDecimal;
 import java.sql.Date;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
@@ -43,6 +44,7 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
 
     private JdbcTemplate jdbc;
     private ClosedInstallmentPenaltyBalanceService service;
+    private final List<Long> refreshedLoans = new ArrayList<>();
 
     @BeforeEach
     void setUp() {
@@ -50,7 +52,9 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
         dataSource.setDriverClassName("org.h2.Driver");
         dataSource.setUrl("jdbc:h2:mem:penalty" + System.nanoTime() + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE");
         this.jdbc = new JdbcTemplate(dataSource);
-        this.service = new ClosedInstallmentPenaltyBalanceService(this.jdbc, new DataSourceTransactionManager(dataSource));
+        this.refreshedLoans.clear();
+        this.service = new ClosedInstallmentPenaltyBalanceService(this.jdbc, new DataSourceTransactionManager(dataSource),
+                this.refreshedLoans::add);
         createSchema();
     }
 
@@ -126,15 +130,14 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
         assertMoney(new BigDecimal("11000"), money("select penalty_charges_outstanding_derived from m_loan where id = ?", 411692L));
         assertMoney(new BigDecimal("23016.67"), money("select total_outstanding_derived from m_loan where id = ?", 411692L));
         assertMoney(new BigDecimal("7850.03"), money("select principal_outstanding_derived from m_loan where id = ?", 411692L));
-        assertMoney(new BigDecimal("11000"),
-                money("select penalty_charges_overdue_derived from m_loan_arrears_aging where loan_id = ?", 411692L));
-        assertMoney(new BigDecimal("23016.67"), money("select total_overdue_derived from m_loan_arrears_aging where loan_id = ?", 411692L));
+        assertEquals(List.of(411692L), this.refreshedLoans);
         assertEquals(liveRepayment, transaction(3539905L));
         assertEquals(reversedRepayment, transaction(3539999L));
         assertEquals(2, count("select count(*) from m_loan_transaction where loan_id = ?", 411692L));
 
         final CommandProcessingResult second = this.service.applyStoredPenalty(List.of(411692L), BUSINESS_DATE);
         assertEquals("unchanged", status(second, 411692L));
+        assertEquals(List.of(411692L), this.refreshedLoans);
         assertMoney(new BigDecimal("1000"), chargePaid(854890L));
         assertEquals(liveRepayment, transaction(3539905L));
     }
@@ -159,8 +162,7 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
         assertNull(scheduleDate(21L));
         assertMoney(new BigDecimal("600"), money("select penalty_charges_outstanding_derived from m_loan where id = ?", 2L));
         assertMoney(new BigDecimal("600"), money("select total_outstanding_derived from m_loan where id = ?", 2L));
-        assertMoney(new BigDecimal("600"), money("select penalty_charges_overdue_derived from m_loan_arrears_aging where loan_id = ?", 2L));
-        assertMoney(new BigDecimal("600"), money("select total_overdue_derived from m_loan_arrears_aging where loan_id = ?", 2L));
+        assertEquals(List.of(2L), this.refreshedLoans);
         assertEquals(repayment, transaction(23L));
 
         this.service.applyStoredPenalty(List.of(2L), BUSINESS_DATE);
@@ -170,7 +172,7 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
     }
 
     @Test
-    void remainderInsideGraceIsOutstandingAndNotInArrears() {
+    void remainderOutstandingAsksTheArrearsServiceToRefresh() {
         insertLoan(3L, "0", "0", "1000", "1000");
         this.jdbc.update("update m_loan set grace_on_arrears_ageing = 5 where id = ?", 3L);
         insertSchedule(31L, 3L, 1, BUSINESS_DATE.minusDays(1), 1, BUSINESS_DATE.minusDays(1), "0", "0", "0", "0", "1000", "0");
@@ -182,6 +184,7 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
 
         assertMoney(new BigDecimal("600"), money("select total_outstanding_derived from m_loan where id = ?", 3L));
         assertEquals(0, flag("select completed_derived from m_loan_repayment_schedule where id = ?", 31L));
+        assertEquals(List.of(3L), this.refreshedLoans);
         assertEquals(0, count("select count(*) from m_loan_arrears_aging where loan_id = ?", 3L));
     }
 
@@ -201,7 +204,7 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
         assertMoney(new BigDecimal("100"), chargePaid(42L));
         assertMoney(new BigDecimal("300"), chargeOutstanding(42L));
         assertEquals(0, flag("select completed_derived from m_loan_repayment_schedule where id = ?", 41L));
-        assertMoney(new BigDecimal("300"), money("select penalty_charges_overdue_derived from m_loan_arrears_aging where loan_id = ?", 4L));
+        assertEquals(List.of(4L), this.refreshedLoans);
     }
 
     @Test
@@ -245,6 +248,62 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
         assertEquals(1, flag("select completed_derived from m_loan_repayment_schedule where id = ?", 71L));
         assertMoney(BigDecimal.ZERO, penaltyAmount(72L));
         assertMoney(BigDecimal.ZERO, money("select penalty_charges_outstanding_derived from m_loan where id = ?", 7L));
+    }
+
+    @Test
+    void unmatchedChargeStaysOffLaterInstallments() {
+        insertLoan(11L, "0", "0", "1250", "1250");
+        insertSchedule(111L, 11L, 9, LocalDate.of(2025, 11, 27), 1, LocalDate.of(2026, 10, 26), "0", "0", "0", "0", "1000", "0");
+        insertSchedule(112L, 11L, 10, LocalDate.of(2025, 12, 27), 0, null, "0", "0", "0", "0", "250", "0");
+        insertCharge(113L, 11L, LocalDate.of(2025, 10, 1), "1000", "0", null);
+        insertTransaction(114L, 11L, 0, 2, "1000", "0", "0", "1000");
+        insertMapping(115L, 114L, 111L, "1000");
+
+        final CommandProcessingResult result = this.service.applyStoredPenalty(List.of(11L), BUSINESS_DATE);
+
+        assertEquals("unchanged", status(result, 11L));
+        assertMoney(BigDecimal.ZERO, chargePaid(113L));
+        assertMoney(new BigDecimal("1000"), penaltyAmount(111L));
+        assertMoney(BigDecimal.ZERO, penaltyPaid(111L));
+        assertEquals(1, flag("select completed_derived from m_loan_repayment_schedule where id = ?", 111L));
+        assertMoney(new BigDecimal("250"), penaltyAmount(112L));
+        assertMoney(BigDecimal.ZERO, penaltyPaid(112L));
+        assertEquals(List.of(), this.refreshedLoans);
+    }
+
+    @Test
+    void chargeWithoutADueDateIsLeftWhereItIs() {
+        insertLoan(12L, "0", "0", "1250", "1250");
+        insertSchedule(121L, 12L, 9, LocalDate.of(2025, 11, 27), 1, LocalDate.of(2026, 10, 26), "0", "0", "0", "0", "1000", "0");
+        insertSchedule(122L, 12L, 10, LocalDate.of(2025, 12, 27), 0, null, "0", "0", "0", "0", "250", "0");
+        insertCharge(123L, 12L, null, "1000", "0", null);
+        insertTransaction(124L, 12L, 0, 2, "1000", "0", "0", "1000");
+        insertMapping(125L, 124L, 121L, "1000");
+
+        final CommandProcessingResult result = this.service.applyStoredPenalty(List.of(12L), BUSINESS_DATE);
+
+        assertEquals("unchanged", status(result, 12L));
+        assertMoney(BigDecimal.ZERO, chargePaid(123L));
+        assertMoney(new BigDecimal("1000"), penaltyAmount(121L));
+        assertMoney(new BigDecimal("250"), penaltyAmount(122L));
+        assertEquals(List.of(), this.refreshedLoans);
+    }
+
+    @Test
+    void matchedChargeDoesNotClearPenaltyOnAnotherInstallment() {
+        insertLoan(13L, "0", "0", "1250", "1250");
+        insertSchedule(131L, 13L, 9, LocalDate.of(2025, 11, 27), 1, LocalDate.of(2026, 10, 26), "0", "0", "0", "0", "1000", "0");
+        insertSchedule(132L, 13L, 10, LocalDate.of(2025, 12, 27), 0, null, "0", "0", "0", "0", "250", "0");
+        insertCharge(133L, 13L, LocalDate.of(2025, 12, 2), "1000", "0", null);
+        insertTransaction(134L, 13L, 0, 2, "1000", "0", "0", "1000");
+        insertMapping(135L, 134L, 131L, "1000");
+
+        this.service.applyStoredPenalty(List.of(13L), BUSINESS_DATE);
+
+        assertMoney(new BigDecimal("1000"), penaltyPaid(131L));
+        assertEquals(1, flag("select completed_derived from m_loan_repayment_schedule where id = ?", 131L));
+        assertMoney(new BigDecimal("250"), penaltyAmount(132L));
+        assertMoney(BigDecimal.ZERO, penaltyPaid(132L));
     }
 
     @Test
@@ -357,7 +416,7 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
         this.jdbc.update(
                 "insert into m_loan_charge (id, loan_id, is_penalty, is_active, waived, due_for_collection_as_of_date, amount,"
                         + " amount_paid_derived, amount_outstanding_derived, is_paid_derived) values (?,?,1,1,0,?,?,?,?,0)",
-                id, loanId, Date.valueOf(due), amountValue, paidValue, amountValue.subtract(paidValue));
+                id, loanId, due == null ? null : Date.valueOf(due), amountValue, paidValue, amountValue.subtract(paidValue));
         if (scheduleId != null) {
             this.jdbc.update("insert into m_loan_overdue_installment_charge (id, loan_charge_id, loan_schedule_id) values (?,?,?)", id, id,
                     scheduleId);

@@ -57,13 +57,14 @@ import org.springframework.transaction.support.TransactionTemplate;
  * <li>Selects installments that are complete, have penalty paid of zero, and still have penalty outstanding.
  * <li>Sums penalty on non-reversed repayment mappings for that installment.
  * <li>Applies that sum to active unpaid penalty charges for the installment, oldest due date first, capped at the
- * charge outstanding. A charge is placed by {@code m_loan_overdue_installment_charge}, or, when it has no link, on the
- * installment whose due date is on or before the charge date.
- * <li>Rebuilds schedule penalty columns from the active penalty charges.
+ * charge outstanding. A charge is placed by {@code m_loan_overdue_installment_charge}, or, when it has no link, only on
+ * the installment whose due date is on or before the charge date. A charge that does not match is left unchanged.
+ * <li>Rebuilds schedule penalty columns for installments that received a matched charge. An unmatched charge keeps the
+ * schedule penalty already stored for it.
  * <li>Leaves the installment complete when its penalty outstanding is then zero, and clears {@code completed_derived}
  * and {@code obligations_met_on_date} when a remainder is still outstanding.
- * <li>Rewrites the loan penalty summary and total outstanding from the schedule, then refreshes arrears for an active
- * loan using the same rule as the arrears job: incomplete installments due before the business date minus grace.
+ * <li>Rewrites the loan penalty summary and total outstanding from the schedule, then asks
+ * {@link LoanArrearsAgingService} to refresh an active loan, including the original-schedule path.
  * </ol>
  *
  * A closed installment with no positive mapped penalty is left unchanged. Loans absent from the supplied list are not
@@ -99,20 +100,9 @@ public class ClosedInstallmentPenaltyBalanceService {
             + " where lc.loan_id = ? and lc.is_penalty = 1 and lc.is_active = 1"
             + " order by lc.due_for_collection_as_of_date, lc.id, oic.id";
 
-    private static final String ARREARS_SQL = "select"
-            + " coalesce(sum(coalesce(principal_amount, 0) - coalesce(principal_completed_derived, 0)"
-            + " - coalesce(principal_writtenoff_derived, 0)), 0) as principal_overdue,"
-            + " coalesce(sum(coalesce(interest_amount, 0) - coalesce(interest_completed_derived, 0)"
-            + " - coalesce(interest_waived_derived, 0) - coalesce(interest_writtenoff_derived, 0)), 0) as interest_overdue,"
-            + " coalesce(sum(coalesce(fee_charges_amount, 0) - coalesce(fee_charges_completed_derived, 0)"
-            + " - coalesce(fee_charges_waived_derived, 0) - coalesce(fee_charges_writtenoff_derived, 0)), 0) as fee_overdue,"
-            + " coalesce(sum(coalesce(penalty_charges_amount, 0) - coalesce(penalty_charges_completed_derived, 0)"
-            + " - coalesce(penalty_charges_waived_derived, 0) - coalesce(penalty_charges_writtenoff_derived, 0)), 0)"
-            + " as penalty_overdue, min(duedate) as overdue_since from m_loan_repayment_schedule"
-            + " where loan_id = ? and completed_derived = 0 and duedate < ?";
-
     private final JdbcTemplate jdbcTemplate;
     private final PlatformTransactionManager transactionManager;
+    private final ClosedInstallmentArrearsRefresh arrearsRefresh;
 
     public static List<Long> readLoanIds(final JsonElement commandJson) {
         if (commandJson == null || !commandJson.isJsonObject()) {
@@ -152,7 +142,7 @@ public class ClosedInstallmentPenaltyBalanceService {
         final TransactionTemplate transaction = requiresNewTransaction();
         final List<Map<String, Object>> results = new ArrayList<>();
         for (final Long loanId : requested) {
-            results.add(repairOne(transaction, loanId, businessDate));
+            results.add(repairOne(transaction, loanId));
         }
         final Map<String, Object> changes = new LinkedHashMap<>();
         changes.put("loanCount", requested.size());
@@ -160,9 +150,9 @@ public class ClosedInstallmentPenaltyBalanceService {
         return new CommandProcessingResultBuilder().with(changes).build();
     }
 
-    private Map<String, Object> repairOne(final TransactionTemplate transaction, final Long loanId, final LocalDate businessDate) {
+    private Map<String, Object> repairOne(final TransactionTemplate transaction, final Long loanId) {
         try {
-            return transaction.execute(status -> repairLoan(loanId, businessDate));
+            return transaction.execute(status -> repairLoan(loanId));
         } catch (final RuntimeException ex) {
             log.warn("Stored installment penalty repair failed for loan {}", loanId, ex);
             final Map<String, Object> failed = new LinkedHashMap<>();
@@ -172,7 +162,7 @@ public class ClosedInstallmentPenaltyBalanceService {
         }
     }
 
-    private Map<String, Object> repairLoan(final Long loanId, final LocalDate businessDate) {
+    private Map<String, Object> repairLoan(final Long loanId) {
         final LoanHeader loan = loadLoan(loanId);
         if (loan == null) {
             return statusRow(loanId, "notFound");
@@ -199,7 +189,7 @@ public class ClosedInstallmentPenaltyBalanceService {
         final int reopened = reopenShortfalls(loanId, qualifying, buckets);
         final BigDecimal penaltyOutstanding = writeLoanSummary(loanId);
         if (loan.statusId == LoanStatus.ACTIVE.getValue()) {
-            refreshArrears(loanId, loan.graceDays, businessDate);
+            this.arrearsRefresh.refresh(loanId);
         }
         final Map<String, Object> applied = statusRow(loanId, "applied");
         applied.put("penaltyApplied", allocation.applied);
@@ -219,7 +209,8 @@ public class ClosedInstallmentPenaltyBalanceService {
             BigDecimal remaining = mappedPenalty.get(installment.id);
             final List<ChargeRow> mine = new ArrayList<>();
             for (final ChargeRow charge : charges) {
-                if (!charge.waived && place(charge, installments) == installment.id) {
+                final Long placed = place(charge, installments);
+                if (!charge.waived && placed != null && placed.longValue() == installment.id) {
                     mine.add(charge);
                 }
             }
@@ -242,7 +233,7 @@ public class ClosedInstallmentPenaltyBalanceService {
         return new Allocation(applied, changed);
     }
 
-    private static long place(final ChargeRow charge, final List<ScheduleRow> installments) {
+    private static Long place(final ChargeRow charge, final List<ScheduleRow> installments) {
         if (charge.linkedScheduleId != null) {
             for (final ScheduleRow installment : installments) {
                 if (installment.id == charge.linkedScheduleId) {
@@ -250,33 +241,19 @@ public class ClosedInstallmentPenaltyBalanceService {
                 }
             }
         }
+        if (charge.dueDate == null) {
+            return null;
+        }
         ScheduleRow onOrBefore = null;
-        ScheduleRow after = null;
-        ScheduleRow lastReal = null;
         for (final ScheduleRow installment : installments) {
-            if (installment.recalculatedInterest) {
-                continue;
-            }
-            if (installment.dueDate == null) {
-                continue;
-            }
-            lastReal = installment;
-            if (charge.dueDate == null) {
+            if (installment.recalculatedInterest || installment.dueDate == null) {
                 continue;
             }
             if (!installment.dueDate.isAfter(charge.dueDate)) {
                 onOrBefore = installment;
-            } else if (after == null) {
-                after = installment;
             }
         }
-        if (onOrBefore != null) {
-            return onOrBefore.id;
-        }
-        if (after != null) {
-            return after.id;
-        }
-        return lastReal == null ? -1L : lastReal.id;
+        return onOrBefore == null ? null : onOrBefore.id;
     }
 
     private void writeCharges(final Long loanId, final List<ChargeRow> changed) {
@@ -296,15 +273,12 @@ public class ClosedInstallmentPenaltyBalanceService {
             final List<ScheduleRow> installments) {
         final Map<Long, PenaltyBucket> buckets = new LinkedHashMap<>();
         for (final ChargeRow charge : charges) {
-            final long scheduleId = place(charge, installments);
-            if (scheduleId < 0) {
+            final Long scheduleId = place(charge, installments);
+            if (scheduleId == null) {
                 continue;
             }
             buckets.computeIfAbsent(scheduleId, ignored -> new PenaltyBucket()).add(charge);
         }
-        this.jdbcTemplate.update("update m_loan_repayment_schedule set penalty_charges_amount = 0,"
-                + " penalty_charges_completed_derived = 0, penalty_charges_waived_derived = 0,"
-                + " penalty_charges_writtenoff_derived = 0 where loan_id = ?", loanId);
         if (!buckets.isEmpty()) {
             final List<Map.Entry<Long, PenaltyBucket>> rows = new ArrayList<>(buckets.entrySet());
             this.jdbcTemplate.batchUpdate(
@@ -366,36 +340,14 @@ public class ClosedInstallmentPenaltyBalanceService {
         return outstanding;
     }
 
-    private void refreshArrears(final Long loanId, final int graceDays, final LocalDate businessDate) {
-        final Date cutoff = Date.valueOf(businessDate.minusDays(Math.max(graceDays, 0)));
-        final Overdue overdue = this.jdbcTemplate.query(ARREARS_SQL, rs -> {
-            rs.next();
-            return new Overdue(money(rs.getBigDecimal("principal_overdue")), money(rs.getBigDecimal("interest_overdue")),
-                    money(rs.getBigDecimal("fee_overdue")), money(rs.getBigDecimal("penalty_overdue")),
-                    toLocalDate(rs.getDate("overdue_since")));
-        }, loanId, cutoff);
-        final BigDecimal total = overdue.principal.add(overdue.interest).add(overdue.fee).add(overdue.penalty);
-        this.jdbcTemplate.update("delete from m_loan_arrears_aging where loan_id = ?", loanId);
-        if (total.signum() > 0 && overdue.since != null) {
-            this.jdbcTemplate.update(
-                    "insert into m_loan_arrears_aging (loan_id, principal_overdue_derived, interest_overdue_derived,"
-                            + " fee_charges_overdue_derived, penalty_charges_overdue_derived, total_overdue_derived,"
-                            + " overdue_since_date_derived) values (?,?,?,?,?,?,?)",
-                    loanId, overdue.principal, overdue.interest, overdue.fee, overdue.penalty, total, Date.valueOf(overdue.since));
-        }
-    }
-
     private BigDecimal readTotalOutstanding(final Long loanId) {
         return this.jdbcTemplate.queryForObject("select coalesce(total_outstanding_derived, 0) from m_loan where id = ?", BigDecimal.class,
                 loanId);
     }
 
     private LoanHeader loadLoan(final Long loanId) {
-        final List<LoanHeader> rows = this.jdbcTemplate.query("select loan_status_id, grace_on_arrears_ageing from m_loan where id = ?",
-                (rs, rowNum) -> {
-                    final int grace = rs.getObject("grace_on_arrears_ageing") == null ? 0 : rs.getInt("grace_on_arrears_ageing");
-                    return new LoanHeader(rs.getInt("loan_status_id"), grace);
-                }, loanId);
+        final List<LoanHeader> rows = this.jdbcTemplate.query("select loan_status_id from m_loan where id = ?",
+                (rs, rowNum) -> new LoanHeader(rs.getInt("loan_status_id")), loanId);
         return rows.isEmpty() ? null : rows.get(0);
     }
 
@@ -528,11 +480,9 @@ public class ClosedInstallmentPenaltyBalanceService {
     private static final class LoanHeader {
 
         private final int statusId;
-        private final int graceDays;
 
-        private LoanHeader(final int statusId, final int graceDays) {
+        private LoanHeader(final int statusId) {
             this.statusId = statusId;
-            this.graceDays = graceDays;
         }
     }
 
@@ -608,24 +558,6 @@ public class ClosedInstallmentPenaltyBalanceService {
 
         private BigDecimal outstanding() {
             return this.amount.subtract(this.paid).subtract(this.waived).subtract(this.writtenOff).max(BigDecimal.ZERO);
-        }
-    }
-
-    private static final class Overdue {
-
-        private final BigDecimal principal;
-        private final BigDecimal interest;
-        private final BigDecimal fee;
-        private final BigDecimal penalty;
-        private final LocalDate since;
-
-        private Overdue(final BigDecimal principal, final BigDecimal interest, final BigDecimal fee, final BigDecimal penalty,
-                final LocalDate since) {
-            this.principal = principal;
-            this.interest = interest;
-            this.fee = fee;
-            this.penalty = penalty;
-            this.since = since;
         }
     }
 
