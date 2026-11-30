@@ -530,7 +530,7 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
             // ensure to post only after the commit
             afterCommitExecutor.execute(() -> postHookForLoanJournalEntries(loanDTO));
             // captures every transaction type this call journals, not just disbursement — independent of the webhook above
-            afterCommitExecutor.execute(() -> notifyOdooOfNewLoanTransactions(loanDTO));
+            // afterCommitExecutor.execute(() -> notifyOdooOfNewLoanTransactions(loanDTO));
         }
     }
 
