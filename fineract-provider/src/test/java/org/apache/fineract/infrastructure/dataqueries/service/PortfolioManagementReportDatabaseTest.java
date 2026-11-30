@@ -42,7 +42,8 @@ public class PortfolioManagementReportDatabaseTest {
     private static Connection connection;
 
     private record Row(String status, BigDecimal excessBalance, BigDecimal excessAmountPaid, BigDecimal amountPastDue,
-            int installmentsInArrears, int daysInArrears, BigDecimal emi, BigDecimal advance) {}
+            int installmentsInArrears, int daysInArrears, BigDecimal emi, BigDecimal advance, BigDecimal redraw, String dateClosed,
+            String generatedOn) {}
 
     @BeforeAll
     static void connect() throws Exception {
@@ -79,7 +80,8 @@ public class PortfolioManagementReportDatabaseTest {
                 assertTrue(rs.next(), "loan " + loanId + " not in the report at " + asOn);
                 return new Row(rs.getString("Loan Status"), rs.getBigDecimal("Excess Balance"), rs.getBigDecimal("Excess Amount Paid"),
                         rs.getBigDecimal("Amount Past Due"), rs.getInt("Installment in Arrears"), rs.getInt("Days in Arrears"),
-                        rs.getBigDecimal("EMI"), rs.getBigDecimal("Advance Payment Balance"));
+                        rs.getBigDecimal("EMI"), rs.getBigDecimal("Advance Payment Balance"), rs.getBigDecimal("Redraw Balance"),
+                        rs.getString("Date Closed"), rs.getString("Generated On"));
             }
         } finally {
             connection.rollback();
@@ -122,7 +124,7 @@ public class PortfolioManagementReportDatabaseTest {
         final Row row = run(403164, "2026-08-12");
         assertEquals("Written Off", row.status());
         assertAmount("0", row.excessBalance());
-        assertAmount("0", row.excessAmountPaid());
+        assertAmount("1000", row.excessAmountPaid());
     }
 
     @Test
@@ -197,5 +199,51 @@ public class PortfolioManagementReportDatabaseTest {
         final Row row = run(388537, "2026-08-12");
         assertEquals("Closed", row.status());
         assertAmount("0", row.advance());
+    }
+
+    @Test
+    @DisplayName("A loan whose whole excess went to its redraw account is Closed and shows that amount as Redraw Balance")
+    public void redrawnExcessMovesToRedrawBalance() throws SQLException {
+        final Row row = run(387936, "2026-08-12");
+        assertEquals("Closed", row.status());
+        assertAmount("0", row.excessBalance());
+        assertAmount("0.32", row.redraw());
+        assertAmount("0.32", row.excessAmountPaid());
+    }
+
+    @Test
+    @DisplayName("A loan that CBS closed with only cents left in its overpayment portions stays Closed")
+    public void closedLoanWithCentResidueStaysClosed() throws SQLException {
+        final Row row = run(388706, "2026-08-12");
+        assertEquals("Closed", row.status());
+        assertAmount("0", row.excessBalance());
+    }
+
+    @Test
+    @DisplayName("An Overpaid loan keeps its net excess, closes on the first overpaying payment and shows gross Excess Amount Paid")
+    public void overpaidLoanClosesOnFirstOverpayment() throws SQLException {
+        final Row row = run(403094, "2026-08-12");
+        assertEquals("Overpaid", row.status());
+        assertAmount("8000", row.excessBalance());
+        assertAmount("16000", row.excessAmountPaid());
+        assertAmount("8000", row.redraw());
+        assertEquals("2026-03-30", row.dateClosed());
+    }
+
+    @Test
+    @DisplayName("A rescheduled loan is Closed (Rescheduled) only from its reschedule date")
+    public void rescheduledStatusFollowsTheRescheduleDate() throws SQLException {
+        final Row before = run(389076, "2024-10-07");
+        assertEquals("Closed", before.status());
+        assertEquals("2024-09-30", before.dateClosed());
+        final Row on = run(389076, "2024-10-08");
+        assertEquals("Closed (Rescheduled)", on.status());
+        assertEquals("2024-10-08", on.dateClosed());
+    }
+
+    @Test
+    @DisplayName("Generated On is labelled UTC")
+    public void generatedOnIsLabelledUtc() throws SQLException {
+        assertTrue(run(387936, "2026-08-12").generatedOn().endsWith(" UTC"));
     }
 }
