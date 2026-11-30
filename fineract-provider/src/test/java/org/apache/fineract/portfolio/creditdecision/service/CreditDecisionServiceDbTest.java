@@ -133,6 +133,7 @@ class CreditDecisionServiceDbTest {
         new Liquibase("CGLT-849_kill_switch.xml", parts, database).update("");
         new Liquibase("CGLT-849_exception_override.xml", parts, database).update("");
         new Liquibase("CGLT-849_log_next_step_widen.xml", parts, database).update("");
+        new Liquibase("CGLT-883_decision_log_contract.xml", parts, database).update("");
 
         context = mock(PlatformSecurityContext.class);
         service = new CreditDecisionService(jdbc, context);
