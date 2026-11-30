@@ -25,14 +25,18 @@ import com.google.gson.JsonParser;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import lombok.Getter;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome;
 
 /**
- * Reads what the decision engine replied. The engine owns the decision: this only picks the recommendation, score, risk
- * tier, maximum exposure, model version and reason codes out of the reply so they can be shown. Field names follow the
- * Credit Scoring Process Flow (recommendation, riskTier, maxAllowedExposure, modelVersion, scoringStatus, reasonCodes,
- * eligibilityResults.failedRules). The first draft's names (decision, outcome, result, reasons, engine) are still read.
+ * Reads what the decision engine replied. The engine owns the decision: this extracts the full 16-parameter response
+ * contract (decisionId, requestId, loanId, decisionScenario, trancheNumber, decision, recommendedAction, failedRules,
+ * passedRules, notApplicableRules, deferredRules, failureReasons, missingFields, policyVersion, decisionTimestamp,
+ * assessmentStatus) alongside score, riskTier, maxAllowedExposure, modelVersion and reasonCodes.
+ *
+ * <p>Responses with {@code assessmentStatus} of {@code INCOMPLETE} or {@code FAILED} are marked unusable for automated
+ * workflow handoff while preserving every extracted parameter for logging and investigation.
  */
 @Getter
 public final class CreditDecisionEngineReply {
@@ -40,28 +44,67 @@ public final class CreditDecisionEngineReply {
     /** The only directives the screens know how to act on and show. */
     public static final List<String> DECISIONS = CreditDecisionOutcome.ALL;
 
+    public static final String STATUS_COMPLETED = "COMPLETED";
+    public static final String STATUS_INCOMPLETE = "INCOMPLETE";
+    public static final String STATUS_FAILED = "FAILED";
+
     private final String decision;
     private final BigDecimal score;
     private final String reasonCodes;
     private final String riskTier;
     private final BigDecimal maxExposure;
     private final String modelVersion;
-    /** Why the reply could not be used, when it could not. */
+    /** 16-parameter engine contract fields (CGLT-883 / CGLT-884). */
+    private final String decisionId;
+    private final String requestId;
+    private final Long loanId;
+    private final String decisionScenario;
+    private final Integer trancheNumber;
+    private final String recommendedAction;
+    private final String failedRulesJson;
+    private final String passedRulesJson;
+    private final String notApplicableRulesJson;
+    private final String deferredRulesJson;
+    private final String failureReasonsJson;
+    private final String missingFieldsJson;
+    private final String policyVersion;
+    private final String decisionTimestamp;
+    private final String assessmentStatus;
+    /** Why the reply could not be used for automated handoff, when it could not. */
     private final String problem;
 
     private CreditDecisionEngineReply(final String decision, final BigDecimal score, final String reasonCodes, final String riskTier,
-            final BigDecimal maxExposure, final String modelVersion, final String problem) {
+            final BigDecimal maxExposure, final String modelVersion, final String decisionId, final String requestId, final Long loanId,
+            final String decisionScenario, final Integer trancheNumber, final String recommendedAction, final String failedRulesJson,
+            final String passedRulesJson, final String notApplicableRulesJson, final String deferredRulesJson,
+            final String failureReasonsJson, final String missingFieldsJson, final String policyVersion, final String decisionTimestamp,
+            final String assessmentStatus, final String problem) {
         this.decision = decision;
         this.score = score;
         this.reasonCodes = reasonCodes;
         this.riskTier = riskTier;
         this.maxExposure = maxExposure;
         this.modelVersion = modelVersion;
+        this.decisionId = decisionId;
+        this.requestId = requestId;
+        this.loanId = loanId;
+        this.decisionScenario = decisionScenario;
+        this.trancheNumber = trancheNumber;
+        this.recommendedAction = recommendedAction;
+        this.failedRulesJson = failedRulesJson;
+        this.passedRulesJson = passedRulesJson;
+        this.notApplicableRulesJson = notApplicableRulesJson;
+        this.deferredRulesJson = deferredRulesJson;
+        this.failureReasonsJson = failureReasonsJson;
+        this.missingFieldsJson = missingFieldsJson;
+        this.policyVersion = policyVersion;
+        this.decisionTimestamp = decisionTimestamp;
+        this.assessmentStatus = assessmentStatus;
         this.problem = problem;
     }
 
     public boolean usable() {
-        return decision != null;
+        return problem == null && decision != null;
     }
 
     public static CreditDecisionEngineReply parse(final String body) {
@@ -76,27 +119,64 @@ public final class CreditDecisionEngineReply {
             return unusable("The engine reply is not valid JSON");
         }
 
-        final String status = text(root, "scoringStatus");
-        if (status != null && !"COMPLETED".equalsIgnoreCase(status.trim())) {
-            return unusable("The engine did not finish scoring (scoring status " + status.trim() + ")");
-        }
+        final String decisionId = cutOrNull(text(root, "decisionId"), 100);
+        final String requestId = cutOrNull(text(root, "requestId"), 100);
+        final Long loanId = wholeLong(root, "loanId");
+        final String decisionScenario = cutOrNull(text(root, "decisionScenario"), 60);
+        final Integer trancheNumber = wholeInt(root, "trancheNumber");
+        final String recommendedAction = cutOrNull(text(root, "recommendedAction"), 120);
+        final String failedRulesJson = jsonArrayOrNull(root, "failedRules", "eligibilityResults", "failedRules");
+        final String passedRulesJson = jsonArrayOrNull(root, "passedRules", "eligibilityResults", "passedRules");
+        final String notApplicableRulesJson = jsonArrayOrNull(root, "notApplicableRules", "eligibilityResults", "notApplicableRules");
+        final String deferredRulesJson = jsonArrayOrNull(root, "deferredRules", "eligibilityResults", "deferredRules");
+        final String failureReasonsJson = jsonArrayOrNull(root, "failureReasons", null, null);
+        final String missingFieldsJson = jsonArrayOrNull(root, "missingFields", null, null);
+        final String model = cutOrNull(text(root, "modelVersion", "engine"), 100);
+        final String policyVersion = cutOrNull(text(root, "policyVersion"), 100);
+        final String decisionTimestamp = cutOrNull(text(root, "decisionTimestamp"), 64);
+        final String rawStatus = text(root, "assessmentStatus", "scoringStatus");
+        final String assessmentStatus = rawStatus == null ? null : cut(rawStatus, 20).toUpperCase(Locale.ROOT);
+        final String tier = cutOrNull(text(root, "riskTier"), 30);
+        final BigDecimal score = number(root, "score");
+        final BigDecimal maxExposure = number(root, "maxAllowedExposure");
+        final String reasonCodes = reasons(root);
+
         final String rawDecision = text(root, "recommendation", "decision", "outcome", "result");
+        final String normalizedDecision = rawDecision == null ? null : CreditDecisionOutcome.normalise(rawDecision);
+
+        if (assessmentStatus != null && !STATUS_COMPLETED.equalsIgnoreCase(assessmentStatus)) {
+            return new CreditDecisionEngineReply(normalizedDecision, score, reasonCodes, tier, maxExposure, model, decisionId, requestId,
+                    loanId, decisionScenario, trancheNumber, recommendedAction, failedRulesJson, passedRulesJson, notApplicableRulesJson,
+                    deferredRulesJson, failureReasonsJson, missingFieldsJson, policyVersion, decisionTimestamp, assessmentStatus,
+                    "The engine did not finish scoring (assessment status " + assessmentStatus + ")");
+        }
         if (rawDecision == null) {
-            return unusable("The engine reply has no recommendation");
+            return new CreditDecisionEngineReply(null, score, reasonCodes, tier, maxExposure, model, decisionId, requestId, loanId,
+                    decisionScenario, trancheNumber, recommendedAction, failedRulesJson, passedRulesJson, notApplicableRulesJson,
+                    deferredRulesJson, failureReasonsJson, missingFieldsJson, policyVersion, decisionTimestamp,
+                    assessmentStatus == null ? STATUS_FAILED : assessmentStatus, "The engine reply has no recommendation");
         }
-        final String decision = CreditDecisionOutcome.normalise(rawDecision);
-        if (decision == null) {
-            return unusable("The engine returned the recommendation '" + rawDecision
-                    + "'. Expected AUTO_APPROVE, IC_REVIEW_REQUIRED or INELIGIBLE");
+        if (normalizedDecision == null) {
+            return new CreditDecisionEngineReply(null, score, reasonCodes, tier, maxExposure, model, decisionId, requestId, loanId,
+                    decisionScenario, trancheNumber, recommendedAction, failedRulesJson, passedRulesJson, notApplicableRulesJson,
+                    deferredRulesJson, failureReasonsJson, missingFieldsJson, policyVersion, decisionTimestamp,
+                    assessmentStatus == null ? STATUS_FAILED : assessmentStatus,
+                    "The engine returned the recommendation '" + rawDecision
+                            + "'. Expected AUTO_APPROVE, IC_REVIEW_REQUIRED or INELIGIBLE");
         }
-        final String tier = text(root, "riskTier");
-        final String model = text(root, "modelVersion", "engine");
-        return new CreditDecisionEngineReply(decision, number(root, "score"), reasons(root), tier == null ? null : cut(tier, 30),
-                number(root, "maxAllowedExposure"), model == null ? null : cut(model, 100), null);
+        return new CreditDecisionEngineReply(normalizedDecision, score, reasonCodes, tier, maxExposure, model, decisionId, requestId,
+                loanId, decisionScenario, trancheNumber, recommendedAction, failedRulesJson, passedRulesJson, notApplicableRulesJson,
+                deferredRulesJson, failureReasonsJson, missingFieldsJson, policyVersion, decisionTimestamp,
+                assessmentStatus == null ? STATUS_COMPLETED : assessmentStatus, null);
     }
 
     private static CreditDecisionEngineReply unusable(final String problem) {
-        return new CreditDecisionEngineReply(null, null, null, null, null, null, problem);
+        return new CreditDecisionEngineReply(null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
+                null, null, null, null, STATUS_FAILED, problem);
+    }
+
+    private static String cutOrNull(final String text, final int max) {
+        return text == null ? null : cut(text, max);
     }
 
     private static String cut(final String text, final int max) {
@@ -126,8 +206,49 @@ public final class CreditDecisionEngineReply {
         }
     }
 
+    private static Long wholeLong(final JsonObject root, final String name) {
+        final JsonElement e = root.get(name);
+        if (e == null || !e.isJsonPrimitive()) {
+            return null;
+        }
+        try {
+            return Long.valueOf(e.getAsString().trim());
+        } catch (final NumberFormatException ex) {
+            return null;
+        }
+    }
+
+    private static Integer wholeInt(final JsonObject root, final String name) {
+        final JsonElement e = root.get(name);
+        if (e == null || !e.isJsonPrimitive()) {
+            return null;
+        }
+        try {
+            return Integer.valueOf(e.getAsString().trim());
+        } catch (final NumberFormatException ex) {
+            return null;
+        }
+    }
+
+    private static String jsonArrayOrNull(final JsonObject root, final String topName, final String nestedObj, final String nestedName) {
+        final JsonElement top = root.get(topName);
+        if (top != null && top.isJsonArray()) {
+            return top.toString();
+        }
+        if (nestedObj != null && nestedName != null) {
+            final JsonElement container = root.get(nestedObj);
+            if (container != null && container.isJsonObject()) {
+                final JsonElement nested = container.getAsJsonObject().get(nestedName);
+                if (nested != null && nested.isJsonArray()) {
+                    return nested.toString();
+                }
+            }
+        }
+        return null;
+    }
+
     private static String reasons(final JsonObject root) {
-        for (final String name : new String[] { "reasonCodes", "reasons" }) {
+        for (final String name : new String[] { "reasonCodes", "reasons", "failureReasons" }) {
             final JsonElement e = root.get(name);
             if (e == null || e.isJsonNull()) {
                 continue;
@@ -138,6 +259,11 @@ public final class CreditDecisionEngineReply {
                 for (final JsonElement item : array) {
                     if (item.isJsonPrimitive()) {
                         out.add(item.getAsString());
+                    } else if (item.isJsonObject()) {
+                        final String label = text(item.getAsJsonObject(), "reason", "message", "code", "rule", "name");
+                        if (label != null) {
+                            out.add(label);
+                        }
                     }
                 }
             } else if (e.isJsonPrimitive()) {
@@ -148,7 +274,6 @@ public final class CreditDecisionEngineReply {
                 return joined.length() > 500 ? joined.substring(0, 500) : joined;
             }
         }
-        // an ineligible reply may list only the knockout rules that failed
         final JsonElement eligibility = root.get("eligibilityResults");
         if (eligibility != null && eligibility.isJsonObject()) {
             final JsonElement failed = eligibility.getAsJsonObject().get("failedRules");
@@ -157,6 +282,11 @@ public final class CreditDecisionEngineReply {
                 for (final JsonElement item : failed.getAsJsonArray()) {
                     if (item.isJsonPrimitive()) {
                         out.add(item.getAsString());
+                    } else if (item.isJsonObject()) {
+                        final String label = text(item.getAsJsonObject(), "rule", "code", "name", "reason");
+                        if (label != null) {
+                            out.add(label);
+                        }
                     }
                 }
                 if (!out.isEmpty()) {

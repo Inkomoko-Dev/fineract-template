@@ -571,18 +571,53 @@ public class CreditDecisionService {
             problems.put("status", "Status must be DECIDED, HELD or AWAITING");
         }
         CreditDecisionRules.throwIfAny(problems);
+
+        final String requestHash = CreditDecisionHash.sha256(entry.getRequestJson());
+        final String replyHash = CreditDecisionHash.sha256(entry.getReplyJson());
+        boolean duplicateConflict = entry.isDuplicateConflict();
+        String workflowState = entry.getWorkflowState();
+
+        // CGLT-883 idempotency: deduplicate identical decisionId payloads; preserve conflicting duplicates for investigation.
+        final String decisionId = entry.getDecisionId() == null || entry.getDecisionId().isBlank() ? null : entry.getDecisionId().trim();
+        if (decisionId != null) {
+            final List<Map<String, Object>> existing = jdbcTemplate.queryForList(
+                    "SELECT id, reply_hash, decision, assessment_status FROM m_credit_decision_log WHERE decision_id = ? "
+                            + "AND duplicate_conflict = FALSE ORDER BY id ASC LIMIT 1",
+                    decisionId);
+            if (!existing.isEmpty()) {
+                final Map<String, Object> first = existing.get(0);
+                final String existingHash = (String) first.get("reply_hash");
+                final String existingDecision = (String) first.get("decision");
+                final String existingAssessmentStatus = (String) first.get("assessment_status");
+                final boolean samePayload = (replyHash != null && replyHash.equals(existingHash))
+                        || (replyHash == null && existingHash == null && java.util.Objects.equals(entry.getDecision(), existingDecision)
+                                && java.util.Objects.equals(entry.getAssessmentStatus(), existingAssessmentStatus));
+                if (samePayload) {
+                    return ((Number) first.get("id")).longValue();
+                }
+                duplicateConflict = true;
+                workflowState = "BLOCKED_CONFLICT";
+            }
+        }
+
         final ConnectionData conn = connection();
         return insert(
                 "INSERT INTO m_credit_decision_log (application_ref, loan_id, customer_ref, profile_id, profile_name, version_no, mode, "
                         + "provider, status, decision, score, reason_codes, reply_ms, next_step, request_json, reply_json, created_on, "
-                        + "risk_tier, max_exposure, model_version, request_id, request_hash, reply_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        + "risk_tier, max_exposure, model_version, request_id, request_hash, reply_hash, decision_id, decision_scenario, "
+                        + "tranche_number, recommended_action, failed_rules_json, passed_rules_json, not_applicable_rules_json, "
+                        + "deferred_rules_json, failure_reasons_json, missing_fields_json, policy_version, decision_timestamp, "
+                        + "assessment_status, workflow_state, duplicate_conflict) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 entry.getApplicationRef().trim(), entry.getLoanId(), entry.getCustomerRef(), entry.getProfileId(), entry.getProfileName(),
                 entry.getVersionNo(), entry.getMode(),
                 entry.getProvider() == null || entry.getProvider().isBlank() ? conn.getProvider() : entry.getProvider(), status,
                 entry.getDecision(), entry.getScore(), entry.getReasonCodes(), entry.getReplyMs(), truncateNextStep(entry.getNextStep()),
                 entry.getRequestJson(), entry.getReplyJson(), Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem()), entry.getRiskTier(),
-                entry.getMaxExposure(), entry.getModelVersion(), entry.getRequestId(), CreditDecisionHash.sha256(entry.getRequestJson()),
-                CreditDecisionHash.sha256(entry.getReplyJson()));
+                entry.getMaxExposure(), entry.getModelVersion(), entry.getRequestId(), requestHash, replyHash, decisionId,
+                entry.getDecisionScenario(), entry.getTrancheNumber(), entry.getRecommendedAction(), entry.getFailedRulesJson(),
+                entry.getPassedRulesJson(), entry.getNotApplicableRulesJson(), entry.getDeferredRulesJson(), entry.getFailureReasonsJson(),
+                entry.getMissingFieldsJson(), entry.getPolicyVersion(), entry.getDecisionTimestamp(), entry.getAssessmentStatus(),
+                workflowState, duplicateConflict);
     }
 
     /** Matches m_credit_decision_log.next_step (VARCHAR(500) after CGLT-849 widen). */
