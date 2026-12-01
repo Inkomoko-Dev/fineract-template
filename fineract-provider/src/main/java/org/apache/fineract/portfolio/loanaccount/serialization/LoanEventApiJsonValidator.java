@@ -365,10 +365,13 @@ public final class LoanEventApiJsonValidator {
     /**
      * Resolves the payment MFI for posting. Request validation already checks an explicit posting code.
      */
-    public String resolveDisbursementPaymentMfiCode(final String postingCode, final String storedCode) {
-        final String explicitCode = StringUtils.trimToNull(postingCode);
-        if (explicitCode != null) {
-            return explicitCode;
+    public String resolveDisbursementPaymentMfiCode(final boolean postingCodeProvided, final String postingCode, final String storedCode) {
+        if (postingCodeProvided) {
+            final String normalized = StringUtils.trimToNull(postingCode);
+            final List<ApiParameterError> errors = new ArrayList<>();
+            validatePaymentMfiCode(new DataValidatorBuilder(errors).resource("loan"), normalized);
+            throwExceptionIfValidationWarningsExist(errors);
+            return normalized;
         }
         final String inheritedCode = StringUtils.trimToNull(storedCode);
         if (inheritedCode != null
@@ -395,6 +398,10 @@ public final class LoanEventApiJsonValidator {
 
         // MFI code must be alphanumeric (letters, numbers, hyphens, underscores, spaces, slashes only)
         final String mfiCode = this.fromApiJsonHelper.extractStringNamed("mfiCode", element);
+        validatePaymentMfiCode(baseDataValidator, mfiCode);
+    }
+
+    private void validatePaymentMfiCode(final DataValidatorBuilder baseDataValidator, final String mfiCode) {
         baseDataValidator.reset().parameter("mfiCode").value(mfiCode).ignoreIfNull().notExceedingLengthOf(PAYMENT_MFI_CODE_MAX_LENGTH)
                 .matchesRegularExpression(PAYMENT_MFI_CODE_PATTERN, "MFI Code can only contain letters, numbers, spaces, - _ /");
     }
