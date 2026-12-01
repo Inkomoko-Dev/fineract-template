@@ -32,6 +32,7 @@ import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRu
 import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.apache.fineract.notification.service.NotificationWritePlatformService;
 import org.apache.fineract.useradministration.domain.AppUser;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -50,6 +51,10 @@ public class CreditDecisionMakerChecker {
     private final PortfolioCommandSourceWritePlatformService commandSourceService;
     private final CommandSourceRepository commandSourceRepository;
     private final FromJsonHelper fromJsonHelper;
+    private final NotificationWritePlatformService notifications;
+
+    /** The notification object type of a credit decision version decision (CGLT-886). */
+    static final String OBJECT_TYPE = "CREDIT_DECISION";
 
     /** Files the task that activates the version, in the name of the signed-in user (the maker). Returns the task id. */
     @Transactional
@@ -114,6 +119,18 @@ public class CreditDecisionMakerChecker {
         }
         task.markAsRejected(checker, ZonedDateTime.now(DateUtils.getDateTimeZoneOfTenant()));
         commandSourceRepository.save(task);
+    }
+
+    /**
+     * Tells the maker of the task that the checker decided it, so the maker does not have to find out from the profile page.
+     * Nobody is told about their own decision, which a checker with self-approval allowed can make.
+     */
+    @Transactional
+    public void tellMaker(final Long taskId, final Long profileId, final String action, final String message) {
+        final AppUser checker = context.authenticatedUser();
+        commandSourceRepository.findById(taskId).map(CommandSource::getMaker).map(AppUser::getId)
+                .filter(makerId -> !makerId.equals(checker.getId()))
+                .ifPresent(makerId -> notifications.notify(makerId, OBJECT_TYPE, profileId, action, checker.getId(), message, true));
     }
 
     private boolean hasCheckerPermission() {

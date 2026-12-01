@@ -68,16 +68,22 @@ public class CreditDecisionPolicyWorkflow {
         if (!executedByCommandHandler) {
             service.approve(profileId, versionNo);
         }
-        return service.profile(profileId);
+        final ProfileData profile = service.profile(profileId);
+        makerChecker.tellMaker(taskId, profileId, "POLICY_APPROVED",
+                "Credit decision policy version " + versionNo + " of " + profile.getName() + " was approved.");
+        return profile;
     }
 
     /** The checker turns the version down with the reason. Same as rejecting the task in the Checker Inbox. */
     @Transactional
     public ProfileData reject(final Long profileId, final int versionNo, final String reason) {
         final Long taskId = service.makerCheckerIdOf(profileId, versionNo);
-        final ProfileData profile = service.reject(profileId, versionNo, reason);
+        service.reject(profileId, versionNo, reason);
         if (taskId != null) {
             makerChecker.reject(taskId, reason);
+            final ProfileData profile = service.profile(profileId);
+            makerChecker.tellMaker(taskId, profileId, "POLICY_REJECTED",
+                    "Credit decision policy version " + versionNo + " of " + profile.getName() + " was sent back: " + reason);
         }
         return service.profile(profileId);
     }

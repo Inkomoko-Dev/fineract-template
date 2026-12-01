@@ -92,6 +92,7 @@ class CreditDecisionLoanServiceDbTest {
     private CreditDecisionService profiles;
     private CreditDecisionLoanService service;
     private CreditDecisionLoanFacts facts;
+    private CreditDecisionKillSwitch killSwitch;
     private ScriptedEngine engine;
     private List<Object> published;
     private PlatformSecurityContext context;
@@ -166,6 +167,10 @@ class CreditDecisionLoanServiceDbTest {
         new Liquibase("CGLT-846_credit_decision_profiles.xml", files, database).update("");
         new Liquibase("CGLT-846_loan_credit_decision.xml", files, database).update("");
         new Liquibase("CGLT-846_policy_maker_checker.xml", files, database).update("");
+        new Liquibase("CGLT-847_decision_log_hashes.xml", files, database).update("");
+        new Liquibase("CGLT-849_kill_switch.xml", files, database).update("");
+        new Liquibase("CGLT-849_exception_override.xml", files, database).update("");
+        new Liquibase("CGLT-849_log_next_step_widen.xml", files, database).update("");
 
         context = mock(PlatformSecurityContext.class);
         actAs("credit.analyst");
@@ -173,8 +178,9 @@ class CreditDecisionLoanServiceDbTest {
         facts = new CreditDecisionLoanFacts(jdbc);
         engine = new ScriptedEngine();
         published = new ArrayList<>();
+        killSwitch = new CreditDecisionKillSwitch(jdbc, context, profiles);
         service = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none());
+                CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch);
     }
 
     @AfterEach
@@ -292,7 +298,8 @@ class CreditDecisionLoanServiceDbTest {
     @Test
     void migrationAddsTheTableAndTheThreePermissionsForTheSuperUser() {
         assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM m_permission WHERE entity_name = 'CREDITDECISIONLOAN'", Integer.class));
-        assertEquals(10, jdbc.queryForObject("SELECT COUNT(*) FROM m_role_permission", Integer.class));
+        assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM m_role_permission rp JOIN m_permission p ON p.id = rp.permission_id "
+                + "WHERE p.entity_name = 'CREDITDECISIONLOAN'", Integer.class));
     }
 
     @Test
@@ -582,7 +589,7 @@ class CreditDecisionLoanServiceDbTest {
         final long[] clock = { 1_000_000L };
         final CreditDecisionCircuitBreaker breaker = new CreditDecisionCircuitBreaker(2, 60_000, () -> clock[0]);
         final CreditDecisionLoanService guarded = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                breaker, CreditDecisionBackoff.none());
+                breaker, CreditDecisionBackoff.none(), killSwitch);
         final long first = readyApplication();
         final long second = readyApplication("A-2");
         final long third = readyApplication("A-3");
@@ -614,7 +621,7 @@ class CreditDecisionLoanServiceDbTest {
     void aRefusalFromTheEngineDoesNotCountAsAFailureOfTheEngine() {
         final CreditDecisionCircuitBreaker breaker = new CreditDecisionCircuitBreaker(2, 60_000, () -> 0L);
         final CreditDecisionLoanService guarded = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                breaker, CreditDecisionBackoff.none());
+                breaker, CreditDecisionBackoff.none(), killSwitch);
         final long loanId = readyApplication();
         for (int i = 0; i < 4; i++) {
             engine.script.add(new CreditDecisionEngineTransport.Response(400, "bad request"));
@@ -1237,7 +1244,7 @@ class CreditDecisionLoanServiceDbTest {
                         Thread.currentThread().interrupt();
                     }
                     return reply("{\"recommendation\":\"AUTO_APPROVE\"}");
-                }, published::add, CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none());
+                }, published::add, CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch);
 
         final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
         try {
