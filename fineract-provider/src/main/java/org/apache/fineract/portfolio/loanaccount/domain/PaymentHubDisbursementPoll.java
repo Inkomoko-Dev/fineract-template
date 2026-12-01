@@ -49,6 +49,17 @@ public class PaymentHubDisbursementPoll extends AbstractPersistableCustom {
     @Column(name = "payment_type_id")
     private Long paymentTypeId;
 
+    @Column(name = "posting_mfi_code", length = 50)
+    private String postingMfiCode;
+
+    public String getPostingMfiCode() {
+        return this.postingMfiCode;
+    }
+
+    public void setPostingMfiCode(final String postingMfiCode) {
+        this.postingMfiCode = postingMfiCode;
+    }
+
     @Column(name = "actual_disbursement_date")
     private LocalDate actualDisbursementDate;
 
