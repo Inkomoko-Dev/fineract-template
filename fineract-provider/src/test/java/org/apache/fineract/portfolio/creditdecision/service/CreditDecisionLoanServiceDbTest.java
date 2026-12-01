@@ -166,6 +166,8 @@ class CreditDecisionLoanServiceDbTest {
                 + "is_due_diligence_signed TINYINT(1), is_reject_due_diligence TINYINT(1), due_diligence_recommended_amount DECIMAL(19,6), "
                 + "due_diligence_term_frequency INT, due_diligence_term_period_frequency_type INT)");
         jdbc.update("INSERT INTO m_role (name) VALUES ('Super user')");
+        // the head office: every client in these tests sits in it unless a test moves it
+        jdbc.update("INSERT INTO m_office (hierarchy) VALUES ('.')");
         jdbc.update("INSERT INTO m_product_loan (name, currency_code) VALUES ('Business loan - individual', 'KES'), "
                 + "('Digital micro-loan', 'RWF')");
         product = jdbc.queryForObject("SELECT id FROM m_product_loan WHERE currency_code = 'KES'", Long.class);
@@ -250,7 +252,8 @@ class CreditDecisionLoanServiceDbTest {
     }
 
     private long client(final String accountNo) {
-        jdbc.update("INSERT INTO m_client (account_no, date_of_birth, submittedon_date) VALUES (?, '1990-05-01', '2024-11-01')", accountNo);
+        jdbc.update("INSERT INTO m_client (account_no, date_of_birth, submittedon_date, office_id) "
+                + "VALUES (?, '1990-05-01', '2024-11-01', (SELECT id FROM m_office WHERE hierarchy = '.'))", accountNo);
         return jdbc.queryForObject("SELECT id FROM m_client WHERE account_no = ?", Long.class, accountNo);
     }
 
@@ -488,6 +491,7 @@ class CreditDecisionLoanServiceDbTest {
     void theDecisionIsRefusedOutsideTheUsersOfficesAndForAnApplicationWithNoOffice() {
         final long loanId = readyApplication();
         // no office on the application: refused even for a user who may see every office
+        jdbc.update("UPDATE m_client SET office_id = NULL WHERE id = (SELECT client_id FROM m_loan WHERE id = ?)", loanId);
         assertThrows(NoAuthorizationException.class, () -> service.read(loanId));
         assertThrows(NoAuthorizationException.class, () -> service.history(loanId));
 
