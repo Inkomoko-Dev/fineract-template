@@ -87,6 +87,7 @@ public class CreditDecisionExceptionOverride {
 
     @Transactional(readOnly = true)
     public OverrideData pendingForLoan(final Long loanId) {
+        loans.assertAccess(loanId);
         final List<OverrideData> rows = jdbc.query(
                 "SELECT id, loan_id, action, status, note, requested_by, requested_on, decided_by, decided_on, decision_note "
                         + "FROM m_credit_decision_exception_override WHERE loan_id = ? AND status = ? ORDER BY id DESC LIMIT 1",
@@ -96,6 +97,7 @@ public class CreditDecisionExceptionOverride {
 
     @Transactional
     public OverrideData request(final Long loanId, final RequestBody body) {
+        loans.assertAccess(loanId); // not-found for unknown loan, refused outside the user's offices
         final Map<String, String> problems = new LinkedHashMap<>();
         final String action = body.getAction() == null ? "" : body.getAction().trim().toUpperCase(Locale.ROOT);
         if (!ACTIONS.contains(action)) {
@@ -106,7 +108,6 @@ public class CreditDecisionExceptionOverride {
             problems.put("note", "The note can be at most 500 characters");
         }
         CreditDecisionRules.throwIfAny(problems);
-        loans.status(loanId); // not-found for unknown loan
         requireOnExceptionQueue(loanId);
         if (pendingForLoan(loanId) != null) {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.exception.override.pending",
@@ -123,6 +124,7 @@ public class CreditDecisionExceptionOverride {
     @Transactional
     public LoanDecisionData approve(final Long overrideId, final DecideBody body) {
         final OverrideData pending = requirePending(overrideId);
+        loans.assertAccess(pending.getLoanId());
         final String checker = context.authenticatedUser().getUsername();
         if (checker.equalsIgnoreCase(pending.getRequestedBy())) {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.exception.override.same.user",
@@ -150,6 +152,7 @@ public class CreditDecisionExceptionOverride {
     @Transactional
     public OverrideData cancel(final Long overrideId, final DecideBody body) {
         final OverrideData pending = requirePending(overrideId);
+        loans.assertAccess(pending.getLoanId());
         final String user = context.authenticatedUser().getUsername();
         final boolean maker = user.equalsIgnoreCase(pending.getRequestedBy());
         if (!maker) {

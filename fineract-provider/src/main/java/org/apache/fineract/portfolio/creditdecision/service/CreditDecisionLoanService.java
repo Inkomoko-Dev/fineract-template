@@ -35,6 +35,8 @@ import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRu
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.security.exception.NoAuthorizationException;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.apache.fineract.organisation.office.domain.OfficeAccessPredicate;
+import org.apache.fineract.organisation.office.domain.OfficeAccessScope;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionCatalogue;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.ActiveProfileData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.CatalogueItem;
@@ -661,15 +663,34 @@ public class CreditDecisionLoanService {
     public List<ExceptionData> exceptions() {
         final Timestamp now = now();
         final Timestamp stale = staleBefore(profiles.connection(), now);
-        return jdbc.query("SELECT d.loan_id, l.account_no, c.account_no AS client_account_no, p.name AS product_name, d.request_status, "
-                + "d.error_message, d.failure_count, d.last_attempt_on, d.next_retry_on, d.alerted_on, d.request_id, d.send_started_on, "
-                + "o.id AS override_id, o.action AS override_action, o.requested_by AS override_by "
-                + "FROM m_loan_credit_decision d JOIN m_loan l ON l.id = d.loan_id JOIN m_product_loan p ON p.id = l.product_id "
-                + "LEFT JOIN m_client c ON c.id = l.client_id "
-                + "LEFT JOIN m_credit_decision_exception_override o ON o.loan_id = d.loan_id AND o.status = 'PENDING' "
-                + "WHERE d.required = TRUE AND l.loan_status_id = ? AND (d.request_status = ? "
-                + "OR (d.request_status = ? AND d.error_message IS NOT NULL) OR d.send_started_on < ?) "
-                + "ORDER BY COALESCE(d.last_attempt_on, d.send_started_on) ASC, d.loan_id ASC LIMIT " + MAX_EXCEPTIONS,
+        final OfficeAccessScope scope = context.officeAccessScope();
+        final StringBuilder sql = new StringBuilder(
+                "SELECT d.loan_id, l.account_no, c.account_no AS client_account_no, p.name AS product_name, d.request_status, "
+                        + "d.error_message, d.failure_count, d.last_attempt_on, d.next_retry_on, d.alerted_on, d.request_id, d.send_started_on, "
+                        + "o.id AS override_id, o.action AS override_action, o.requested_by AS override_by "
+                        + "FROM m_loan_credit_decision d JOIN m_loan l ON l.id = d.loan_id JOIN m_product_loan p ON p.id = l.product_id "
+                        + "LEFT JOIN m_client c ON c.id = l.client_id "
+                        + "LEFT JOIN m_credit_decision_exception_override o ON o.loan_id = d.loan_id AND o.status = 'PENDING' ");
+        final List<Object> args = new ArrayList<>();
+        args.add(SUBMITTED_AND_PENDING_APPROVAL);
+        args.add(CreditDecisionLoanData.FAILED);
+        args.add(CreditDecisionLoanData.NOT_SENT);
+        args.add(stale);
+        final StringBuilder where = new StringBuilder(
+                "WHERE d.required = TRUE AND l.loan_status_id = ? AND (d.request_status = ? "
+                        + "OR (d.request_status = ? AND d.error_message IS NOT NULL) OR d.send_started_on < ?) ");
+        if (!scope.covers(".")) {
+            final OfficeAccessPredicate access = scope.predicate("co.hierarchy", "go.hierarchy");
+            sql.append("LEFT JOIN m_office co ON co.id = c.office_id LEFT JOIN m_group g ON g.id = l.group_id "
+                    + "LEFT JOIN m_office go ON go.id = g.office_id ");
+            where.append("AND (").append(access.getSql()).append(") ");
+            for (final Object arg : access.getArguments()) {
+                args.add(arg);
+            }
+        }
+        sql.append(where).append("ORDER BY COALESCE(d.last_attempt_on, d.send_started_on) ASC, d.loan_id ASC LIMIT ")
+                .append(MAX_EXCEPTIONS);
+        return jdbc.query(sql.toString(),
                 (rs, i) -> {
                     final Timestamp claimed = rs.getTimestamp("send_started_on");
                     final String status = rs.getString("request_status");
@@ -686,7 +707,7 @@ public class CreditDecisionLoanService {
                             .pendingOverrideId((Long) rs.getObject("override_id")).pendingOverrideAction(rs.getString("override_action"))
                             .pendingOverrideBy(rs.getString("override_by")).build();
                 },
-                SUBMITTED_AND_PENDING_APPROVAL, CreditDecisionLoanData.FAILED, CreditDecisionLoanData.NOT_SENT, stale);
+                args.toArray());
     }
 
     /**
