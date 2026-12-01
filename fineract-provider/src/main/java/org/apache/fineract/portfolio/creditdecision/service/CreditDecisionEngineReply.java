@@ -23,6 +23,9 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -107,6 +110,25 @@ public final class CreditDecisionEngineReply {
         return problem == null && decision != null;
     }
 
+    /**
+     * The calendar date the engine decided on, in the engine's own offset, for the date filters. Null when the timestamp
+     * cannot be read, in which case the filters fall back to the date CBS received the reply.
+     */
+    public static String decisionDateOf(final String decisionTimestamp) {
+        if (decisionTimestamp == null || decisionTimestamp.isBlank()) {
+            return null;
+        }
+        try {
+            return OffsetDateTime.parse(decisionTimestamp.trim()).toLocalDate().toString();
+        } catch (final DateTimeParseException e) {
+            try {
+                return LocalDateTime.parse(decisionTimestamp.trim()).toLocalDate().toString();
+            } catch (final DateTimeParseException ignored) {
+                return null;
+            }
+        }
+    }
+
     public static CreditDecisionEngineReply parse(final String body) {
         final JsonObject root;
         try {
@@ -144,7 +166,14 @@ public final class CreditDecisionEngineReply {
         final String rawDecision = text(root, "recommendation", "decision", "outcome", "result");
         final String normalizedDecision = rawDecision == null ? null : CreditDecisionOutcome.normalise(rawDecision);
 
-        if (assessmentStatus != null && !STATUS_COMPLETED.equalsIgnoreCase(assessmentStatus)) {
+        if (assessmentStatus == null) {
+            // a reply that does not say whether scoring completed is not taken as completed
+            return new CreditDecisionEngineReply(normalizedDecision, score, reasonCodes, tier, maxExposure, model, decisionId, requestId,
+                    loanId, decisionScenario, trancheNumber, recommendedAction, failedRulesJson, passedRulesJson, notApplicableRulesJson,
+                    deferredRulesJson, failureReasonsJson, missingFieldsJson, policyVersion, decisionTimestamp, STATUS_FAILED,
+                    "The engine reply does not say whether the assessment completed (assessmentStatus is missing)");
+        }
+        if (!STATUS_COMPLETED.equalsIgnoreCase(assessmentStatus)) {
             return new CreditDecisionEngineReply(normalizedDecision, score, reasonCodes, tier, maxExposure, model, decisionId, requestId,
                     loanId, decisionScenario, trancheNumber, recommendedAction, failedRulesJson, passedRulesJson, notApplicableRulesJson,
                     deferredRulesJson, failureReasonsJson, missingFieldsJson, policyVersion, decisionTimestamp, assessmentStatus,

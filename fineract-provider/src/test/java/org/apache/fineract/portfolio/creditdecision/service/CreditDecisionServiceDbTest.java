@@ -184,11 +184,12 @@ class CreditDecisionServiceDbTest {
     void migrationCreatesTablesPermissionsAndTheConnectionRow() {
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM m_credit_decision_connection", Integer.class));
         // the kill switch and exception override permissions (CGLT-849) are counted by their own tests
-        assertEquals(7, jdbc.queryForObject("SELECT COUNT(*) FROM m_permission WHERE entity_name LIKE 'CREDITDECISION%' "
+        assertEquals(8, jdbc.queryForObject("SELECT COUNT(*) FROM m_permission WHERE entity_name LIKE 'CREDITDECISION%' "
                 + "AND entity_name NOT IN ('CREDITDECISIONLOAN', 'CREDITDECISIONKILLSWITCH', 'CREDITDECISIONEXCEPTIONOVERRIDE')", Integer.class));
-        assertEquals(10, jdbc.queryForObject("SELECT COUNT(*) FROM m_role_permission rp JOIN m_permission p ON p.id = rp.permission_id "
+        assertEquals(11, jdbc.queryForObject("SELECT COUNT(*) FROM m_role_permission rp JOIN m_permission p ON p.id = rp.permission_id "
                 + "WHERE p.entity_name NOT IN ('CREDITDECISIONKILLSWITCH', 'CREDITDECISIONEXCEPTIONOVERRIDE')", Integer.class),
-                "the 5 profile permissions, the 3 per-loan ones and the 2 for activation through the Checker Inbox");
+                "the 5 profile permissions, the 3 per-loan ones, the 2 for activation through the Checker Inbox "
+                        + "and the payload permission added by CGLT-883");
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM c_configuration WHERE name = 'credit-decision-allow-self-approval'",
                 Integer.class));
         assertFalse(service.connection().isEnabled());
@@ -410,10 +411,13 @@ class CreditDecisionServiceDbTest {
         assertEquals(1, logs.page(filter(null, "0232")).getTotal());
         final LogEntryData row = logs.page(filter("AUTO_APPROVE", null)).getContent().get(0);
         assertNull(row.getRequestJson(), "the list leaves the request and reply out, they are read when an entry is opened");
-        final LogEntryData full = logs.entry(row.getId());
+        final LogEntryData full = logs.entry(row.getId(), true);
         assertEquals("{\"applicationId\":10231}", full.getRequestJson());
         assertEquals("{\"recommendation\":\"AUTO_APPROVE\"}", full.getReplyJson());
-        assertThrows(CreditDecisionLogNotFoundException.class, () -> logs.entry(999_999L));
+        final LogEntryData withoutPayloads = logs.entry(row.getId(), false);
+        assertNull(withoutPayloads.getRequestJson(), "a reader without payload access does not get the raw request");
+        assertNull(withoutPayloads.getReplyJson(), "a reader without payload access does not get the raw reply");
+        assertThrows(CreditDecisionLogNotFoundException.class, () -> logs.entry(999_999L, true));
         assertEquals("Engine A", row.getProvider(), "the provider defaults to the one configured when the entry was recorded");
         assertEquals(0, new BigDecimal("82").compareTo(row.getScore()));
         assertEquals("DECIDED", row.getStatus());

@@ -44,7 +44,7 @@ class CreditDecisionEngineReplyContractTest {
                 + "\"decisionScenario\":\"REPEAT_LOAN\","
                 + "\"trancheNumber\":2,"
                 + "\"decision\":\"GO\","
-                + "\"recommendedAction\":\"AUTO_APPROVE_LOAN\","
+                + "\"recommendedAction\":\"proceed\","
                 + "\"failedRules\":[],"
                 + "\"passedRules\":[{\"rule\":\"MIN_AGE\",\"evidence\":\"34 years\"}],"
                 + "\"notApplicableRules\":[{\"rule\":\"GUARANTOR_CHECK\",\"reason\":\"Not required\"}],"
@@ -65,7 +65,8 @@ class CreditDecisionEngineReplyContractTest {
         assertEquals("REPEAT_LOAN", reply.getDecisionScenario());
         assertEquals(2, reply.getTrancheNumber());
         assertEquals("AUTO_APPROVE", reply.getDecision());
-        assertEquals("AUTO_APPROVE_LOAN", reply.getRecommendedAction());
+        assertEquals("proceed", reply.getRecommendedAction());
+        assertEquals("2026-11-30", CreditDecisionEngineReply.decisionDateOf(reply.getDecisionTimestamp()));
         assertEquals("[]", reply.getFailedRulesJson());
         assertTrue(reply.getPassedRulesJson().contains("MIN_AGE"));
         assertTrue(reply.getNotApplicableRulesJson().contains("GUARANTOR_CHECK"));
@@ -101,6 +102,27 @@ class CreditDecisionEngineReplyContractTest {
         assertTrue(reply.getMissingFieldsJson().contains("national_id"));
         assertTrue(reply.getFailureReasonsJson().contains("Missing mandatory bureau fields"));
         assertNull(reply.getFailedRulesJson(), "Absent array must remain null to distinguish missing vs empty []");
+    }
+
+    @Test
+    void aReplyWithoutAnAssessmentStatusIsNotTakenAsCompleted() {
+        final String json = "{\"decisionId\":\"dec_1003\",\"requestId\":\"req_1003\",\"decision\":\"GO\","
+                + "\"recommendedAction\":\"proceed\",\"decisionTimestamp\":\"2026-11-30T10:20:00Z\"}";
+
+        final CreditDecisionEngineReply reply = CreditDecisionEngineReply.parse(json);
+
+        assertFalse(reply.usable(), "a reply that does not say it completed must not be acted on");
+        assertEquals(CreditDecisionEngineReply.STATUS_FAILED, reply.getAssessmentStatus());
+        assertTrue(reply.getProblem().contains("assessmentStatus"));
+    }
+
+    @Test
+    void decisionDateIsReadInTheEnginesOwnOffset() {
+        assertEquals("2026-11-30", CreditDecisionEngineReply.decisionDateOf("2026-11-30T23:30:00-05:00"));
+        assertEquals("2026-12-01", CreditDecisionEngineReply.decisionDateOf("2026-12-01T00:30:00+03:00"));
+        assertEquals("2026-11-30", CreditDecisionEngineReply.decisionDateOf("2026-11-30T10:20:00"));
+        assertNull(CreditDecisionEngineReply.decisionDateOf("30/11/2026"), "an unreadable timestamp gives no date");
+        assertNull(CreditDecisionEngineReply.decisionDateOf(null));
     }
 
     @Test

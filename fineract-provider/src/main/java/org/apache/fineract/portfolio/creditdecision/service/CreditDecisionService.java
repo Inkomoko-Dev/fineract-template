@@ -576,6 +576,7 @@ public class CreditDecisionService {
         final String replyHash = CreditDecisionHash.sha256(entry.getReplyJson());
         boolean duplicateConflict = entry.isDuplicateConflict();
         String workflowState = entry.getWorkflowState();
+        entry.setReplay(false);
 
         // CGLT-883 idempotency: deduplicate identical decisionId payloads; preserve conflicting duplicates for investigation.
         final String decisionId = entry.getDecisionId() == null || entry.getDecisionId().isBlank() ? null : entry.getDecisionId().trim();
@@ -593,9 +594,12 @@ public class CreditDecisionService {
                         || (replyHash == null && existingHash == null && java.util.Objects.equals(entry.getDecision(), existingDecision)
                                 && java.util.Objects.equals(entry.getAssessmentStatus(), existingAssessmentStatus));
                 if (samePayload) {
+                    // the same reply again: nothing is recorded or acted on twice
+                    entry.setReplay(true);
                     return ((Number) first.get("id")).longValue();
                 }
                 duplicateConflict = true;
+                entry.setDuplicateConflict(true);
                 workflowState = "BLOCKED_CONFLICT";
             }
         }
@@ -607,7 +611,7 @@ public class CreditDecisionService {
                         + "risk_tier, max_exposure, model_version, request_id, request_hash, reply_hash, decision_id, decision_scenario, "
                         + "tranche_number, recommended_action, failed_rules_json, passed_rules_json, not_applicable_rules_json, "
                         + "deferred_rules_json, failure_reasons_json, missing_fields_json, policy_version, decision_timestamp, "
-                        + "assessment_status, workflow_state, duplicate_conflict) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        + "assessment_status, workflow_state, duplicate_conflict, decision_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 entry.getApplicationRef().trim(), entry.getLoanId(), entry.getCustomerRef(), entry.getProfileId(), entry.getProfileName(),
                 entry.getVersionNo(), entry.getMode(),
                 entry.getProvider() == null || entry.getProvider().isBlank() ? conn.getProvider() : entry.getProvider(), status,
@@ -617,7 +621,19 @@ public class CreditDecisionService {
                 entry.getDecisionScenario(), entry.getTrancheNumber(), entry.getRecommendedAction(), entry.getFailedRulesJson(),
                 entry.getPassedRulesJson(), entry.getNotApplicableRulesJson(), entry.getDeferredRulesJson(), entry.getFailureReasonsJson(),
                 entry.getMissingFieldsJson(), entry.getPolicyVersion(), entry.getDecisionTimestamp(), entry.getAssessmentStatus(),
-                workflowState, duplicateConflict);
+                workflowState, duplicateConflict, sqlDate(entry.getDecisionDate()));
+    }
+
+    /** The engine's decision date as a date, or null when it is missing or not a yyyy-MM-dd day. */
+    private static java.sql.Date sqlDate(final String day) {
+        if (day == null || day.isBlank()) {
+            return null;
+        }
+        try {
+            return java.sql.Date.valueOf(day.trim());
+        } catch (final IllegalArgumentException e) {
+            return null;
+        }
     }
 
     /** Matches m_credit_decision_log.next_step (VARCHAR(500) after CGLT-849 widen). */

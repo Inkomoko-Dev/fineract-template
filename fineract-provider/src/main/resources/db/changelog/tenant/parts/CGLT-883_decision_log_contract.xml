@@ -71,6 +71,40 @@
         </createIndex>
     </changeSet>
 
+    <!-- Review of CGLT-883 (Niceta): the date filters follow the engine's decision date, not the day CBS received the reply. -->
+    <changeSet id="CGLT-883-decision-log-decision-date" author="omoi">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <columnExists tableName="m_credit_decision_log" columnName="decision_date"/>
+            </not>
+        </preConditions>
+        <addColumn tableName="m_credit_decision_log">
+            <column name="decision_date" type="DATE"/>
+        </addColumn>
+        <createIndex tableName="m_credit_decision_log" indexName="idx_cd_log_decision_date">
+            <column name="decision_date"/>
+        </createIndex>
+    </changeSet>
+
+    <!-- Raw request and reply bodies carry borrower data. Only the super user can read them by default; grant the
+         permission deliberately to anyone else who needs them. -->
+    <changeSet id="CGLT-883-decision-log-payload-permission" author="omoi">
+        <sql>
+            INSERT INTO m_permission (`grouping`, code, entity_name, action_name, can_maker_checker)
+            VALUES ('portfolio', 'READ_CREDITDECISIONPAYLOAD', 'CREDITDECISIONPAYLOAD', 'READ', 0)
+            ON DUPLICATE KEY UPDATE entity_name = VALUES(entity_name);
+            INSERT INTO m_role_permission (role_id, permission_id)
+            SELECT r.id, p.id
+            FROM m_role r
+            JOIN m_permission p ON p.code = 'READ_CREDITDECISIONPAYLOAD'
+            WHERE r.name = 'Super user'
+              AND NOT EXISTS (
+                  SELECT 1 FROM m_role_permission rp
+                  WHERE rp.role_id = r.id AND rp.permission_id = p.id
+              );
+        </sql>
+    </changeSet>
+
     <changeSet id="CGLT-884-loan-decision-contract-columns" author="omoi">
         <preConditions onFail="MARK_RAN">
             <not>

@@ -28,6 +28,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import lombok.RequiredArgsConstructor;
+import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogCounts;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogEntryData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogFilter;
@@ -96,20 +97,27 @@ public class CreditDecisionLogReader {
         args.add(pageSize);
         args.add((long) (page - 1) * pageSize);
         final List<LogEntryData> rows = jdbcTemplate.query("SELECT " + LIST_COLUMNS + " FROM m_credit_decision_log" + narrowed.sql
-                + " ORDER BY " + SORTS.get(vf.sortKey) + " LIMIT ? OFFSET ?", (rs, i) -> entry(rs, false), args.toArray());
+                + " ORDER BY " + SORTS.get(vf.sortKey) + " LIMIT ? OFFSET ?", (rs, i) -> entry(rs, false, false), args.toArray());
         return new LogPageData(rows, total, page, pageSize, totalPages, counts, distinct("risk_tier"), distinct("model_version"));
     }
 
-    /** Returns up to {@link #MAX_EXPORT_ROWS} filtered rows with rule arrays for Excel export (CGLT-883). */
+    /**
+     * The filtered rows with rule arrays for Excel export (CGLT-883). An export is never cut short: when more rows match than
+     * {@link #MAX_EXPORT_ROWS}, the export is refused and the person is asked to narrow the filters.
+     */
     @Transactional(readOnly = true)
-    public List<LogEntryData> forExport(final LogFilter filter) {
+    public List<LogEntryData> forExport(final LogFilter filter, final boolean withPayloads) {
         final ValidatedFilter vf = validate(filter);
         final Where narrowed = narrowedConditions(filter, vf);
-        final List<Object> args = new ArrayList<>(narrowed.args);
-        args.add(MAX_EXPORT_ROWS);
-        return jdbcTemplate.query(
-                "SELECT * FROM m_credit_decision_log" + narrowed.sql + " ORDER BY " + SORTS.get(vf.sortKey) + " LIMIT ?",
-                (rs, i) -> entry(rs, true), args.toArray());
+        final long matching = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM m_credit_decision_log" + narrowed.sql, Long.class,
+                narrowed.args.toArray());
+        if (matching > MAX_EXPORT_ROWS) {
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.log.export.too.large",
+                    matching + " entries match, and an export holds at most " + MAX_EXPORT_ROWS
+                            + ". Narrow the filters (for example a date range or one loan) and export again.");
+        }
+        return jdbcTemplate.query("SELECT * FROM m_credit_decision_log" + narrowed.sql + " ORDER BY " + SORTS.get(vf.sortKey),
+                (rs, i) -> entry(rs, true, withPayloads), narrowed.args.toArray());
     }
 
     /** What a column holds, for the filters to offer. Capped, since a model version is free text from the engine. */
@@ -118,11 +126,14 @@ public class CreditDecisionLogReader {
                 + " IS NOT NULL AND " + column + " <> '' ORDER BY " + column + " LIMIT 50", String.class);
     }
 
-    /** One entry in full, with the request, reply and rule-level explanations. */
+    /**
+     * One entry in full, with the rule-level explanations. The raw request and reply are included only when
+     * {@code withPayloads} is set, since they carry borrower data beyond what the explanations need.
+     */
     @Transactional(readOnly = true)
-    public LogEntryData entry(final Long id) {
-        final List<LogEntryData> rows = jdbcTemplate.query("SELECT * FROM m_credit_decision_log WHERE id = ?", (rs, i) -> entry(rs, true),
-                id);
+    public LogEntryData entry(final Long id, final boolean withPayloads) {
+        final List<LogEntryData> rows = jdbcTemplate.query("SELECT * FROM m_credit_decision_log WHERE id = ?",
+                (rs, i) -> entry(rs, true, withPayloads), id);
         if (rows.isEmpty()) {
             throw new CreditDecisionLogNotFoundException(id);
         }
@@ -200,11 +211,17 @@ public class CreditDecisionLogReader {
         if (!blank(filter.getReason())) {
             where.and("reason_codes LIKE ?", "%" + escapeLike(filter.getReason().trim()) + "%");
         }
+        if (filter.getLoanId() != null) {
+            where.and("loan_id = ?", filter.getLoanId());
+        }
+        // the engine's decision date; rows whose timestamp could not be read fall back to the day CBS received them
         if (from != null) {
-            where.and("created_on >= ?", Timestamp.valueOf(from.atStartOfDay()));
+            where.and("(decision_date >= ? OR (decision_date IS NULL AND created_on >= ?))", java.sql.Date.valueOf(from),
+                    Timestamp.valueOf(from.atStartOfDay()));
         }
         if (to != null) {
-            where.and("created_on < ?", Timestamp.valueOf(to.plusDays(1).atStartOfDay()));
+            where.and("(decision_date <= ? OR (decision_date IS NULL AND created_on < ?))", java.sql.Date.valueOf(to),
+                    Timestamp.valueOf(to.plusDays(1).atStartOfDay()));
         }
         return where;
     }
@@ -218,9 +235,14 @@ public class CreditDecisionLogReader {
                 base.args.toArray());
     }
 
-    private static LogEntryData entry(final java.sql.ResultSet rs, final boolean withBodies) throws java.sql.SQLException {
-        final String requestJson = withBodies ? rs.getString("request_json") : null;
-        final String replyJson = withBodies ? rs.getString("reply_json") : null;
+    /**
+     * @param withDetail rule arrays are included (detail and export, not the list)
+     * @param withPayloads the raw request and reply are included; only for readers allowed to see raw payloads
+     */
+    private static LogEntryData entry(final java.sql.ResultSet rs, final boolean withDetail, final boolean withPayloads)
+            throws java.sql.SQLException {
+        final String requestJson = withPayloads ? rs.getString("request_json") : null;
+        final String replyJson = withPayloads ? rs.getString("reply_json") : null;
         final String requestHash = rs.getString("request_hash");
         final String replyHash = rs.getString("reply_hash");
         return new LogEntryData(rs.getLong("id"), rs.getString("application_ref"), (Long) rs.getObject("loan_id"),
@@ -229,14 +251,14 @@ public class CreditDecisionLogReader {
                 rs.getString("decision"), rs.getBigDecimal("score"), rs.getString("reason_codes"), (Integer) rs.getObject("reply_ms"),
                 rs.getString("next_step"), requestJson, replyJson, rs.getTimestamp("created_on").toLocalDateTime().toString(),
                 rs.getString("risk_tier"), rs.getBigDecimal("max_exposure"), rs.getString("model_version"), rs.getString("request_id"),
-                requestHash, replyHash, withBodies ? integrity(requestJson, requestHash, replyJson, replyHash) : null,
+                requestHash, replyHash, withPayloads ? integrity(requestJson, requestHash, replyJson, replyHash) : null,
                 rs.getString("decision_id"), rs.getString("decision_scenario"), (Integer) rs.getObject("tranche_number"),
-                rs.getString("recommended_action"), withBodies ? rs.getString("failed_rules_json") : null,
-                withBodies ? rs.getString("passed_rules_json") : null, withBodies ? rs.getString("not_applicable_rules_json") : null,
-                withBodies ? rs.getString("deferred_rules_json") : null, withBodies ? rs.getString("failure_reasons_json") : null,
-                withBodies ? rs.getString("missing_fields_json") : null, rs.getString("policy_version"),
+                rs.getString("recommended_action"), withDetail ? rs.getString("failed_rules_json") : null,
+                withDetail ? rs.getString("passed_rules_json") : null, withDetail ? rs.getString("not_applicable_rules_json") : null,
+                withDetail ? rs.getString("deferred_rules_json") : null, withDetail ? rs.getString("failure_reasons_json") : null,
+                withDetail ? rs.getString("missing_fields_json") : null, rs.getString("policy_version"),
                 rs.getString("decision_timestamp"), rs.getString("assessment_status"), rs.getString("workflow_state"),
-                rs.getBoolean("duplicate_conflict"));
+                rs.getBoolean("duplicate_conflict"), null, false);
     }
 
     /** INTACT when every stored body still hashes to its stored value, CHANGED when one does not, null without hashes. */

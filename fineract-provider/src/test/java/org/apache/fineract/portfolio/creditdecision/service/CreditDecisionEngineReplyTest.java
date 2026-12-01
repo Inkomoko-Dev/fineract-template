@@ -65,7 +65,8 @@ class CreditDecisionEngineReplyTest {
 
     @Test
     void scoreTierAndReasonsAreOptional() {
-        final CreditDecisionEngineReply reply = CreditDecisionEngineReply.parse("{\"recommendation\":\"AUTO_APPROVE\"}");
+        final CreditDecisionEngineReply reply = CreditDecisionEngineReply
+                .parse("{\"recommendation\":\"AUTO_APPROVE\",\"assessmentStatus\":\"COMPLETED\"}");
         assertTrue(reply.usable());
         assertNull(reply.getScore());
         assertNull(reply.getReasonCodes());
@@ -87,8 +88,12 @@ class CreditDecisionEngineReplyTest {
         assertFalse(CreditDecisionEngineReply.parse("not json").usable());
         assertFalse(CreditDecisionEngineReply.parse("[]").usable());
         assertFalse(CreditDecisionEngineReply.parse("").usable());
-        assertEquals("The engine reply has no recommendation", CreditDecisionEngineReply.parse("{\"score\":5}").getProblem());
-        final CreditDecisionEngineReply odd = CreditDecisionEngineReply.parse("{\"recommendation\":\"MAYBE\"}");
+        assertEquals("The engine reply does not say whether the assessment completed (assessmentStatus is missing)",
+                CreditDecisionEngineReply.parse("{\"score\":5}").getProblem());
+        assertEquals("The engine reply has no recommendation",
+                CreditDecisionEngineReply.parse("{\"score\":5,\"assessmentStatus\":\"COMPLETED\"}").getProblem());
+        final CreditDecisionEngineReply odd = CreditDecisionEngineReply
+                .parse("{\"recommendation\":\"MAYBE\",\"assessmentStatus\":\"COMPLETED\"}");
         assertFalse(odd.usable());
         assertTrue(odd.getProblem().contains("MAYBE"));
     }
