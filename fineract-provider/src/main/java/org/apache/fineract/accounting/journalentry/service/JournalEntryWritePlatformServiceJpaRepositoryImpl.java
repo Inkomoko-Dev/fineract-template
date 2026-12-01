@@ -537,6 +537,8 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
     // fires one event per postable transaction so OdooServiceImpl's real-time listener covers every transaction
     // type that reaches this method, not only disbursement; own try/catch per transaction so one bad id can't
     // block the rest, same resilience pattern as OdooServiceImpl's own afterCommit tasks
+    // Call site is commented out. Kept so it can be turned back on; ErrorProne otherwise fails the build.
+    @SuppressWarnings("UnusedMethod")
     private void notifyOdooOfNewLoanTransactions(LoanDTO loanDTO) {
         for (final LoanTransactionDTO loanTransactionDTO : loanDTO.getNewLoanTransactions()) {
             if (!ODOO_POSTABLE_TRANSACTION_TYPES.contains(loanTransactionDTO.getTransactionType().id())) continue; // not a transaction to post
