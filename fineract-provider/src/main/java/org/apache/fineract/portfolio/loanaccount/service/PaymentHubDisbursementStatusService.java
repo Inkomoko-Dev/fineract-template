@@ -20,6 +20,7 @@ package org.apache.fineract.portfolio.loanaccount.service;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
@@ -211,7 +212,8 @@ public class PaymentHubDisbursementStatusService {
         final JsonCommand command = jsonCommand(disbursementCommandJson(poll.getPaymentTypeId(), loan.getPrincpal().getAmount(),
                 disbursementDate, "200", hubStatus.getTransactionRef()), loan.getId());
         this.loanWritePlatformService.updateDisbursement(loan.getId(), command);
-        this.loanWritePlatformService.disburseLoan(loan.getId(), command, false, false);
+        final String postingJson = withPostingMfiCode(command.json(), poll.getPostingMfiCode());
+        this.loanWritePlatformService.disburseLoan(loan.getId(), jsonCommand(postingJson, loan.getId()), false, false);
         createResultNote(loan, "200", hubStatus.getTransactionRef(), hubStatus.getReason());
         poll.markTerminal(PaymentHubTransactionStatus.SUCCESS, hubStatus, hubStatus.getReason());
         this.pollRepository.save(poll);
@@ -284,6 +286,15 @@ public class PaymentHubDisbursementStatusService {
             return requestedDate;
         }
         return DateUtils.getBusinessLocalDate();
+    }
+
+    static String withPostingMfiCode(final String commandJson, final String postingMfiCode) {
+        if (postingMfiCode == null) {
+            return commandJson;
+        }
+        final JsonObject body = JsonParser.parseString(commandJson).getAsJsonObject();
+        body.addProperty("mfiCode", postingMfiCode);
+        return body.toString();
     }
 
     static String disbursementCommandJson(final Long paymentTypeId, final BigDecimal amount, final LocalDate disbursementDate,

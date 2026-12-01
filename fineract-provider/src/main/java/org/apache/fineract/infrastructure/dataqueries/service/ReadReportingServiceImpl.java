@@ -364,6 +364,7 @@ public class ReadReportingServiceImpl implements ReadReportingService {
             sql = this.genericDataService.replace(sql, key, value);
         }
 
+        sql = this.genericDataService.replace(sql, "${paymentMfiCode}", "");
         sql = this.genericDataService.replace(sql, LIMIT_PLACEHOLDER, Integer.toString(limit != null ? limit : UNPAGED_LIMIT));
         sql = this.genericDataService.replace(sql, OFFSET_PLACEHOLDER, Integer.toString(offset != null ? offset : 0));
 

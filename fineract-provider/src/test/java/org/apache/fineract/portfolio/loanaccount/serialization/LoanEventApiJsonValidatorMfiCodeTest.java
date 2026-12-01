@@ -143,14 +143,14 @@ public class LoanEventApiJsonValidatorMfiCodeTest {
     @Test
     public void resolvesPaddedInheritedCodeAtPaymentDetailLimit() {
         final String code = "A".repeat(50);
-        assertEquals(code, this.validator.resolveDisbursementPaymentMfiCode(" ", "  " + code + " "));
+        assertEquals(code, this.validator.resolveDisbursementPaymentMfiCode(false, null, "  " + code + " "));
     }
 
     @Test
     public void rejectsOversizedOrInvalidInheritedCodeWithCorrectionMessage() {
         for (final String storedCode : new String[] { "A".repeat(51), "MFI@01" }) {
             final PlatformApiDataValidationException exception = assertThrows(PlatformApiDataValidationException.class,
-                    () -> this.validator.resolveDisbursementPaymentMfiCode(null, storedCode));
+                    () -> this.validator.resolveDisbursementPaymentMfiCode(false, null, storedCode));
             assertTrue(exception.getErrors().stream().anyMatch(
                     error -> error.getDefaultUserMessage().contains("Enter a corrected MFI Code")));
         }
@@ -158,11 +158,15 @@ public class LoanEventApiJsonValidatorMfiCodeTest {
 
     @Test
     public void explicitPostingCodeOverridesAnOversizedStoredCode() {
-        assertEquals("MFI-POSTED", this.validator.resolveDisbursementPaymentMfiCode(" MFI-POSTED ", "A".repeat(51)));
+        assertEquals("MFI-POSTED", this.validator.resolveDisbursementPaymentMfiCode(true, " MFI-POSTED ", "A".repeat(51)));
     }
 
     @Test
     public void absentPostingAndStoredCodesStayEmpty() {
-        assertNull(this.validator.resolveDisbursementPaymentMfiCode(null, " "));
+        assertNull(this.validator.resolveDisbursementPaymentMfiCode(false, null, " "));
+    }
+    @Test
+    public void explicitBlankClearsStoredMfiWithoutValidatingIt() {
+        assertNull(this.validator.resolveDisbursementPaymentMfiCode(true, " ", "A".repeat(51)));
     }
 }

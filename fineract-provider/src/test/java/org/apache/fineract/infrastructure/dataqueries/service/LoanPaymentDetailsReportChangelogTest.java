@@ -169,7 +169,7 @@ class LoanPaymentDetailsReportChangelogTest {
         final Matcher matcher = TRANSACTION_TYPES.matcher(effectiveSql);
         while (matcher.find()) {
             if (matcher.group(1) != null) {
-                for (final String type : matcher.group(1).split(",")) {
+                for (final String type : matcher.group(1).split(",", -1)) {
                     types.add(type.trim());
                 }
             } else {

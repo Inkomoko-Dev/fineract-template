@@ -504,7 +504,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             final LoanDisbursementDetails postingDetail = loan.getNextUndisbursedDisbursementDetail();
             final String storedMfiCode = postingDetail == null ? null : postingDetail.getMfiCode();
             final String postingMfiCode = this.loanEventApiJsonValidator.resolveDisbursementPaymentMfiCode(
-                    paymentDetail.getMfiCode(), storedMfiCode);
+                    command.parameterExists(LoanApiConstants.mfiCodeParameterName), paymentDetail.getMfiCode(), storedMfiCode);
             paymentDetail.setMfiCode(postingMfiCode);
             if (postingMfiCode != null) {
                 changes.put(LoanApiConstants.mfiCodeParameterName, postingMfiCode);
@@ -4486,7 +4486,6 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
             if (this.thirdPartySupplierDisbursementGuard.allowsManualRecipientEdit(loan, currentUser)) {
                 // Update disbursement details
-                final String mfiCode = command.stringValueOfParameterNamed(LoanApiConstants.mfiCodeParameterName);
                 final String clientPhoneNumber = command.stringValueOfParameterNamed("clientPhoneNumber");
                 final String clientBankName = command.stringValueOfParameterNamed("clientBankName");
                 final String clientAccountNumber = command.stringValueOfParameterNamed("clientAccountNumber");
@@ -4595,7 +4594,6 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                     if (fxTimestamp != null) {
                         disbursementDetail.setFxTimestamp(fxTimestamp);
                     }
-                    disbursementDetail.applyMfiCodeIfProvided(mfiCode);
                     if (this.thirdPartySupplierDisbursementGuard.isThirdPartyDisbursementProduct(loan)) {
                         this.supplierDisbursementAuditService.recordChange(loan, disbursementDetail, recipientSnapshotBeforeUpdate,
                                 SupplierDisbursementSnapshot.from(disbursementDetail),
@@ -4610,6 +4608,10 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         // Non-cash payments are sent to the integration for both single and
         // multi-disbursement loans. The integration service selects the next
         // undisbursed tranche and sends its net payment instruction.
+        final LoanDisbursementDetails postingDetail = loan.getNextUndisbursedDisbursementDetail();
+        this.loanEventApiJsonValidator.resolveDisbursementPaymentMfiCode(command.parameterExists(LoanApiConstants.mfiCodeParameterName),
+                command.stringValueOfParameterNamed(LoanApiConstants.mfiCodeParameterName),
+                postingDetail == null ? null : postingDetail.getMfiCode());
         final String transactionReference = this.disbursementRequestService.disburseRequestLoan(loan, command);
         loan.handleDisbursementRequest();
         this.saveLoanWithDataIntegrityViolationChecks(loan);
