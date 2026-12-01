@@ -41,6 +41,21 @@ public final class CreditDecisionLoanData {
     public static final String DECIDED = "DECIDED";
     public static final String FAILED = "FAILED";
 
+    // Which assessment the Credit Decision tab is showing. Only ATTEMPT_CURRENT is a live assessment; the others say why a
+    // completed one (if any) is no longer the current one.
+    /** Not required, so there is no assessment. */
+    public static final String ATTEMPT_NONE = "NONE";
+    /** Required but not sent yet, or sent again after the verification was reopened. */
+    public static final String ATTEMPT_NOT_SENT = "NOT_SENT";
+    /** The last send was held because details are missing; no assessment exists yet. */
+    public static final String ATTEMPT_HELD = "HELD";
+    /** A completed assessment is in place and is the current one. */
+    public static final String ATTEMPT_CURRENT = "CURRENT";
+    /** A completed assessment exists, but the last send was held; the completed one is not replaced. */
+    public static final String ATTEMPT_HELD_AFTER_DECISION = "HELD_AFTER_DECISION";
+    /** The last send failed or was incomplete; the previous completed assessment, if any, is superseded. */
+    public static final String ATTEMPT_FAILED = "FAILED";
+
     /** Why the request cannot be sent right now. The screen words each one in the user's language. */
     public static final String BLOCKER_NOT_REQUIRED = "NOT_REQUIRED";
     public static final String BLOCKER_LOAN_NOT_PENDING = "LOAN_NOT_PENDING";
@@ -160,10 +175,13 @@ public final class CreditDecisionLoanData {
         private final String decisionTimestamp;
         private final String assessmentStatus;
         private final String workflowState;
+        /** The currency, requested amount and previous loan amount the assessment was made on, kept when it was sent. */
         private final String currencyCode;
         private final BigDecimal requestedAmount;
         private final BigDecimal previousLoanAmount;
-        /** Prior completed assessment when a newer attempt is pending/failed, so it is clearly marked as previous. */
+        /** Which assessment is showing: see {@link CreditDecisionLoanData#ATTEMPT_CURRENT} and the other ATTEMPT_ values. */
+        private final String attemptState;
+        /** The last completed assessment, when it is no longer the current one. Shown as superseded, never as current. */
         private final PriorAssessmentData priorCompleted;
     }
 
@@ -180,6 +198,13 @@ public final class CreditDecisionLoanData {
         private final String policyVersion;
         private final String decisionTimestamp;
         private final String createdOn;
+        /** The rule-level explanation of the earlier completed assessment, kept so it can be read as superseded. */
+        private final String failedRulesJson;
+        private final String passedRulesJson;
+        private final String notApplicableRulesJson;
+        private final String deferredRulesJson;
+        private final String failureReasonsJson;
+        private final String missingFieldsJson;
     }
 
     @Getter
