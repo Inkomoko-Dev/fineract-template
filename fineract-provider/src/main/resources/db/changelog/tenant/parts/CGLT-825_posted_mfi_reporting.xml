@@ -765,29 +765,36 @@ ORDER BY b.id]]></column>
     </changeSet>
 
     <changeSet id="CGLT-825-payment-report-mfi-filter" author="Felix Mutua">
-        <preConditions onFail="HALT">
-            <sqlCheck expectedResult="1">SELECT COUNT(*) FROM stretchy_report WHERE report_name = 'Loan Payment Details Report'
-                AND LOCATE(CONCAT(CHAR(10), 'GROUP BY'), report_sql) > 0</sqlCheck>
-        </preConditions>
-        <insert tableName="stretchy_parameter">
-            <column name="parameter_name" value="paymentMfiCode"/>
-            <column name="parameter_variable" value="paymentMfiCode"/>
-            <column name="parameter_label" value="MFI Code (optional, exact match)"/>
-            <column name="parameter_displayType" value="text"/>
-            <column name="parameter_FormatType" value="string"/>
-            <column name="parameter_default" valueComputed="''"/>
-        </insert>
-        <insert tableName="stretchy_report_parameter">
-            <column name="report_id" valueComputed="(SELECT id FROM stretchy_report WHERE report_name = 'Loan Payment Details Report')"/>
-            <column name="parameter_id" valueComputed="(SELECT id FROM stretchy_parameter WHERE parameter_name = 'paymentMfiCode')"/>
-            <column name="report_parameter_name" value="paymentMfiCode"/>
-        </insert>
+        <validCheckSum>8:4943ac108342966b700eb76db8f03a90</validCheckSum>
+        <!-- Some tenants lack this report or have customized its SQL. Only patch the known outer grouping. -->
         <sql><![CDATA[
             UPDATE stretchy_report
-            SET report_sql = REPLACE(report_sql, CONCAT(CHAR(10), 'GROUP BY'),
-                CONCAT(CHAR(10), '    AND (''${paymentMfiCode}'' = '''' OR BINARY mpd.mfi_code = BINARY ''${paymentMfiCode}'')',
-                       CHAR(10), 'GROUP BY'))
+            SET report_sql = INSERT(report_sql,
+                CHAR_LENGTH(report_sql) - CHAR_LENGTH(SUBSTRING_INDEX(UPPER(report_sql), 'GROUP BY', -1)) - CHAR_LENGTH('GROUP BY') + 1,
+                0, CONCAT('AND (''${paymentMfiCode}'' = '''' OR BINARY mpd.mfi_code = BINARY ''${paymentMfiCode}'')', CHAR(10)))
             WHERE report_name = 'Loan Payment Details Report'
+              AND LOCATE('MPD.MFI_CODE', UPPER(report_sql)) > 0
+              AND LOCATE('${paymentMfiCode}', report_sql) = 0
+              AND SUBSTRING_INDEX(UPPER(report_sql), 'GROUP BY', -1) REGEXP '^[[:space:]]+ML[.]ACCOUNT_NO[[:space:]]*,';
+
+            INSERT INTO stretchy_parameter (parameter_name, parameter_variable, parameter_label, parameter_displayType,
+                                           parameter_FormatType, parameter_default)
+            SELECT 'paymentMfiCode', 'paymentMfiCode', 'MFI Code (optional, exact match)', 'text', 'string', ''
+            FROM stretchy_report
+            WHERE report_name = 'Loan Payment Details Report'
+              AND LOCATE('${paymentMfiCode}', report_sql) > 0
+              AND NOT EXISTS (SELECT 1 FROM stretchy_parameter WHERE parameter_name = 'paymentMfiCode');
+
+            INSERT INTO stretchy_report_parameter (report_id, parameter_id, report_parameter_name)
+            SELECT report.id, parameter.id, 'paymentMfiCode'
+            FROM stretchy_report report
+            JOIN stretchy_parameter parameter ON parameter.parameter_name = 'paymentMfiCode'
+            WHERE report.report_name = 'Loan Payment Details Report'
+              AND LOCATE('${paymentMfiCode}', report.report_sql) > 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM stretchy_report_parameter link
+                  WHERE link.report_id = report.id AND link.report_parameter_name = 'paymentMfiCode'
+              );
         ]]></sql>
     </changeSet>
     <changeSet id="CGLT-825-payment-hub-posting-mfi" author="Felix Mutua">
