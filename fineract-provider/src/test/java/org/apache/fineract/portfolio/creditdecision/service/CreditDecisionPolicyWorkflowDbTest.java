@@ -233,6 +233,8 @@ class CreditDecisionPolicyWorkflowDbTest {
         runMigration();
         final long profileId = draft("Business loans");
         when(inbox.file(anyLong(), anyInt(), anyString(), anyString())).thenReturn(41L);
+        // the checker path: the task's own handler ran the approval, so the service must not approve it a second time
+        when(inbox.approve(41L)).thenReturn(true);
         workflow.submit(profileId, 1, "Initial rollout");
 
         workflow.approve(profileId, 1);
@@ -240,6 +242,38 @@ class CreditDecisionPolicyWorkflowDbTest {
         verify(inbox).approve(41L);
         // the stand-in inbox did nothing, so the version is still waiting: only the task's handler activates it
         assertEquals("PENDING", v1(service.profile(profileId)).getStatus());
+        verify(inbox).tellMaker(eq(41L), eq(profileId), eq("POLICY_APPROVED"), anyString());
+    }
+
+    @Test
+    void aSecondPersonWithOnlyTheApprovePermissionApprovesThePendingVersionAndTheMakerIsTold() throws Exception {
+        runMigration();
+        final long profileId = draft("Business loans");
+        when(inbox.file(anyLong(), anyInt(), anyString(), anyString())).thenReturn(41L);
+        workflow.submit(profileId, 1, "Initial rollout");
+        // the approve-only path: the inbox does not run the approval, the service does
+        when(inbox.approve(41L)).thenReturn(false);
+        actAs("credit.head");
+
+        final ProfileData approved = workflow.approve(profileId, 1);
+
+        assertEquals("ACTIVE", v1(approved).getStatus());
+        verify(inbox).tellMaker(eq(41L), eq(profileId), eq("POLICY_APPROVED"), anyString());
+    }
+
+    @Test
+    void theMakerCannotApproveTheirOwnVersionEvenWithTheApprovePermission() throws Exception {
+        runMigration();
+        final long profileId = draft("Business loans");
+        when(inbox.file(anyLong(), anyInt(), anyString(), anyString())).thenReturn(41L);
+        workflow.submit(profileId, 1, "Initial rollout");
+        when(inbox.approve(41L)).thenReturn(false);
+
+        // still the person who prepared the version (credit.analyst), so the service refuses the approval
+        assertThrows(GeneralPlatformDomainRuleException.class, () -> workflow.approve(profileId, 1));
+
+        assertEquals("PENDING", v1(service.profile(profileId)).getStatus());
+        verify(inbox, never()).tellMaker(anyLong(), anyLong(), anyString(), anyString());
     }
 
     @Test
