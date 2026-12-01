@@ -96,9 +96,14 @@ ovp_pre_c AS (
         SUM(CASE WHEN t.transaction_type_enum <> 8 THEN IFNULL(t.overpayment_portion_derived,0) ELSE 0 END)
           - SUM(CASE WHEN t.transaction_type_enum IN (16,18,20,26,27) THEN IFNULL(t.amount,0) ELSE 0 END) AS ovp_pre
     FROM m_loan_transaction t
+    JOIN base_all b ON b.id = t.loan_id
     WHERE t.is_reversed = 0
         AND t.transaction_date < DATE('${asOn}') + INTERVAL 1 DAY
-        AND t.loan_id IN (SELECT loan_id FROM tx_asat WHERE rd_adj > 0)
+        AND ((t.transaction_type_enum <> 8 AND IFNULL(t.overpayment_portion_derived,0) <> 0)
+             OR t.transaction_type_enum IN (16,18,20,26,27))
+        AND (IFNULL(b.total_overpaid_derived,0) > 0
+             OR t.loan_id IN (SELECT loan_id FROM tx_asat WHERE ovp_adj <> 0 OR rd_adj <> 0))
+        AND ${loanStatusId} <> -1
     GROUP BY t.loan_id
 ),
 cand AS (
@@ -118,8 +123,8 @@ cand AS (
                + GREATEST(IFNULL(b.interest_outstanding_derived,0) + IFNULL(pc.i_adj,0), 0)
                + GREATEST(IFNULL(b.fee_charges_outstanding_derived,0) + IFNULL(pc.f_adj,0), 0)
                + GREATEST(IFNULL(b.penalty_charges_outstanding_derived,0) + IFNULL(pc.pen_adj,0), 0) > 0.005 THEN 300
-            WHEN CASE WHEN IFNULL(pc.rd_adj,0) > 0 THEN LEAST(GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0) + pc.rd_adj, 0), GREATEST(IFNULL(op.ovp_pre,0), 0)) ELSE GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0), 0) END > 0.005 THEN 700
-            WHEN b.loan_status_id = 602 THEN 602
+            WHEN LEAST(GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0) + IFNULL(pc.rd_adj,0), 0), GREATEST(IFNULL(op.ovp_pre,0), 0)) > 0.005 THEN 700
+            WHEN b.loan_status_id = 602 AND b.rescheduledon_date <= DATE('${asOn}') THEN 602
             ELSE 600
         END AS st_id
     FROM base_all b LEFT JOIN tx_asat pc ON pc.loan_id = b.id
@@ -170,7 +175,10 @@ txb AS (
                  THEN IFNULL(t.overpayment_portion_derived,0) ELSE 0 END)
           - SUM(CASE WHEN t.transaction_type_enum IN (16,18,20,26,27) AND t.transaction_date >= l.writtenoffon_date
                  THEN IFNULL(t.amount,0) ELSE 0 END) AS wo_excess,
-        MAX(CASE WHEN IFNULL(t.overpayment_portion_derived,0) > 0 THEN t.transaction_date END) AS last_excess_date,
+        SUM(CASE WHEN t.transaction_type_enum IN (16,18,20,26,27) THEN IFNULL(t.amount,0) ELSE 0 END) AS ovp_out,
+        SUM(CASE WHEN t.transaction_type_enum = 27 THEN IFNULL(t.amount,0)
+                 WHEN t.transaction_type_enum = 26 THEN -IFNULL(t.amount,0) ELSE 0 END) AS redraw_bal,
+        MIN(CASE WHEN t.transaction_type_enum <> 8 AND IFNULL(t.overpayment_portion_derived,0) > 0 THEN t.transaction_date END) AS first_excess_date,
         SUM(CASE WHEN t.transaction_type_enum = 10 THEN IFNULL(t.interest_portion_derived,0) ELSE 0 END) AS accrued_int,
         MAX(CASE WHEN t.transaction_type_enum IN (2,28)
                  THEN CONCAT(LPAD(TO_DAYS(t.transaction_date),7,'0'), LPAD(t.id,20,'0')) END) AS lp_key
@@ -215,35 +223,27 @@ tx AS (
         MAX(u.settled_on) AS settled_on,
         SUM(u.excess_paid) AS excess_paid,
         SUM(u.wo_excess) AS wo_excess,
-        MAX(u.last_excess_date) AS last_excess_date,
+        SUM(u.ovp_out) AS ovp_out,
+        SUM(u.redraw_bal) AS redraw_bal,
+        MIN(u.first_excess_date) AS first_excess_date,
         SUM(u.accrued_int) AS accrued_int,
         MAX(u.lp_key) AS lp_key
     FROM (
         SELECT loan_id, p_adj, i_adj, f_adj, pen_adj, ovp_adj, rd_adj, p_paid_adj, i_paid_adj, f_paid_adj, pen_paid_adj, actual_paid_adj, i_waived_adj, f_waived_adj, pen_waived_adj, recovered_adj, writtenoff_adj, disb_adj,
                CAST(NULL AS DATE) AS cancelled_on, CAST(NULL AS DATE) AS settled_on,
-               0 AS excess_paid, 0 AS wo_excess, CAST(NULL AS DATE) AS last_excess_date, 0 AS accrued_int,
+               0 AS excess_paid, 0 AS wo_excess, 0 AS ovp_out, 0 AS redraw_bal, CAST(NULL AS DATE) AS first_excess_date, 0 AS accrued_int,
                CAST(NULL AS CHAR(27)) AS lp_key
         FROM txa
         UNION ALL
         SELECT loan_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-               cancelled_on, settled_on, excess_paid, wo_excess, last_excess_date, accrued_int, lp_key
+               cancelled_on, settled_on, excess_paid, wo_excess, ovp_out, redraw_bal, first_excess_date, accrued_int, lp_key
         FROM txb
         UNION ALL
         SELECT loan_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-               cancelled_on, settled_on, 0, 0, CAST(NULL AS DATE), 0, CAST(NULL AS CHAR(27))
+               cancelled_on, settled_on, 0, 0, 0, 0, CAST(NULL AS DATE), 0, CAST(NULL AS CHAR(27))
         FROM txc
     ) u
     GROUP BY u.loan_id
-),
-ovp_pre AS (
-    SELECT t.loan_id,
-        SUM(CASE WHEN t.transaction_type_enum <> 8 THEN IFNULL(t.overpayment_portion_derived,0) ELSE 0 END)
-          - SUM(CASE WHEN t.transaction_type_enum IN (16,18,20,26,27) THEN IFNULL(t.amount,0) ELSE 0 END) AS ovp_pre
-    FROM m_loan_transaction t
-    WHERE t.is_reversed = 0
-        AND t.transaction_date < DATE('${asOn}') + INTERVAL 1 DAY
-        AND t.loan_id IN (SELECT loan_id FROM txa WHERE rd_adj > 0)
-    GROUP BY t.loan_id
 ),
 lp AS (
     SELECT tx.loan_id,
@@ -502,7 +502,7 @@ asat AS (
         GREATEST(IFNULL(b.interest_outstanding_derived,0) + IFNULL(pc.i_adj,0), 0) AS i_bal,
         GREATEST(IFNULL(b.fee_charges_outstanding_derived,0) + IFNULL(pc.f_adj,0), 0) AS f_bal,
         GREATEST(IFNULL(b.penalty_charges_outstanding_derived,0) + IFNULL(pc.pen_adj,0), 0) AS pen_bal,
-        CASE WHEN IFNULL(pc.rd_adj,0) > 0 THEN LEAST(GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0) + pc.rd_adj, 0), GREATEST(IFNULL(op.ovp_pre,0), 0)) ELSE GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0), 0) END AS ovp_bal,
+        LEAST(GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0) + IFNULL(pc.rd_adj,0), 0), GREATEST(IFNULL(pc.excess_paid,0) - IFNULL(pc.ovp_out,0), 0)) AS ovp_bal,
         GREATEST(IFNULL(b.principal_repaid_derived,0) - IFNULL(pc.p_paid_adj,0), 0) AS p_paid,
         GREATEST(IFNULL(b.interest_repaid_derived,0) - IFNULL(pc.i_paid_adj,0), 0) AS i_paid,
         GREATEST(IFNULL(b.fee_charges_repaid_derived,0) - IFNULL(pc.f_paid_adj,0), 0) AS f_paid,
@@ -534,19 +534,18 @@ asat AS (
                + GREATEST(IFNULL(b.interest_outstanding_derived,0) + IFNULL(pc.i_adj,0), 0)
                + GREATEST(IFNULL(b.fee_charges_outstanding_derived,0) + IFNULL(pc.f_adj,0), 0)
                + GREATEST(IFNULL(b.penalty_charges_outstanding_derived,0) + IFNULL(pc.pen_adj,0), 0) > 0.005 THEN 300
-            WHEN CASE WHEN IFNULL(pc.rd_adj,0) > 0 THEN LEAST(GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0) + pc.rd_adj, 0), GREATEST(IFNULL(op.ovp_pre,0), 0)) ELSE GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0), 0) END > 0.005 THEN 700
-            WHEN b.loan_status_id = 602 THEN 602
+            WHEN LEAST(GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0) + IFNULL(pc.rd_adj,0), 0), GREATEST(IFNULL(pc.excess_paid,0) - IFNULL(pc.ovp_out,0), 0)) > 0.005 THEN 700
+            WHEN b.loan_status_id = 602 AND b.rescheduledon_date <= DATE('${asOn}') THEN 602
             ELSE 600
         END AS st_id,
-        LEAST(CASE WHEN IFNULL(pc.rd_adj,0) > 0 THEN LEAST(GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0) + pc.rd_adj, 0), GREATEST(IFNULL(op.ovp_pre,0), 0)) ELSE GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0), 0) END,
+        LEAST(LEAST(GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0) + IFNULL(pc.rd_adj,0), 0), GREATEST(IFNULL(pc.excess_paid,0) - IFNULL(pc.ovp_out,0), 0)),
               GREATEST(IFNULL(pc.wo_excess,0), 0)) AS wo_ovp_bal
     FROM base b LEFT JOIN tx pc ON pc.loan_id = b.id
-    LEFT JOIN ovp_pre op ON op.loan_id = b.id
 )
 SELECT
     DATE('${asOn}') AS 'As of Date',
     (SELECT o2.name FROM m_office o2 WHERE o2.id = ${officeId}) AS 'Office',
-    NOW() AS 'Generated On',
+    CONCAT(DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%d %H:%i:%s'), ' UTC') AS 'Generated On',
     (SELECT CONCAT(au.firstname, ' ', au.lastname) FROM m_appuser au WHERE au.id = ${currentUserId}) AS 'Generated By',
 
     b.id,
@@ -592,76 +591,75 @@ SELECT
     b.submittedon_date AS 'Submission Date',
     b.approvedon_date AS 'Approval Date',
     b.disbursedon_date AS 'Disbursement Date',
-    b.principal_amount_proposed AS 'Applied Amount',
-    b.approved_principal AS 'Approved Amount',
-    a.disbursed AS 'Disbursed Amount',
-    (b.approved_principal - a.disbursed) AS 'Difference',
+    ROUND(b.principal_amount_proposed, 2) AS 'Applied Amount',
+    ROUND(b.approved_principal, 2) AS 'Approved Amount',
+    ROUND(a.disbursed, 2) AS 'Disbursed Amount',
+    ROUND((b.approved_principal - a.disbursed), 2) AS 'Difference',
     currency.name AS 'Currency Type',
     CASE b.repayment_period_frequency_enum WHEN 0 THEN 'Daily' WHEN 1 THEN 'Weekly'
         WHEN 2 THEN 'Monthly' WHEN 3 THEN 'Yearly' END AS 'Re-payment Term',
     b.term_frequency AS 'Terms Duration',
     IFNULL(emi.emi, 0) AS 'EMI',
 
-    CASE WHEN a.is_wo THEN 0 ELSE ROUND(a.p_bal + a.i_bal + a.f_bal + a.pen_bal, 6) END AS 'Current Balance',
-    CASE WHEN a.is_wo THEN 0 ELSE a.p_bal END AS 'Principal Balance',
-    CASE WHEN a.is_wo THEN 0 ELSE a.i_bal END AS 'Interest Balance',
-    CASE WHEN a.is_wo THEN 0 ELSE a.f_bal END AS 'Fee balance',
-    CASE WHEN a.is_wo THEN 0 ELSE a.pen_bal END AS 'Penalty Balance',
-    CASE WHEN a.st_id = 700 THEN a.ovp_bal
+    ROUND(CASE WHEN a.is_wo THEN 0 ELSE ROUND(a.p_bal + a.i_bal + a.f_bal + a.pen_bal, 6) END, 2) AS 'Current Balance',
+    ROUND(CASE WHEN a.is_wo THEN 0 ELSE a.p_bal END, 2) AS 'Principal Balance',
+    ROUND(CASE WHEN a.is_wo THEN 0 ELSE a.i_bal END, 2) AS 'Interest Balance',
+    ROUND(CASE WHEN a.is_wo THEN 0 ELSE a.f_bal END, 2) AS 'Fee balance',
+    ROUND(CASE WHEN a.is_wo THEN 0 ELSE a.pen_bal END, 2) AS 'Penalty Balance',
+    ROUND(CASE WHEN a.st_id = 700 THEN a.ovp_bal
          WHEN a.st_id = 601 AND a.wo_ovp_bal > 0.005 THEN a.wo_ovp_bal
-         ELSE 0 END AS 'Excess Balance',
-    CASE WHEN a.st_id = 300 THEN IFNULL(sagg.advance_bal, 0) ELSE 0 END AS 'Advance Payment Balance',
-    a.writtenoff AS 'Written-Off Amount',
+         ELSE 0 END, 2) AS 'Excess Balance',
+    ROUND(CASE WHEN a.st_id = 300 THEN IFNULL(sagg.advance_bal, 0) ELSE 0 END, 2) AS 'Advance Payment Balance',
+    ROUND(GREATEST(IFNULL(tx.redraw_bal, 0), 0), 2) AS 'Redraw Balance',
+    ROUND(a.writtenoff, 2) AS 'Written-Off Amount',
 
-    CASE WHEN a.is_wo THEN 0 ELSE LEAST(IFNULL(sagg.past_due_p, 0), a.p_bal) + LEAST(IFNULL(sagg.past_due_i, 0), a.i_bal)
-         + LEAST(IFNULL(sagg.past_due_f, 0), a.f_bal) + LEAST(IFNULL(sagg.past_due_pen, 0), a.pen_bal) END AS 'Amount Past Due',
-    CASE WHEN a.is_wo THEN 0 ELSE LEAST(IFNULL(sagg.past_due_p, 0), a.p_bal) END AS 'Principal Past Due',
-    CASE WHEN a.is_wo THEN 0 ELSE LEAST(IFNULL(sagg.past_due_i, 0), a.i_bal) END AS 'Interest Past Due',
-    CASE WHEN a.is_wo THEN 0 ELSE LEAST(IFNULL(sagg.past_due_pen, 0), a.pen_bal) END AS 'Penalties Past Due',
-    CASE WHEN a.is_wo THEN 0 ELSE LEAST(IFNULL(sagg.past_due_f, 0), a.f_bal) END AS 'Fees Past Due',
+    ROUND(CASE WHEN a.is_wo THEN 0 ELSE LEAST(IFNULL(sagg.past_due_p, 0), a.p_bal) + LEAST(IFNULL(sagg.past_due_i, 0), a.i_bal)
+         + LEAST(IFNULL(sagg.past_due_f, 0), a.f_bal) + LEAST(IFNULL(sagg.past_due_pen, 0), a.pen_bal) END, 2) AS 'Amount Past Due',
+    ROUND(CASE WHEN a.is_wo THEN 0 ELSE LEAST(IFNULL(sagg.past_due_p, 0), a.p_bal) END, 2) AS 'Principal Past Due',
+    ROUND(CASE WHEN a.is_wo THEN 0 ELSE LEAST(IFNULL(sagg.past_due_i, 0), a.i_bal) END, 2) AS 'Interest Past Due',
+    ROUND(CASE WHEN a.is_wo THEN 0 ELSE LEAST(IFNULL(sagg.past_due_pen, 0), a.pen_bal) END, 2) AS 'Penalties Past Due',
+    ROUND(CASE WHEN a.is_wo THEN 0 ELSE LEAST(IFNULL(sagg.past_due_f, 0), a.f_bal) END, 2) AS 'Fees Past Due',
     CASE WHEN a.is_wo THEN 0 ELSE GREATEST(IFNULL(DATEDIFF(DATE('${asOn}'), sagg.oldest_overdue), 0), 0) END AS 'Days in Arrears',
     CASE WHEN a.is_wo THEN 0 ELSE IFNULL(sagg.inst_in_arrears, 0) END AS 'Installment in Arrears',
 
-    a.actual_paid AS 'Actual Payment Amount',
-    a.p_paid AS 'Principal Paid',
-    a.i_paid AS 'Interest Paid',
-    a.f_paid AS 'Insurance fee Paid',
-    a.f_paid AS 'Fee Paid',
-    a.pen_paid AS 'Penalty Paid',
-    IFNULL(chg.pen_charged, 0) AS 'Total Late Fees',
-    IFNULL(chg.fee_charged, 0) AS 'Insurance fee Charged',
-    a.i_waived AS 'Interest Waived',
-    a.f_waived AS 'Fee Waived',
-    a.pen_waived AS 'Pen Waived',
-    CASE WHEN a.st_id = 700 THEN GREATEST(IFNULL(tx.excess_paid, 0), a.ovp_bal)
-         WHEN a.st_id = 601 AND a.wo_ovp_bal > 0.005 THEN GREATEST(IFNULL(tx.excess_paid, 0), a.wo_ovp_bal)
-         ELSE 0 END AS 'Excess Amount Paid',
-    a.recovered AS 'Post-Write-Off Recovery',
-    ROUND(IFNULL(sagg.int_earned, 0), 6) AS 'Interest As At',
+    ROUND(a.actual_paid, 2) AS 'Actual Payment Amount',
+    ROUND(a.p_paid, 2) AS 'Principal Paid',
+    ROUND(a.i_paid, 2) AS 'Interest Paid',
+    ROUND(a.f_paid, 2) AS 'Insurance fee Paid',
+    ROUND(a.f_paid, 2) AS 'Fee Paid',
+    ROUND(a.pen_paid, 2) AS 'Penalty Paid',
+    ROUND(IFNULL(chg.pen_charged, 0), 2) AS 'Total Late Fees',
+    ROUND(IFNULL(chg.fee_charged, 0), 2) AS 'Insurance fee Charged',
+    ROUND(a.i_waived, 2) AS 'Interest Waived',
+    ROUND(a.f_waived, 2) AS 'Fee Waived',
+    ROUND(a.pen_waived, 2) AS 'Pen Waived',
+    ROUND(IFNULL(tx.excess_paid, 0), 2) AS 'Excess Amount Paid',
+    ROUND(a.recovered, 2) AS 'Post-Write-Off Recovery',
+    ROUND(IFNULL(sagg.int_earned, 0), 2) AS 'Interest As At',
 
     lp.transaction_date AS 'Last Payment Date',
-    IFNULL(lp.amount, 0) AS 'Last Payment Amount',
-    IFNULL(lp.principal_portion_derived, 0) AS 'Last Principal Amount',
-    IFNULL(lp.interest_portion_derived, 0) AS 'Last Interest Amount',
-    IFNULL(lp.fee_charges_portion_derived, 0) AS 'Last Fees Amount',
-    IFNULL(lp.penalty_charges_portion_derived, 0) AS 'Last Late Fees Amount',
-    IFNULL(lp.overpayment_portion_derived, 0) AS 'Last Excess Paid Amount',
+    ROUND(IFNULL(lp.amount, 0), 2) AS 'Last Payment Amount',
+    ROUND(IFNULL(lp.principal_portion_derived, 0), 2) AS 'Last Principal Amount',
+    ROUND(IFNULL(lp.interest_portion_derived, 0), 2) AS 'Last Interest Amount',
+    ROUND(IFNULL(lp.fee_charges_portion_derived, 0), 2) AS 'Last Fees Amount',
+    ROUND(IFNULL(lp.penalty_charges_portion_derived, 0), 2) AS 'Last Late Fees Amount',
+    ROUND(IFNULL(lp.overpayment_portion_derived, 0), 2) AS 'Last Excess Paid Amount',
 
-    CASE WHEN a.is_wo OR (a.p_bal + a.i_bal + a.f_bal + a.pen_bal) <= 0.005 THEN NULL
-         ELSE IFNULL(sagg.rem_p, 0) END AS 'Scheduled Principal Amount',
-    CASE WHEN a.is_wo OR (a.p_bal + a.i_bal + a.f_bal + a.pen_bal) <= 0.005 THEN NULL
-         ELSE IFNULL(sagg.rem_i, 0) END AS 'Scheduled Interest Amount',
-    CASE WHEN a.is_wo OR (a.p_bal + a.i_bal + a.f_bal + a.pen_bal) <= 0.005 THEN NULL
-         ELSE IFNULL(sagg.rem_f, 0) END AS 'Scheduled Fees Amount',
-    CASE WHEN a.is_wo OR (a.p_bal + a.i_bal + a.f_bal + a.pen_bal) <= 0.005 THEN NULL
-         ELSE IFNULL(sagg.rem_total, 0) END AS 'Scheduled Payment Amount',
+    ROUND(CASE WHEN a.is_wo OR (a.p_bal + a.i_bal + a.f_bal + a.pen_bal) <= 0.005 THEN NULL
+         ELSE IFNULL(sagg.rem_p, 0) END, 2) AS 'Scheduled Principal Amount',
+    ROUND(CASE WHEN a.is_wo OR (a.p_bal + a.i_bal + a.f_bal + a.pen_bal) <= 0.005 THEN NULL
+         ELSE IFNULL(sagg.rem_i, 0) END, 2) AS 'Scheduled Interest Amount',
+    ROUND(CASE WHEN a.is_wo OR (a.p_bal + a.i_bal + a.f_bal + a.pen_bal) <= 0.005 THEN NULL
+         ELSE IFNULL(sagg.rem_f, 0) END, 2) AS 'Scheduled Fees Amount',
+    ROUND(CASE WHEN a.is_wo OR (a.p_bal + a.i_bal + a.f_bal + a.pen_bal) <= 0.005 THEN NULL
+         ELSE IFNULL(sagg.rem_total, 0) END, 2) AS 'Scheduled Payment Amount',
     CASE WHEN a.is_wo OR (a.p_bal + a.i_bal + a.f_bal + a.pen_bal) <= 0.005 THEN NULL
          ELSE COALESCE(sagg.next_due, sagg.final_due, b.maturedon_date) END AS 'Next Payment Date',
     COALESCE(sagg.final_due, b.maturedon_date, b.expected_maturedon_date) AS 'Final Payment Date',
     CASE
         WHEN a.is_wo THEN b.writtenoffon_date
         WHEN (a.p_bal + a.i_bal + a.f_bal + a.pen_bal) > 0.005 THEN NULL
-        WHEN a.ovp_bal > 0.005 THEN COALESCE(tx.last_excess_date, lp.transaction_date)
+        WHEN a.ovp_bal > 0.005 THEN COALESCE(tx.first_excess_date, lp.transaction_date)
         WHEN b.loan_status_id = 602 AND a.is_resched THEN b.rescheduledon_date
         ELSE COALESCE(CASE WHEN b.closedon_date <= DATE('${asOn}') THEN b.closedon_date END,
                       lp.transaction_date, b.rescheduledon_date)
@@ -800,9 +798,14 @@ ovp_pre_c AS (
         SUM(CASE WHEN t.transaction_type_enum <> 8 THEN IFNULL(t.overpayment_portion_derived,0) ELSE 0 END)
           - SUM(CASE WHEN t.transaction_type_enum IN (16,18,20,26,27) THEN IFNULL(t.amount,0) ELSE 0 END) AS ovp_pre
     FROM m_loan_transaction t
+    JOIN base_all b ON b.id = t.loan_id
     WHERE t.is_reversed = 0
         AND t.transaction_date < DATE('${asOn}') + INTERVAL 1 DAY
-        AND t.loan_id IN (SELECT loan_id FROM tx_asat WHERE rd_adj > 0)
+        AND ((t.transaction_type_enum <> 8 AND IFNULL(t.overpayment_portion_derived,0) <> 0)
+             OR t.transaction_type_enum IN (16,18,20,26,27))
+        AND (IFNULL(b.total_overpaid_derived,0) > 0
+             OR t.loan_id IN (SELECT loan_id FROM tx_asat WHERE ovp_adj <> 0 OR rd_adj <> 0))
+        AND ${loanStatusId} <> -1
     GROUP BY t.loan_id
 ),
 cand AS (
@@ -822,8 +825,8 @@ cand AS (
                + GREATEST(IFNULL(b.interest_outstanding_derived,0) + IFNULL(pc.i_adj,0), 0)
                + GREATEST(IFNULL(b.fee_charges_outstanding_derived,0) + IFNULL(pc.f_adj,0), 0)
                + GREATEST(IFNULL(b.penalty_charges_outstanding_derived,0) + IFNULL(pc.pen_adj,0), 0) > 0.005 THEN 300
-            WHEN CASE WHEN IFNULL(pc.rd_adj,0) > 0 THEN LEAST(GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0) + pc.rd_adj, 0), GREATEST(IFNULL(op.ovp_pre,0), 0)) ELSE GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0), 0) END > 0.005 THEN 700
-            WHEN b.loan_status_id = 602 THEN 602
+            WHEN LEAST(GREATEST(IFNULL(b.total_overpaid_derived,0) - IFNULL(pc.ovp_adj,0) + IFNULL(pc.rd_adj,0), 0), GREATEST(IFNULL(op.ovp_pre,0), 0)) > 0.005 THEN 700
+            WHEN b.loan_status_id = 602 AND b.rescheduledon_date <= DATE('${asOn}') THEN 602
             ELSE 600
         END AS st_id
     FROM base_all b LEFT JOIN tx_asat pc ON pc.loan_id = b.id
