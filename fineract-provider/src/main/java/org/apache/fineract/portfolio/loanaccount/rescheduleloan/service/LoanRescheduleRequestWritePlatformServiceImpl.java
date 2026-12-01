@@ -162,6 +162,9 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             // get the loan id from the JsonCommand object
             final Long loanId = jsonCommand.longValueOfParameterNamed(RescheduleLoansApiConstants.loanIdParamName);
 
+            // Serialize the pending-request check and insert for the same loan.
+            this.loanRepositoryWrapper.findOneForUpdate(loanId);
+
             // use the loan id to get a Loan entity object
             final Loan loan = this.loanAssembler.assembleFrom(loanId);
 
@@ -369,7 +372,11 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         if (rescheduleFromDate != null && adjustedDueDate != null) {
             LoanTermVariations parent = null;
             final Integer termType = LoanTermVariationType.DUE_DATE.getValue();
-            createLoanTermVariations(loanRescheduleRequest, termType, loan, rescheduleFromDate, adjustedDueDate,
+            LocalDate originalDueDate = loan.fetchRepaymentScheduleInstallment(
+                    RescheduleFromInstallmentResolver.resolveInstallmentNumber(loan.getRepaymentScheduleInstallments(), rescheduleFromDate)
+                            .orElseThrow(LoanRescheduleRequestWritePlatformServiceImpl::installmentDoesNotExistValidationException))
+                    .getDueDate();
+            createLoanTermVariations(loanRescheduleRequest, termType, loan, originalDueDate, adjustedDueDate,
                     loanRescheduleRequestToTermVariationMappings, isActive, isSpecificToInstallment, decimalValue, parent);
         }
 
@@ -410,11 +417,13 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
                     parent);
         }
 
+        // The new cadence applies as soon as the adjusted installment is generated.
+        final LocalDate frequencyEffectiveDate = adjustedDueDate == null ? rescheduleFromDate : adjustedDueDate;
         // Create term variations for repayment every and repayment frequency type
         if (rescheduleFromDate != null && repaymentEvery != null) {
             LoanTermVariations parent = null;
             final Integer termType = LoanTermVariationType.REPAYMENT_EVERY.getValue();
-            createLoanTermVariations(loanRescheduleRequest, termType, loan, rescheduleFromDate, dueDate,
+            createLoanTermVariations(loanRescheduleRequest, termType, loan, frequencyEffectiveDate, dueDate,
                     loanRescheduleRequestToTermVariationMappings, isActive, isSpecificToInstallment, BigDecimal.valueOf(repaymentEvery),
                     parent);
         }
@@ -422,7 +431,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         if (rescheduleFromDate != null && repaymentFrequencyType != null) {
             LoanTermVariations parent = null;
             final Integer termType = LoanTermVariationType.REPAYMENT_FREQUENCY.getValue();
-            createLoanTermVariations(loanRescheduleRequest, termType, loan, rescheduleFromDate, dueDate,
+            createLoanTermVariations(loanRescheduleRequest, termType, loan, frequencyEffectiveDate, dueDate,
                     loanRescheduleRequestToTermVariationMappings, isActive, isSpecificToInstallment, BigDecimal.valueOf(repaymentFrequencyType),
                     parent);
         }
@@ -529,6 +538,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             changes.put("approvedByUserId", appUser.getId());
 
             Loan loan = loanRescheduleRequest.getLoan();
+            changes.put("previousRepaymentSchedule", repaymentScheduleAuditSnapshot(loan));
             final List<Long> existingTransactionIds = new ArrayList<>(loan.findExistingTransactionIds());
             final List<Long> existingReversedTransactionIds = new ArrayList<>(loan.findExistingReversedTransactionIds());
 
@@ -621,6 +631,14 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             loan.repairOrInactivateBrokenOverdueInstallmentCharges();
             loan.recalculateAllCharges();
             final Map<Long, List<ChargePaymentLineSnapshot>> chargePaymentSnapshots = snapshotChargePaymentLines(loan);
+            changes.put("previousLoanTerm", Map.of("frequency", loan.getTermFrequency(), "unit", loan.getTermPeriodFrequencyType()));
+            if (!Boolean.TRUE.equals(loanRescheduleRequest.getPreserveLoanTermDuration())
+                    && (loanRescheduleRequest.getRepaymentEvery() != null || loanRescheduleRequest.getRepaymentFrequencyType() != null)) {
+                loan.updateTermFromRescheduledCadence(loanApplicationTerms.getNumberOfRepayments(),
+                        loanApplicationTerms.getRepaymentEvery(), loanApplicationTerms.getRepaymentPeriodFrequencyType());
+            }
+            changes.put("approvedLoanTerm", Map.of("frequency", loan.getTermFrequency(), "unit", loan.getTermPeriodFrequencyType()));
+            changes.put("approvedRepaymentSchedule", repaymentScheduleAuditSnapshot(loan));
             ChangedTransactionDetail changedTransactionDetail = loan.processTransactions();
 
             this.loanRepaymentScheduleHistoryRepository.saveAll(loanRepaymentScheduleHistoryList);
@@ -672,6 +690,14 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             return CommandProcessingResult.empty();
         }
     }
+    private static List<Map<String, Object>> repaymentScheduleAuditSnapshot(final Loan loan) {
+        final var currency = loan.getCurrency();
+        return loan.getRepaymentScheduleInstallments().stream().map(installment -> Map.<String, Object>of(
+                "installment", installment.getInstallmentNumber(), "dueDate", installment.getDueDate().toString(),
+                "principal", installment.getPrincipal(currency).getAmount(),
+                "interest", installment.getInterestCharged(currency).getAmount())).toList();
+    }
+
     private static PlatformApiDataValidationException installmentDoesNotExistValidationException() {
         final List<ApiParameterError> dataValidationErrors = new ArrayList<>();
         final DataValidatorBuilder dataValidatorBuilder = new DataValidatorBuilder(dataValidationErrors).resource(

@@ -162,6 +162,25 @@ class RescheduleFromDateBeforeFirstInstallmentTest {
     }
 
     @Test
+    void acceptsAnEarlierAdjustedDateForTheFirstInstallment() {
+        LocalDate originalDueDate = LocalDate.of(2027, 10, 1);
+        var first = installment(1, originalDueDate);
+        Loan loan = loanWithSchedule(List.of(first), first, new ArrayList<>());
+        when(loan.getRepaymentScheduleInstallment(eq(originalDueDate))).thenReturn(first);
+
+        assertDoesNotThrow(() -> validateCreate(loan, originalDueDate, "\"adjustedDueDate\":\"01 December 2026\"", true));
+    }
+
+    @Test
+    void acceptsMissingChargeHandlingWhenNoOverdueChargesApply() {
+        LocalDate rescheduleFrom = LocalDate.of(2026, 7, 1);
+        var matched = installment(1, rescheduleFrom);
+        Loan loan = loanWithSchedule(List.of(matched), matched, new ArrayList<>());
+        when(loan.getRepaymentScheduleInstallment(eq(rescheduleFrom))).thenReturn(matched);
+        assertDoesNotThrow(() -> validateCreate(loan, rescheduleFrom, "\"newInterestRate\":\"15\"", false));
+    }
+
+    @Test
     void requiresOverdueChargeHandlingEvenWhenInstallmentLookupIsNull() {
         LocalDate rescheduleFrom = LocalDate.of(2026, 7, 1);
         LoanCharge overdue = mock(LoanCharge.class);
