@@ -4214,8 +4214,12 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
                     LoanStatus.fromInt(this.loanStatus));
             this.loanStatus = statusEnum.getValue();
 
-            this.closedOnDate = transactionDate;
-            this.actualMaturityDate = transactionDate;
+            final LoanTransaction latestLivePayment = getLatestLivePayment();
+            final LocalDate closureDate = latestLivePayment != null && latestLivePayment.getTransactionDate().isAfter(transactionDate)
+                    ? latestLivePayment.getTransactionDate()
+                    : transactionDate;
+            this.closedOnDate = closureDate;
+            this.actualMaturityDate = closureDate;
         } else if (LoanStatus.fromInt(this.loanStatus).isOverpaid()) {
             final LoanStatus statusEnum = loanLifecycleStateMachine.transition(LoanEvent.LOAN_REPAYMENT_OR_WAIVER,
                     LoanStatus.fromInt(this.loanStatus));
@@ -4464,6 +4468,8 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
 
         if (isClosedObligationsMet() || isClosedWrittenOff() || isClosedWithOutsandingAmountMarkedForReschedule()) {
             this.loanStatus = LoanStatus.ACTIVE.getValue();
+            this.closedOnDate = null;
+            this.actualMaturityDate = this.expectedMaturityDate;
         }
 
         if (newTransactionDetail.isRepaymentType() || newTransactionDetail.isInterestWaiver()) {
@@ -8172,6 +8178,25 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
             }
         }
 
+        final LoanTransaction settlingTransaction = getLatestLivePayment();
+        if (settlingTransaction != null) {
+            reconcileFutureInterestCancellation(settlingTransaction, settlingTransaction.getTransactionDate());
+        }
+    }
+
+    public LoanTransaction getLatestLivePayment() {
+        LoanTransaction latest = null;
+        for (final LoanTransaction transaction : this.loanTransactions) {
+            if (transaction.isReversed() || !(transaction.isRepaymentType() || transaction.isPayoff())) {
+                continue;
+            }
+            if (latest == null || transaction.getTransactionDate().isAfter(latest.getTransactionDate())
+                    || (transaction.getTransactionDate().isEqual(latest.getTransactionDate()) && transaction.getId() != null
+                            && latest.getId() != null && transaction.getId() > latest.getId())) {
+                latest = transaction;
+            }
+        }
+        return latest;
     }
 
     public void updateLoanScheduleOnForeclosure(final Collection<LoanRepaymentScheduleInstallment> installments) {

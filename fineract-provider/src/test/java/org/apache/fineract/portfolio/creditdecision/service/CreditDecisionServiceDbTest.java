@@ -128,6 +128,11 @@ class CreditDecisionServiceDbTest {
 
         new Liquibase("CGLT-846_policy_maker_checker.xml",
                 new FileSystemResourceAccessor(new File("src/main/resources/db/changelog/tenant/parts")), database).update("");
+        final FileSystemResourceAccessor parts = new FileSystemResourceAccessor(new File("src/main/resources/db/changelog/tenant/parts"));
+        new Liquibase("CGLT-847_decision_log_hashes.xml", parts, database).update("");
+        new Liquibase("CGLT-849_kill_switch.xml", parts, database).update("");
+        new Liquibase("CGLT-849_exception_override.xml", parts, database).update("");
+        new Liquibase("CGLT-849_log_next_step_widen.xml", parts, database).update("");
 
         context = mock(PlatformSecurityContext.class);
         service = new CreditDecisionService(jdbc, context);
@@ -177,8 +182,11 @@ class CreditDecisionServiceDbTest {
     @Test
     void migrationCreatesTablesPermissionsAndTheConnectionRow() {
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM m_credit_decision_connection", Integer.class));
-        assertEquals(7, jdbc.queryForObject("SELECT COUNT(*) FROM m_permission WHERE entity_name LIKE 'CREDITDECISION%' AND entity_name <> 'CREDITDECISIONLOAN'", Integer.class));
-        assertEquals(10, jdbc.queryForObject("SELECT COUNT(*) FROM m_role_permission", Integer.class),
+        // the kill switch and exception override permissions (CGLT-849) are counted by their own tests
+        assertEquals(7, jdbc.queryForObject("SELECT COUNT(*) FROM m_permission WHERE entity_name LIKE 'CREDITDECISION%' "
+                + "AND entity_name NOT IN ('CREDITDECISIONLOAN', 'CREDITDECISIONKILLSWITCH', 'CREDITDECISIONEXCEPTIONOVERRIDE')", Integer.class));
+        assertEquals(10, jdbc.queryForObject("SELECT COUNT(*) FROM m_role_permission rp JOIN m_permission p ON p.id = rp.permission_id "
+                + "WHERE p.entity_name NOT IN ('CREDITDECISIONKILLSWITCH', 'CREDITDECISIONEXCEPTIONOVERRIDE')", Integer.class),
                 "the 5 profile permissions, the 3 per-loan ones and the 2 for activation through the Checker Inbox");
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM c_configuration WHERE name = 'credit-decision-allow-self-approval'",
                 Integer.class));

@@ -25,6 +25,13 @@
                    http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.1.xsd">
 
     <changeSet id="CGLT-540-pmr-term-units" author="Felix Mutua" context="mysql">
+        <preConditions onFail="MARK_RAN">
+            <sqlCheck expectedResult="0">
+                SELECT COUNT(*) FROM stretchy_report
+                WHERE report_name = 'Portfolio Management'
+                  AND LOCATE('l.client_id, l.number_of_repayments, l.repay_every,', report_sql) > 0
+            </sqlCheck>
+        </preConditions>
         <sql>
             UPDATE stretchy_report
             SET report_sql = REPLACE(
@@ -66,6 +73,26 @@
             WHERE report_name = 'Portfolio Management'
               AND report_sql LIKE '%CASE b.repayment_period_frequency_enum%'
               AND report_sql LIKE '%l.repayment_period_frequency_enum, l.rescheduledon_date, l.submittedon_date%';
+        </sql>
+    </changeSet>
+    <changeSet id="CGLT-540-pmr-term-units-after-posted-mfi" author="Felix Mutua" context="mysql">
+        <sql>
+            UPDATE stretchy_report
+            SET report_sql = REPLACE(
+                REPLACE(report_sql,
+                    'l.term_frequency, l.interest_calculated_from_date,',
+                    'l.term_frequency, l.term_period_frequency_enum, l.interest_calculated_from_date,'),
+                'b.term_frequency AS ''Terms Duration''',
+                'CONCAT(b.term_frequency, CASE b.term_period_frequency_enum
+                    WHEN 0 THEN CASE WHEN b.term_frequency = 1 THEN '' Day'' ELSE '' Days'' END
+                    WHEN 1 THEN CASE WHEN b.term_frequency = 1 THEN '' Week'' ELSE '' Weeks'' END
+                    WHEN 2 THEN CASE WHEN b.term_frequency = 1 THEN '' Month'' ELSE '' Months'' END
+                    WHEN 3 THEN CASE WHEN b.term_frequency = 1 THEN '' Year'' ELSE '' Years'' END
+                    ELSE '''' END) AS ''Terms Duration''')
+            WHERE report_name = 'Portfolio Management'
+              AND LOCATE('l.client_id, l.number_of_repayments, l.repay_every,', report_sql) > 0
+              AND LOCATE('l.term_frequency, l.interest_calculated_from_date,', report_sql) > 0
+              AND LOCATE('b.term_frequency AS ''Terms Duration''', report_sql) > 0;
         </sql>
     </changeSet>
 </databaseChangeLog>
