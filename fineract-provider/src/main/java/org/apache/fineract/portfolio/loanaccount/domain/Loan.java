@@ -8607,27 +8607,38 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
             actualChanges.put(LoanApiConstants.icReviewRecommendedAmount, icReviewRecommendedAmount);
         }
 
-        if (icReviewTermFrequency != null) {
-            final Integer numberOfRepayments = numberOfRepaymentsForReviewedTerm(icReviewTermFrequency, icReviewTermPeriodFrequencyType);
-            this.termFrequency = icReviewTermFrequency;
-            this.loanRepaymentScheduleDetail.updateNumberOfRepayments(numberOfRepayments);
-            actualChanges.put(LoanApiConstants.icReviewTermFrequency, icReviewTermFrequency);
-        }
-
-        if (icReviewTermPeriodFrequencyType != null) {
-            // Term unit only — do not overwrite repaymentPeriodFrequencyType (keeps Months/3 or Months/6).
-            this.termPeriodFrequencyType = icReviewTermPeriodFrequencyType;
-            actualChanges.put(LoanApiConstants.icReviewTermPeriodFrequencyEnum, icReviewTermPeriodFrequencyType);
+        if (applyRecommendedRepaymentTerm(icReviewTermFrequency, icReviewTermPeriodFrequencyType)) {
+            actualChanges.put(LoanApiConstants.icReviewTermFrequency, this.termFrequency);
+            if (icReviewTermPeriodFrequencyType != null) {
+                actualChanges.put(LoanApiConstants.icReviewTermPeriodFrequencyEnum, this.termPeriodFrequencyType);
+            }
         }
 
         return actualChanges;
     }
 
     /**
-     * IC review stores the submitted term amount and unit. Installment count is that term converted to months
-     * ({@link LoanRepaymentFrequency#termInMonths}) divided by {@code repayEvery}. Repayment cadence
-     * ({@code repayEvery} + repayment period type) is left unchanged.
+     * Applies an accepted DD or IC term before disbursement. The term and installment count are updated together,
+     * while the repayment interval, period type, and principal stay as configured on the loan.
+     *
+     * @return whether the repayment schedule needs to be regenerated
      */
+    public boolean applyRecommendedRepaymentTerm(final Integer recommendedTerm, final Integer recommendedUnit) {
+        if (recommendedTerm == null || isDisbursed()) {
+            return false;
+        }
+        final Integer effectiveUnit = recommendedUnit == null ? this.termPeriodFrequencyType : recommendedUnit;
+        final Integer installments = numberOfRepaymentsForReviewedTerm(recommendedTerm, effectiveUnit);
+        if (Objects.equals(this.termFrequency, recommendedTerm) && Objects.equals(this.termPeriodFrequencyType, effectiveUnit)
+                && Objects.equals(this.loanRepaymentScheduleDetail.getNumberOfRepayments(), installments)) {
+            return false;
+        }
+        this.termFrequency = recommendedTerm;
+        this.termPeriodFrequencyType = effectiveUnit;
+        this.loanRepaymentScheduleDetail.updateNumberOfRepayments(installments);
+        return true;
+    }
+
     private Integer numberOfRepaymentsForReviewedTerm(final Integer termFrequency, final Integer termFrequencyType) {
         final Integer repaymentEvery = this.loanRepaymentScheduleDetail.getRepayEvery();
         final PeriodFrequencyType frequencyType = this.loanRepaymentScheduleDetail.getRepaymentPeriodFrequencyType();

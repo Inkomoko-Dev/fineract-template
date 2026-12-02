@@ -1098,6 +1098,36 @@ public class LoanTest {
         assertEquals(PeriodFrequencyType.MONTHS, scheduleDetail.getRepaymentPeriodFrequencyType());
     }
 
+    @Test
+    void appliesDueDiligenceAndIntermediateIcTermsWithoutChangingPrincipalOrCadence() {
+        final var loan = newLoanForIcReview(new BigDecimal("200000"));
+        final var scheduleDetail = stubRepaymentInterval(loan, 6);
+
+        assertTrue(loan.applyRecommendedRepaymentTerm(1, PeriodFrequencyType.YEARS.getValue()));
+        verify(scheduleDetail).updateNumberOfRepayments(2);
+        assertEquals(1, loan.getTermFrequency());
+        assertEquals(PeriodFrequencyType.YEARS.getValue(), loan.getTermPeriodFrequencyType());
+
+        assertTrue(loan.applyRecommendedRepaymentTerm(6, PeriodFrequencyType.MONTHS.getValue()));
+        verify(scheduleDetail).updateNumberOfRepayments(1);
+        assertEquals(6, loan.getTermFrequency());
+        verify(scheduleDetail, never()).setPrincipal(any());
+        verify(scheduleDetail, never()).setRepaymentPeriodFrequencyType(any());
+    }
+
+    @Test
+    void acceptedTermDoesNotRewriteADisbursedLoan() {
+        final var loan = newLoanForIcReview(new BigDecimal("200000"));
+        final var scheduleDetail = stubRepaymentInterval(loan, 6);
+        final var disbursement = mock(LoanTransaction.class);
+        when(disbursement.isDisbursement()).thenReturn(true);
+        when(disbursement.isNotReversed()).thenReturn(true);
+        ReflectionTestUtils.setField(loan, "loanTransactions", new ArrayList<>(List.of(disbursement)));
+
+        assertFalse(loan.applyRecommendedRepaymentTerm(1, PeriodFrequencyType.YEARS.getValue()));
+        verify(scheduleDetail, never()).updateNumberOfRepayments(any());
+    }
+
     private LoanProductRelatedDetail stubRepaymentInterval(final Loan loan, final int repayEvery) {
         final LoanProductRelatedDetail scheduleDetail = (LoanProductRelatedDetail) ReflectionTestUtils.getField(loan,
                 "loanRepaymentScheduleDetail");

@@ -152,6 +152,14 @@ class PaymentHubDisbursementStatusServiceTest {
     }
 
     @Test
+    void preservesMfiPresenceThroughPaymentHubCompletion() {
+        assertThat(PaymentHubDisbursementStatusService.withPostingMfiCode("{}", null)).isEqualTo("{}");
+        assertThat(PaymentHubDisbursementStatusService.withPostingMfiCode("{}", "")).isEqualTo("{\"mfiCode\":\"\"}");
+        assertThat(PaymentHubDisbursementStatusService.withPostingMfiCode("{}", "MFI-POST"))
+                .isEqualTo("{\"mfiCode\":\"MFI-POST\"}");
+    }
+
+    @Test
     void tracksAcceptedDisbursementsThatAreStillPending() {
         assertThat(DisbursementRequestServiceImpl.shouldPollPaymentHubStatus(null)).isTrue();
         assertThat(DisbursementRequestServiceImpl.shouldPollPaymentHubStatus(PaymentHubTransactionStatus.parse("{\"status\":\"PENDING\"}")))
