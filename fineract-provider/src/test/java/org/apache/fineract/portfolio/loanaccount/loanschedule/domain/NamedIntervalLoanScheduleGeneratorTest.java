@@ -21,6 +21,7 @@ package org.apache.fineract.portfolio.loanaccount.loanschedule.domain;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.Mockito.mock;
 
 import java.lang.reflect.Constructor;
 import java.math.BigDecimal;
@@ -32,6 +33,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -46,10 +48,15 @@ import org.apache.fineract.organisation.monetary.domain.ApplicationCurrency;
 import org.apache.fineract.organisation.monetary.domain.Money;
 import org.apache.fineract.organisation.monetary.domain.MoneyHelper;
 import org.apache.fineract.organisation.workingdays.domain.WorkingDays;
+import org.apache.fineract.portfolio.charge.domain.Charge;
+import org.apache.fineract.portfolio.charge.domain.ChargeCalculationType;
+import org.apache.fineract.portfolio.charge.domain.ChargePaymentMode;
+import org.apache.fineract.portfolio.charge.domain.ChargeTimeType;
 import org.apache.fineract.portfolio.common.domain.DaysInMonthType;
 import org.apache.fineract.portfolio.common.domain.DaysInYearType;
 import org.apache.fineract.portfolio.common.domain.PeriodFrequencyType;
 import org.apache.fineract.portfolio.loanaccount.data.HolidayDetailDTO;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanCharge;
 import org.apache.fineract.portfolio.loanproduct.domain.AmortizationMethod;
 import org.apache.fineract.portfolio.loanproduct.domain.InterestCalculationPeriodMethod;
 import org.apache.fineract.portfolio.loanproduct.domain.InterestMethod;
@@ -141,6 +148,58 @@ class NamedIntervalLoanScheduleGeneratorTest {
         }
     }
 
+    @Test
+    void quarterlyFlatInterestUsesTwelveMonthsWhenIcTermIsOneYear() throws Exception {
+        assertFlatInterest(1, PeriodFrequencyType.YEARS, 3, "5000");
+        assertFlatInterest(12, PeriodFrequencyType.MONTHS, 3, "5000");
+    }
+
+    @Test
+    void semiAnnualFlatInterestUsesTwentyFourMonthsWhenIcTermIsTwoYears() throws Exception {
+        assertFlatInterest(2, PeriodFrequencyType.YEARS, 6, "10000");
+        assertFlatInterest(24, PeriodFrequencyType.MONTHS, 6, "10000");
+    }
+
+    @Test
+    void extraRepaymentWithinTheSameQuarterlyTermDoesNotIncreaseFlatInterest() throws Exception {
+        final var terms = terms(InterestMethod.FLAT, 3, 4, 12, PeriodFrequencyType.MONTHS, new BigDecimal("200000"),
+                DISBURSED.plusMonths(3));
+        ReflectionTestUtils.setField(terms, "actualNumberOfRepayments", 5);
+        final Money interest = terms.calculateTotalInterestCharged(new DefaultPaymentPeriodsInOneYearCalculator(),
+                new MathContext(8, RoundingMode.HALF_EVEN));
+        assertEquals(0, new BigDecimal("20000").compareTo(interest.getAmount()), () -> "term interest: " + interest.getAmount());
+    }
+
+    @Test
+    void semiAnnualPrincipalGraceDefersOneInstallmentAndFeesFollowBothDueDates() throws Exception {
+        final var fee = LoanCharge.createNewWithoutLoan(mock(Charge.class), PRINCIPAL, new BigDecimal("150"),
+                ChargeTimeType.INSTALMENT_FEE, ChargeCalculationType.FLAT, null, ChargePaymentMode.REGULAR, 2);
+        final var periods = generate(InterestMethod.FLAT, 6, 2, 1, 12, PeriodFrequencyType.MONTHS, PRINCIPAL, FIRST_REPAYMENT,
+                Set.of(fee));
+        assertEquals(2, periods.size());
+        assertEquals(0, BigDecimal.ZERO.compareTo(periods.get(0).principalDue()));
+        assertEquals(0, PRINCIPAL.compareTo(periods.get(1).principalDue()));
+        for (int i = 0; i < periods.size(); i++) {
+            assertEquals(FIRST_REPAYMENT.plusMonths(6L * i), periods.get(i).periodDueDate());
+            assertEquals(0, new BigDecimal("150").compareTo(periods.get(i).feeChargesDue()));
+        }
+    }
+
+    private void assertFlatInterest(final int term, final PeriodFrequencyType unit, final int interval, final String interest)
+            throws Exception {
+        final BigDecimal principal = new BigDecimal("200000");
+        final int installments = LoanRepaymentFrequency.installmentsForRecommendedTerm(term, unit.getValue(), interval,
+                PeriodFrequencyType.MONTHS.getValue());
+        final List<LoanScheduleModelPeriod> periods = generate(InterestMethod.FLAT, interval, installments, 0, term, unit, principal,
+                DISBURSED.plusMonths(interval), Set.of());
+        assertEquals(4, periods.size());
+        assertEquals(0, principal.compareTo(totalPrincipal(periods)));
+        for (int i = 0; i < periods.size(); i++) {
+            assertEquals(DISBURSED.plusMonths((long) interval * (i + 1)), periods.get(i).periodDueDate());
+            assertEquals(0, new BigDecimal(interest).compareTo(periods.get(i).interestDue()), "interest for installment " + (i + 1) + ": " + periods.get(i).interestDue());
+        }
+    }
+
     private void assertNamedIntervalSchedule(final InterestMethod interestMethod, final int repayEvery, final int expectedInstallments,
             final LocalDate... expectedDueDates) throws Exception {
         final List<LoanScheduleModelPeriod> periods = generate(interestMethod, repayEvery, expectedInstallments);
@@ -160,6 +219,13 @@ class NamedIntervalLoanScheduleGeneratorTest {
 
     private static List<LoanScheduleModelPeriod> generate(final InterestMethod interestMethod, final int repayEvery,
             final int numberOfRepayments, final int principalGrace) throws Exception {
+        return generate(interestMethod, repayEvery, numberOfRepayments, principalGrace, numberOfRepayments * repayEvery,
+                PeriodFrequencyType.MONTHS, PRINCIPAL, FIRST_REPAYMENT, Set.of());
+    }
+
+    private static List<LoanScheduleModelPeriod> generate(final InterestMethod interestMethod, final int repayEvery,
+            final int numberOfRepayments, final int principalGrace, final int term, final PeriodFrequencyType unit,
+            final BigDecimal amount, final LocalDate firstRepayment, final Set<LoanCharge> fees) throws Exception {
         final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
             final Thread t = new Thread(r, "named-interval-schedule-generator");
             t.setDaemon(true);
@@ -169,13 +235,13 @@ class NamedIntervalLoanScheduleGeneratorTest {
             final Future<List<LoanScheduleModelPeriod>> future = executor.submit(() -> {
                 ThreadLocalContextUtil.setTenant(new FineractPlatformTenant(1L, "default", "Default", "Africa/Nairobi", null));
                 ThreadLocalContextUtil.setBusinessDates(new HashMap<>(Map.of(BusinessDateType.BUSINESS_DATE, LocalDate.of(2026, 1, 15))));
-                final LoanApplicationTerms terms = terms(interestMethod, repayEvery, numberOfRepayments);
+                final LoanApplicationTerms terms = terms(interestMethod, repayEvery, numberOfRepayments, term, unit, amount, firstRepayment);
                 terms.updatePrincipalGrace(principalGrace);
                 terms.updatePeriodNumberApplicableForPrincipalOrInterestGrace(1);
                 final LoanScheduleGenerator generator = interestMethod.isDecliningBalnce()
                         ? new DecliningBalanceInterestLoanScheduleGenerator()
                         : new FlatInterestLoanScheduleGenerator();
-                final LoanScheduleModel model = generator.generate(new MathContext(8, RoundingMode.HALF_EVEN), terms, new HashSet<>(),
+                final LoanScheduleModel model = generator.generate(new MathContext(8, RoundingMode.HALF_EVEN), terms, new HashSet<>(fees),
                         terms.getHolidayDetailDTO());
                 final List<LoanScheduleModelPeriod> repayments = new ArrayList<>();
                 for (final LoanScheduleModelPeriod period : model.getPeriods()) {
@@ -197,8 +263,8 @@ class NamedIntervalLoanScheduleGeneratorTest {
         }
     }
 
-    private static LoanApplicationTerms terms(final InterestMethod interestMethod, final int repayEvery, final int numberOfRepayments)
-            throws Exception {
+    private static LoanApplicationTerms terms(final InterestMethod interestMethod, final int repayEvery, final int numberOfRepayments,
+            final int term, final PeriodFrequencyType unit, final BigDecimal amount, final LocalDate firstRepayment) throws Exception {
         final Constructor<ApplicationCurrency> currencyCtor = ApplicationCurrency.class.getDeclaredConstructor(String.class, String.class,
                 int.class, Integer.class, String.class, String.class);
         currencyCtor.setAccessible(true);
@@ -210,14 +276,13 @@ class NamedIntervalLoanScheduleGeneratorTest {
         final WorkingDays workingDays = workingDaysCtor.newInstance("FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR,SA,SU", 1, false, false);
         final HolidayDetailDTO holidays = new HolidayDetailDTO(false, new ArrayList<>(), workingDays);
 
-        final Money principal = Money.of(rwf.toData(), PRINCIPAL);
-        final int termMonths = numberOfRepayments * repayEvery;
-        return LoanApplicationTerms.assembleFrom(rwf, termMonths, PeriodFrequencyType.MONTHS, numberOfRepayments, repayEvery,
+        final Money principal = Money.of(rwf.toData(), amount);
+        return LoanApplicationTerms.assembleFrom(rwf, term, unit, numberOfRepayments, repayEvery,
                 PeriodFrequencyType.MONTHS, null, null, AmortizationMethod.EQUAL_INSTALLMENTS, interestMethod, new BigDecimal("10"),
                 PeriodFrequencyType.YEARS, new BigDecimal("10"), InterestCalculationPeriodMethod.SAME_AS_REPAYMENT_PERIOD, false, principal,
-                DISBURSED, FIRST_REPAYMENT, FIRST_REPAYMENT, null, null, null, null, null, principal.zero(), false, null, new ArrayList<>(),
+                DISBURSED, firstRepayment, firstRepayment, null, null, null, null, null, principal.zero(), false, null, new ArrayList<>(),
                 null, null, DaysInMonthType.DAYS_30, DaysInYearType.DAYS_360, false, null, null, null, null, null, BigDecimal.ZERO, null,
-                null, null, PRINCIPAL, new ArrayList<>(), false, null, false, holidays, false, false, false, null, false, false,
+                null, null, amount, new ArrayList<>(), false, null, false, holidays, false, false, false, null, false, false,
                 numberOfRepayments);
     }
 
