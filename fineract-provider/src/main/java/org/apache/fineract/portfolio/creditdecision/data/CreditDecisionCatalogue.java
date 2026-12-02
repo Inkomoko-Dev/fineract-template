@@ -45,12 +45,27 @@ public final class CreditDecisionCatalogue {
 
     static {
         final List<CreditDecisionData.CatalogueGroup> groups = new ArrayList<>();
+        // CGLT-878: Application section identifiers and rule-selection context for GO / NO-GO
         groups.add(group("Application", "Loan application",
                 item("amount", "requestedAmount", "Requested amount", "Amount the customer applied for", MISSING_BLOCK),
                 item("term", "termMonths", "Loan term", "Requested term in months", MISSING_BLOCK),
                 item("currency", "currency", "Currency", "Currency of the product", MISSING_BLOCK),
                 item("purpose", "loanPurpose", "Loan purpose", "Stated use of the loan", MISSING_OMIT),
-                item("channel", "channel", "Application channel", "USSD, mobile app or branch", MISSING_OMIT)));
+                item("channel", "applicationChannel", "Application channel",
+                        "USSD, mobile app or branch — not held in CBS yet (IMS / channel source)", MISSING_OMIT),
+                item("custCat", "customerCategory", "Customer classification",
+                        "Host / Refugee strata from client other info", MISSING_NULL),
+                item("bizStage", "businessStage", "Business stage",
+                        "Running or Idea from the loan decision idea-client flag", MISSING_OMIT),
+                item("loanCycle", "loanCycle", "Current loan cycle", "loan_counter on the loan application", MISSING_NULL),
+                item("doneCycles", "completedLoanCycles", "Completed loan cycles",
+                        "Loans fully repaid with Inkomoko for this client", MISSING_NULL),
+                item("tranche", "trancheNumber", "Tranche number",
+                        "Next undisbursed tranche on a multi-disbursement loan, otherwise the sole tranche", MISSING_NULL),
+                item("selLimit", "selectedLoanLimit", "Selected loan limit",
+                        "Approved principal when set on the loan; omitted when not yet approved", MISSING_OMIT),
+                item("monthlyRepay", "monthlyRepaymentAmount", "Monthly loan repayment amount",
+                        "Fixed EMI amount on the loan when set", MISSING_OMIT)));
         groups.add(group("Applicant", "CBS client record", item("age", "applicantAge", "Age", "In completed years", MISSING_NULL),
                 item("tenure", "customerTenureMonths", "Months as a customer", "Since the client was first registered", MISSING_NULL),
                 item("sector", "businessSector", "Business sector", "Main activity of the business", MISSING_NULL),

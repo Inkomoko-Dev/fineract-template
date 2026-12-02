@@ -39,8 +39,8 @@ import org.springframework.stereotype.Component;
 /**
  * Reads the values the catalogue talks about for one loan application, from the loan, the client, their loan history,
  * the credit bureau report and the due diligence. A key that cannot be worked out is left out of the result, which the
- * profile then treats as missing data. Channel, KYC status and bankruptcy are not held anywhere in the core system, so
- * they are always missing until a source is added.
+ * profile then treats as missing data. Application channel, KYC status and bankruptcy are not held anywhere in the core
+ * system, so they are always missing until a source is added.
  */
 @Component
 @RequiredArgsConstructor
@@ -128,6 +128,21 @@ public class CreditDecisionLoanFacts {
                     return loan().get("currency_code");
                 case "purpose":
                     return codeValue(loan().get("loanpurpose_cv_id"));
+                case "custCat":
+                    return customerCategory();
+                case "bizStage":
+                    return businessStage();
+                case "loanCycle":
+                    return loanCycle();
+                case "doneCycles":
+                case "cycles":
+                    return clientId() == null ? null : count("loan_status_id IN (600, 700)");
+                case "tranche":
+                    return trancheNumber();
+                case "selLimit":
+                    return plain(loan().get("approved_principal"));
+                case "monthlyRepay":
+                    return plain(loan().get("fixed_emi_amount"));
                 case "age":
                     return age();
                 case "tenure":
@@ -135,8 +150,6 @@ public class CreditDecisionLoanFacts {
                 case "sector":
                     // the client classification is what the business sector is kept in
                     return codeValue(client().get("client_classification_cv_id"));
-                case "cycles":
-                    return clientId() == null ? null : count("loan_status_id IN (600, 700)");
                 case "dpd":
                     return delinquency().hasHistory ? (Object) delinquency().maxDays : null;
                 case "late":
@@ -176,7 +189,7 @@ public class CreditDecisionLoanFacts {
                 case "ddRes":
                     return dueDiligenceResult();
                 default:
-                    // channel, kyc and bankruptcy: not held anywhere yet
+                    // application channel, kyc and bankruptcy: not held anywhere yet
                     return null;
             }
         }
@@ -186,8 +199,9 @@ public class CreditDecisionLoanFacts {
         private Map<String, Object> loan() {
             if (loan == null) {
                 final List<Map<String, Object>> rows = jdbc.queryForList(
-                        "SELECT client_id, currency_code, principal_amount_proposed, term_frequency, term_period_frequency_enum, "
-                                + "loanpurpose_cv_id FROM m_loan WHERE id = ?",
+                        "SELECT client_id, currency_code, principal_amount_proposed, approved_principal, fixed_emi_amount, "
+                                + "term_frequency, term_period_frequency_enum, loanpurpose_cv_id, loan_counter, "
+                                + "generic_loan_counter FROM m_loan WHERE id = ?",
                         loanId);
                 loan = rows.isEmpty() ? Map.of() : rows.get(0);
             }
@@ -211,6 +225,61 @@ public class CreditDecisionLoanFacts {
 
         private Object termMonths() {
             return months(loan().get("term_frequency"), loan().get("term_period_frequency_enum"));
+        }
+
+        /** Host / Refugee (or other) strata label from client other info; omitted when none is set. */
+        private Object customerCategory() {
+            final Long id = clientId();
+            if (id == null) {
+                return null;
+            }
+            final List<String> rows = jdbc.queryForList(
+                    "SELECT cv.code_value FROM m_client_other_info oi JOIN m_code_value cv ON cv.id = oi.strata_cv_id "
+                            + "WHERE oi.client_id = ? ORDER BY oi.id DESC LIMIT 1",
+                    String.class, id);
+            return rows.isEmpty() || rows.get(0) == null || rows.get(0).isBlank() ? null : rows.get(0);
+        }
+
+        /**
+         * Running / Idea from m_loan_decision.is_idea_client when a decision row exists. Does not invent a stage when the
+         * flag has never been captured.
+         */
+        private Object businessStage() {
+            final Map<String, Object> d = diligence();
+            if (d == null || !d.containsKey("is_idea_client") || d.get("is_idea_client") == null) {
+                return null;
+            }
+            return isTrue(d.get("is_idea_client")) ? "Idea" : "Running";
+        }
+
+        /** Prefer product loan_counter; fall back to generic_loan_counter. Never invents zero for a blank counter. */
+        private Object loanCycle() {
+            final Object counter = loan().get("loan_counter");
+            if (counter != null) {
+                return ((Number) counter).intValue();
+            }
+            final Object generic = loan().get("generic_loan_counter");
+            return generic == null ? null : ((Number) generic).intValue();
+        }
+
+        /**
+         * Next undisbursed tranche (1-based) on a multi-disbursement schedule; sole tranche {@code 1} when the loan has
+         * no disbursement-detail rows yet. Omits when multi-disbursement rows exist but every tranche is already paid.
+         */
+        private Object trancheNumber() {
+            final List<Map<String, Object>> rows = jdbc.queryForList(
+                    "SELECT id, actual_disbursement_date FROM m_loan_disbursement_detail WHERE loan_id = ? "
+                            + "ORDER BY expected_disbursement_date IS NULL, expected_disbursement_date, id",
+                    loanId);
+            if (rows.isEmpty()) {
+                return 1;
+            }
+            for (int i = 0; i < rows.size(); i++) {
+                if (rows.get(i).get("actual_disbursement_date") == null) {
+                    return i + 1;
+                }
+            }
+            return null;
         }
 
         private Object age() {
@@ -556,7 +625,8 @@ public class CreditDecisionLoanFacts {
                 diligenceLoaded = true;
                 final List<Map<String, Object>> rows = jdbc.queryForList(
                         "SELECT is_due_diligence_signed, is_reject_due_diligence, due_diligence_recommended_amount, "
-                                + "due_diligence_term_frequency, due_diligence_term_period_frequency_type FROM m_loan_decision WHERE loan_id = ?",
+                                + "due_diligence_term_frequency, due_diligence_term_period_frequency_type, is_idea_client "
+                                + "FROM m_loan_decision WHERE loan_id = ?",
                         loanId);
                 diligence = rows.isEmpty() ? null : rows.get(0);
             }
