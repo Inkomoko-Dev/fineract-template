@@ -149,7 +149,8 @@ class CreditDecisionLoanServiceDbTest {
                 + "submittedon_date DATE, activation_date DATE, client_classification_cv_id BIGINT)");
         jdbc.execute("CREATE TABLE m_loan (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), client_id BIGINT, "
                 + "product_id BIGINT, loan_status_id INT, loan_decision_state INT NULL, currency_code VARCHAR(3), principal_amount_proposed DECIMAL(19,6), "
-                + "term_frequency INT, term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, writtenoffon_date DATE)");
+                + "approved_principal DECIMAL(19,6) NULL, term_frequency INT, term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, "
+                + "writtenoffon_date DATE, disbursedon_date DATE NULL, expected_maturedon_date DATE NULL, closedon_date DATE NULL)");
         jdbc.execute("CREATE TABLE m_loan_repayment_schedule (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, duedate DATE, "
                 + "obligations_met_on_date DATE, completed_derived TINYINT(1))");
         jdbc.execute("CREATE TABLE m_loan_arrears_aging (loan_id BIGINT PRIMARY KEY, total_overdue_derived DECIMAL(19,6))");
@@ -159,6 +160,9 @@ class CreditDecisionLoanServiceDbTest {
                 + "positive_score VARCHAR(255))");
         jdbc.execute("CREATE TABLE m_transunion_crb_summary (id BIGINT AUTO_INCREMENT PRIMARY KEY, header_id BIGINT, "
                 + "npa_accounts_all_sectors INT, open_accounts_all_sectors INT, fc_all_sectors INT)");
+        jdbc.execute("CREATE TABLE m_transunion_crb_account (id BIGINT AUTO_INCREMENT PRIMARY KEY, header_id BIGINT, "
+                + "worst_arrear VARCHAR(50) NULL, arrear_days VARCHAR(50) NULL, balance_amount DECIMAL(19,6) NULL, "
+                + "scheduled_payment_amount DECIMAL(19,6) NULL, is_my_account VARCHAR(10) NULL)");
         jdbc.execute("CREATE TABLE m_address (id BIGINT AUTO_INCREMENT PRIMARY KEY, country_id BIGINT NULL)");
         jdbc.execute("CREATE TABLE m_client_address (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, address_id BIGINT, "
                 + "is_active TINYINT(1))");
@@ -1262,7 +1266,8 @@ class CreditDecisionLoanServiceDbTest {
     void aFirstTimeCustomerHasNoHistoryRatherThanAPerfectOne() {
         final long current = applicant("A-9");
         final Map<String, Object> values = facts.resolve(current, List.of("cycles", "activeInt", "arrears", "prev", "wo", "dpd", "late", "bscore",
-                "blist", "ddDone", "ddRes", "purpose", "sector", "benq", "bfraud", "resid", "bizMonths"), TODAY);
+                "blist", "ddDone", "ddRes", "purpose", "sector", "benq", "bfraud", "resid", "bizMonths", "prevId", "prevAmt", "prevLate",
+                "prevOnTime", "prevMult"), TODAY);
 
         assertEquals(0L, values.get("cycles"));
         assertEquals(0L, values.get("activeInt"));
@@ -1270,9 +1275,49 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals("NONE", values.get("prev"));
         assertEquals("No", values.get("wo"));
         for (final String missing : List.of("dpd", "late", "bscore", "blist", "ddDone", "ddRes", "purpose", "sector", "benq", "bfraud", "resid",
-                "bizMonths")) {
+                "bizMonths", "prevId", "prevAmt", "prevLate", "prevOnTime", "prevMult")) {
             assertFalse(values.containsKey(missing), missing + " should be missing");
         }
+    }
+
+    @Test
+    void mostRecentPaidOffLoanDetailsPreferLatestClosedOnDateAndExcludeWrittenOff() {
+        assertEquals("completedLoanCycles", CreditDecisionCatalogue.find("cycles").getDefaultField());
+        assertEquals("activeInternalLoanCount", CreditDecisionCatalogue.find("activeInt").getDefaultField());
+        assertEquals("previousLoanId", CreditDecisionCatalogue.find("prevId").getDefaultField());
+        assertEquals("previousMonthsLate", CreditDecisionCatalogue.find("prevLate").getDefaultField());
+        assertEquals("requestedAmountMultiplier", CreditDecisionCatalogue.find("prevMult").getDefaultField());
+
+        final long clientId = client("C-PAID");
+        final long older = loan("L-OLD", clientId, product, 600, "15000");
+        jdbc.update("UPDATE m_loan SET approved_principal = 15000, term_frequency = 6, term_period_frequency_enum = 2, currency_code = 'KES', "
+                + "disbursedon_date = '2024-01-10', expected_maturedon_date = '2024-07-10', closedon_date = '2024-07-05' WHERE id = ?", older);
+        final long recentLate = loan("L-LATE", clientId, product, 600, "25000");
+        jdbc.update("UPDATE m_loan SET approved_principal = 25000, term_frequency = 12, term_period_frequency_enum = 2, currency_code = 'UGX', "
+                + "disbursedon_date = '2025-01-15', expected_maturedon_date = '2026-01-15', closedon_date = '2026-04-20' WHERE id = ?",
+                recentLate);
+        final long overpaidEarlier = loan("L-OVER", clientId, product, 700, "18000");
+        jdbc.update("UPDATE m_loan SET approved_principal = 18000, closedon_date = '2025-12-01', expected_maturedon_date = '2025-12-01' WHERE id = ?",
+                overpaidEarlier);
+        final long writtenOff = loan("L-WO", clientId, product, 601, "9000");
+        jdbc.update("UPDATE m_loan SET writtenoffon_date = '2026-05-01', closedon_date = '2026-05-01' WHERE id = ?", writtenOff);
+
+        final long current = loan("L-NOW", clientId, product, 100, "40000");
+        final Map<String, Object> values = facts.resolve(current, List.of("cycles", "activeInt", "prevId", "prevAmt", "prevTerm", "prevDisb",
+                "prevMat", "prevPay", "prevLate", "prevOnTime", "prevCur", "prevMult"), TODAY);
+
+        assertEquals(3L, values.get("cycles")); // older + recentLate + overpaid; written-off is not a completed cycle
+        assertEquals(0L, values.get("activeInt"));
+        assertEquals(recentLate, values.get("prevId"));
+        assertEquals(0, new BigDecimal("25000").compareTo((BigDecimal) values.get("prevAmt")));
+        assertEquals(12L, values.get("prevTerm"));
+        assertEquals("2025-01-15", values.get("prevDisb"));
+        assertEquals("2026-01-15", values.get("prevMat"));
+        assertEquals("2026-04-20", values.get("prevPay"));
+        assertEquals(3L, values.get("prevLate"));
+        assertEquals("No", values.get("prevOnTime"));
+        assertEquals("UGX", values.get("prevCur"));
+        assertFalse(values.containsKey("prevMult"), "multiplier formula is not confirmed yet");
     }
 
     @Test
