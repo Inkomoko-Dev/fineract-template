@@ -5874,6 +5874,13 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
         this.loanRepaymentScheduleDetail.updatenterestPeriodFrequencyType(this.loanProduct.getInterestPeriodFrequencyType());
     }
 
+    /** Updates the displayed contractual term after a repayment cadence change. */
+    public void updateTermFromRescheduledCadence(final int repaymentCount, final int repaymentEvery,
+            final PeriodFrequencyType frequencyType) {
+        this.termFrequency = Math.multiplyExact(repaymentCount, repaymentEvery);
+        this.termPeriodFrequencyType = frequencyType.getValue();
+    }
+
     public Integer getTermFrequency() {
         return this.termFrequency;
     }
