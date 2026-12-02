@@ -317,14 +317,18 @@ public class DisbursementRequestServiceImpl implements DisbursementRequestServic
         final LocalDate actualDisbursementDate = command.localDateValueOfParameterNamed("actualDisbursementDate");
         final Long disbursementDetailId = disbursementDetail == null ? null : disbursementDetail.getId();
         final Optional<PaymentHubDisbursementPoll> existing = this.paymentHubDisbursementPollRepository.findByRequestId(requestId);
+        final PaymentHubDisbursementPoll poll;
         if (existing.isPresent()) {
-            final PaymentHubDisbursementPoll poll = existing.get();
+            poll = existing.get();
             poll.reopenPending(transactionId, paymentTypeId, actualDisbursementDate, disbursementDetailId);
-            this.paymentHubDisbursementPollRepository.save(poll);
         } else {
-            this.paymentHubDisbursementPollRepository.save(PaymentHubDisbursementPoll.pending(loan.getId(), disbursementDetailId, requestId,
-                    transactionId, paymentTypeId, actualDisbursementDate));
+            poll = PaymentHubDisbursementPoll.pending(loan.getId(), disbursementDetailId, requestId, transactionId, paymentTypeId,
+                    actualDisbursementDate);
         }
+        if (command.parameterExists(LoanApiConstants.mfiCodeParameterName)) {
+            poll.setPostingMfiCode(StringUtils.trimToEmpty(command.stringValueOfParameterNamed(LoanApiConstants.mfiCodeParameterName)));
+        }
+        this.paymentHubDisbursementPollRepository.save(poll);
         LOG.info("Registered pending Payment Hub disbursement for status polling loanId={}, requestId={}, transactionId={}", loan.getId(),
                 requestId, transactionId);
     }

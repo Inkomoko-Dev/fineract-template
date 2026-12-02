@@ -184,6 +184,8 @@
     <include file="parts/CGLT-849_kill_switch.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-849_exception_override.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-849_log_next_step_widen.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-825_posted_mfi_reporting.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-540_pmr_term_units.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-883_decision_log_contract.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-884_assessment_snapshot.xml" relativeToChangelogFile="true"/>
 </databaseChangeLog>
