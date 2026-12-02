@@ -35,6 +35,7 @@ import javax.ws.rs.PathParam;
 import javax.ws.rs.Produces;
 import javax.ws.rs.QueryParam;
 import javax.ws.rs.core.MediaType;
+import javax.ws.rs.core.Response;
 import lombok.RequiredArgsConstructor;
 import org.apache.fineract.infrastructure.core.exception.UnrecognizedQueryParamException;
 import org.apache.fineract.infrastructure.core.serialization.DefaultToApiJsonSerializer;
@@ -60,6 +61,7 @@ import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionExcept
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionKillSwitch;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionKillSwitch.SwitchRequest;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLoanService;
+import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLogExcelExporter;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLogReader;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionMetrics;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionPolicyWorkflow;
@@ -85,6 +87,7 @@ public class CreditDecisionApiResource {
     private final CreditDecisionService service;
     private final CreditDecisionPolicyWorkflow workflow;
     private final CreditDecisionLogReader logReader;
+    private final CreditDecisionLogExcelExporter logExcelExporter;
     private final CreditDecisionLoanService loanService;
     private final CreditDecisionDelegatedAuthority delegatedAuthority;
     private final CreditDecisionKillSwitch killSwitch;
@@ -450,11 +453,42 @@ public class CreditDecisionApiResource {
             @QueryParam("profileId") final Long profileId, @QueryParam("mode") final String mode,
             @QueryParam("search") final String search, @QueryParam("reason") final String reason,
             @QueryParam("riskTier") final String riskTier, @QueryParam("modelVersion") final String modelVersion,
-            @QueryParam("from") final String from,
-            @QueryParam("to") final String to, @QueryParam("sort") final String sort,
+            @QueryParam("assessmentStatus") final String assessmentStatus,
+            @QueryParam("trancheNumber") final Integer trancheNumber, @QueryParam("loanId") final Long loanId,
+            @QueryParam("from") final String from, @QueryParam("to") final String to, @QueryParam("sort") final String sort,
             @QueryParam("page") @DefaultValue("1") final int page,
             @QueryParam("pageSize") @DefaultValue("25") final int pageSize) {
         read();
+        final LogFilter filter = buildLogFilter(decision, status, profileId, mode, search, reason, riskTier, modelVersion,
+                assessmentStatus, trancheNumber, loanId, from, to, sort, page, pageSize);
+        return toApiJsonSerializer.serialize(logReader.page(filter));
+    }
+
+    @GET
+    @Path("log/export")
+    @Produces({ "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" })
+    @Operation(summary = "Export the filtered Credit Decision Log as an Excel (.xlsx) workbook")
+    public Response exportLog(@QueryParam("decision") final String decision, @QueryParam("status") final String status,
+            @QueryParam("profileId") final Long profileId, @QueryParam("mode") final String mode,
+            @QueryParam("search") final String search, @QueryParam("reason") final String reason,
+            @QueryParam("riskTier") final String riskTier, @QueryParam("modelVersion") final String modelVersion,
+            @QueryParam("assessmentStatus") final String assessmentStatus,
+            @QueryParam("trancheNumber") final Integer trancheNumber, @QueryParam("loanId") final Long loanId,
+            @QueryParam("from") final String from, @QueryParam("to") final String to, @QueryParam("sort") final String sort) {
+        read();
+        final LogFilter filter = buildLogFilter(decision, status, profileId, mode, search, reason, riskTier, modelVersion,
+                assessmentStatus, trancheNumber, loanId, from, to, sort, 1, CreditDecisionLogReader.MAX_EXPORT_ROWS);
+        // the workbook carries the rule explanations but not the raw request and reply, so no payload permission is needed
+        final byte[] xlsx = logExcelExporter.export(logReader.forExport(filter, false));
+        return Response.ok(xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                .header("Content-Disposition", "attachment; filename=\"credit-decision-log.xlsx\"")
+                .build();
+    }
+
+    private static LogFilter buildLogFilter(final String decision, final String status, final Long profileId, final String mode,
+            final String search, final String reason, final String riskTier, final String modelVersion, final String assessmentStatus,
+            final Integer trancheNumber, final Long loanId, final String from, final String to, final String sort, final int page,
+            final int pageSize) {
         final LogFilter filter = new LogFilter();
         filter.setDecision(decision);
         filter.setStatus(status);
@@ -464,21 +498,25 @@ public class CreditDecisionApiResource {
         filter.setReason(reason);
         filter.setRiskTier(riskTier);
         filter.setModelVersion(modelVersion);
+        filter.setAssessmentStatus(assessmentStatus);
+        filter.setTrancheNumber(trancheNumber);
+        filter.setLoanId(loanId);
         filter.setFrom(from);
         filter.setTo(to);
         filter.setSort(sort);
         filter.setPage(page);
         filter.setPageSize(pageSize);
-        return toApiJsonSerializer.serialize(logReader.page(filter));
+        return filter;
     }
 
     @GET
     @Path("log/{logId}")
     @Produces({ MediaType.APPLICATION_JSON })
-    @Operation(summary = "One log entry in full, with the request and the reply")
+    @Operation(summary = "One log entry in full: the rule explanations, and the raw request and reply for users with payload access")
     public String logEntry(@PathParam("logId") final Long logId) {
         read();
-        return toApiJsonSerializer.serialize(logReader.entry(logId));
+        final boolean payloads = context.authenticatedUser().hasAnyPermission(PAYLOAD_PERMISSION);
+        return toApiJsonSerializer.serialize(logReader.entry(logId, payloads));
     }
 
     @POST
@@ -493,6 +531,8 @@ public class CreditDecisionApiResource {
         return toApiJsonSerializer.serialize(out);
     }
 
+    /** The raw request and reply sent to and received from the engine. Granted to the super user only, by default. */
+    static final String PAYLOAD_PERMISSION = "READ_CREDITDECISIONPAYLOAD";
     private static final java.util.List<String> READ_PERMISSIONS = java.util.List.of("READ_CREDITDECISION", "CREATE_CREDITDECISION",
             "APPROVE_CREDITDECISION", "ACTIVATE_CREDITDECISION_CHECKER", "ALL_FUNCTIONS_READ");
     private static final java.util.List<String> APPROVE_PERMISSIONS = java.util.List.of("APPROVE_CREDITDECISION",

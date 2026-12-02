@@ -145,6 +145,22 @@ public final class CreditDecisionLoanData {
         private final boolean blocksContract;
         /** IC review is refused: only an IC_REVIEW_REQUIRED outcome goes through the IC levels. */
         private final boolean blocksIcReview;
+        /** CGLT-883 engine response contract for the latest reply, so the loan shows what the log shows. */
+        private final String decisionId;
+        private final String decisionScenario;
+        private final Integer trancheNumber;
+        private final String recommendedAction;
+        private final String failedRulesJson;
+        private final String passedRulesJson;
+        private final String notApplicableRulesJson;
+        private final String deferredRulesJson;
+        private final String failureReasonsJson;
+        private final String missingFieldsJson;
+        private final String policyVersion;
+        private final String decisionTimestamp;
+        private final String assessmentStatus;
+        /** What CBS did with the reply: HANDED_OFF, HELD_FOR_REVIEW, SHADOW_ONLY or a BLOCKED_ state. */
+        private final String workflowState;
     }
 
     @Getter

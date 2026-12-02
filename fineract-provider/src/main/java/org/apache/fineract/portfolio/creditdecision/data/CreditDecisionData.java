@@ -232,6 +232,29 @@ public final class CreditDecisionData {
         private String replyHash;
         /** Only on detail: INTACT when bodies still match hashes, CHANGED when they do not. */
         private String integrity;
+        /** CGLT-883 16-parameter scoring engine response contract fields. */
+        private String decisionId;
+        private String decisionScenario;
+        private Integer trancheNumber;
+        private String recommendedAction;
+        private String failedRulesJson;
+        private String passedRulesJson;
+        private String notApplicableRulesJson;
+        private String deferredRulesJson;
+        private String failureReasonsJson;
+        private String missingFieldsJson;
+        private String policyVersion;
+        private String decisionTimestamp;
+        /** COMPLETED, INCOMPLETE or FAILED */
+        private String assessmentStatus;
+        /** HANDED_OFF, BLOCKED_INCOMPLETE, BLOCKED_FAILED, BLOCKED_CONFLICT, SHADOW_ONLY */
+        private String workflowState;
+        /** True when a duplicate decisionId arrived with a conflicting payload and was preserved for investigation. */
+        private boolean duplicateConflict;
+        /** The engine's decision date (yyyy-MM-dd, in its own offset), for the date filters. Null when it could not be read. */
+        private String decisionDate;
+        /** Set by the service: true when this reply was already recorded with the same payload, so nothing is done again. Not stored. */
+        private boolean replay;
     }
 
     /** How many log rows each outcome has, under every filter except the outcome itself, so the filter tabs can show counts. */
@@ -284,6 +307,12 @@ public final class CreditDecisionData {
         private String modelVersion;
         /** Part of the reason codes. */
         private String reason;
+        /** COMPLETED, INCOMPLETE or FAILED. */
+        private String assessmentStatus;
+        /** Tranche number (exact match). */
+        private Integer trancheNumber;
+        /** Exact loan id: the decision log for one application. */
+        private Long loanId;
         /** First day, as yyyy-MM-dd. */
         private String from;
         /** Last day, as yyyy-MM-dd. */
