@@ -34,6 +34,12 @@ public final class CreditDecisionReasonCodes {
     public static final String SEND_STUCK = "SEND_STUCK";
     public static final String KILL_SWITCH = "KILL_SWITCH";
     public static final String EXCEPTION_OVERRIDE_MANUAL_IC = "EXCEPTION_OVERRIDE_MANUAL_IC";
+    /** Post-GO revalidation (CGLT-848 FR-03): another active loan appeared for the borrower. */
+    public static final String REVALIDATION_CONCURRENT_LOANS = "REVALIDATION_CONCURRENT_LOANS";
+    /** Post-GO revalidation (CGLT-848 FR-03): arrears on other loans exceeded the policy tolerance. */
+    public static final String REVALIDATION_ARREARS = "REVALIDATION_ARREARS";
+    /** Post-GO revalidation (CGLT-848 FR-03): the application is no longer waiting for approval. */
+    public static final String REVALIDATION_STATUS_CHANGED = "REVALIDATION_STATUS_CHANGED";
     public static final String UNKNOWN = "UNKNOWN";
 
     private CreditDecisionReasonCodes() {}
@@ -65,6 +71,15 @@ public final class CreditDecisionReasonCodes {
         }
         if (text.contains("kill switch")) {
             return KILL_SWITCH;
+        }
+        if (text.contains("concurrent") || text.contains("open loan")) {
+            return REVALIDATION_CONCURRENT_LOANS;
+        }
+        if (text.contains("arrears") || text.contains("overdue")) {
+            return REVALIDATION_ARREARS;
+        }
+        if (text.contains("no longer waiting for approval") || text.contains("status changed")) {
+            return REVALIDATION_STATUS_CHANGED;
         }
         return UNKNOWN;
     }

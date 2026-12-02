@@ -27,14 +27,16 @@ import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLoanService;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionOutcomeRecorded;
-import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Carries out the INELIGIBLE directive of the credit decision process flow: when the decision engine finds an application
- * ineligible and the profile is Live, the application is rejected. Shadow mode only records the outcome.
+ * ineligible and the profile is Live, the application is rejected. Shadow mode only records the outcome. Runs after the
+ * scoring transaction commits so the DECIDED row and reason codes are already visible if rejection itself fails.
  */
 @Slf4j
 @Component
@@ -48,7 +50,7 @@ public class CreditDecisionRejectionListener {
     private final FromJsonHelper fromJsonHelper;
     private final PlatformTransactionManager transactionManager;
 
-    @EventListener
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void onOutcome(final CreditDecisionOutcomeRecorded event) {
         if (!event.isLive() || !CreditDecisionOutcome.INELIGIBLE.equals(event.getDecision())) {
             return;
@@ -65,7 +67,10 @@ public class CreditDecisionRejectionListener {
             final JsonCommand command = JsonCommand.from(json, fromJsonHelper.parse(json), fromJsonHelper, "LOAN", loanId, null, null,
                     null, loanId, null, null, null, null, null, null);
             new TransactionTemplate(transactionManager).executeWithoutResult(status -> loans.rejectApplication(loanId, command));
-            creditDecisionLoanService.recordRejection(loanId, true, "The application was rejected automatically");
+            creditDecisionLoanService.recordRejection(loanId, true,
+                    "The application was rejected automatically"
+                            + (event.getReasonCodes() == null || event.getReasonCodes().isBlank() ? ""
+                                    : " (" + event.getReasonCodes() + ")"));
         } catch (final RuntimeException e) {
             // the application stays where it is, and the person is told why it could not be rejected
             log.warn("Could not reject loan {} after an INELIGIBLE outcome: {}", loanId, e.getMessage());

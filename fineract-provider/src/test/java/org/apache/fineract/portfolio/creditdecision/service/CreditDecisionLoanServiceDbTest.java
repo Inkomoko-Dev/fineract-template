@@ -179,8 +179,9 @@ class CreditDecisionLoanServiceDbTest {
         engine = new ScriptedEngine();
         published = new ArrayList<>();
         killSwitch = new CreditDecisionKillSwitch(jdbc, context, profiles);
+        final CreditDecisionDelegatedAuthority delegatedAuthority = mock(CreditDecisionDelegatedAuthority.class);
         service = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch);
+                CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch, delegatedAuthority);
     }
 
     @AfterEach
@@ -589,7 +590,7 @@ class CreditDecisionLoanServiceDbTest {
         final long[] clock = { 1_000_000L };
         final CreditDecisionCircuitBreaker breaker = new CreditDecisionCircuitBreaker(2, 60_000, () -> clock[0]);
         final CreditDecisionLoanService guarded = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                breaker, CreditDecisionBackoff.none(), killSwitch);
+                breaker, CreditDecisionBackoff.none(), killSwitch, mock(CreditDecisionDelegatedAuthority.class));
         final long first = readyApplication();
         final long second = readyApplication("A-2");
         final long third = readyApplication("A-3");
@@ -621,7 +622,7 @@ class CreditDecisionLoanServiceDbTest {
     void aRefusalFromTheEngineDoesNotCountAsAFailureOfTheEngine() {
         final CreditDecisionCircuitBreaker breaker = new CreditDecisionCircuitBreaker(2, 60_000, () -> 0L);
         final CreditDecisionLoanService guarded = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                breaker, CreditDecisionBackoff.none(), killSwitch);
+                breaker, CreditDecisionBackoff.none(), killSwitch, mock(CreditDecisionDelegatedAuthority.class));
         final long loanId = readyApplication();
         for (int i = 0; i < 4; i++) {
             engine.script.add(new CreditDecisionEngineTransport.Response(400, "bad request"));
@@ -666,6 +667,63 @@ class CreditDecisionLoanServiceDbTest {
         final GeneralPlatformDomainRuleException ic = assertThrows(GeneralPlatformDomainRuleException.class,
                 () -> service.assertIcReviewAllowed(loanId));
         assertEquals("error.msg.creditdecision.loan.ic.review.not.allowed", ic.getGlobalisationMessageCode());
+    }
+
+    @Test
+    void revalidationHoldsAutoApproveWhenAnotherActiveLoanExceedsThePolicy() {
+        final long loanId = readyApplication();
+        // No other open loans allowed. Insert before the first active-profile cache load in send().
+        jdbc.update("INSERT INTO m_credit_decision_version_rule (version_id, scope, scope_key, rule_key, rule_value) "
+                + "SELECT v.id, 'GLOBAL', '*', 'maxConcurrentLoans', 0 FROM m_credit_decision_profile_version v WHERE v.status = 'ACTIVE'");
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720}"));
+        service.send(loanId);
+        assertTrue(service.bypassesIcReview(loanId));
+
+        final Long clientId = jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, loanId);
+        loan("ACTIVE-OTHER", clientId, product, 300, "10000");
+
+        assertFalse(service.revalidateAutomation(loanId));
+        assertFalse(service.bypassesIcReview(loanId));
+        assertEquals(CreditDecisionLoanData.NOT_SENT,
+                jdbc.queryForObject("SELECT request_status FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId));
+        assertNotNull(jdbc.queryForObject("SELECT error_message FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId));
+        assertTrue(service.isOnExceptionQueue(loanId));
+        assertTrue(jdbc.queryForObject("SELECT reason_codes FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId)
+                .contains(CreditDecisionReasonCodes.REVALIDATION_CONCURRENT_LOANS));
+    }
+
+    @Test
+    void revalidationHoldsAutoApproveWhenArrearsExceedTolerance() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720}"));
+        service.send(loanId);
+
+        final Long clientId = jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, loanId);
+        final long other = loan("ARREARS-OTHER", clientId, product, 300, "10000");
+        jdbc.update("INSERT INTO m_loan_arrears_aging (loan_id, total_overdue_derived) VALUES (?, 250.00)", other);
+
+        assertFalse(service.revalidateAutomation(loanId));
+        assertTrue(service.isOnExceptionQueue(loanId));
+        assertTrue(jdbc.queryForObject("SELECT reason_codes FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId)
+                .contains(CreditDecisionReasonCodes.REVALIDATION_ARREARS));
+        assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> service.assertContractAllowed(loanId, "moved to Prepare and sign contract"));
+    }
+
+    @Test
+    void revalidationHoldsAutoApproveWhenApplicationStatusChanged() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720}"));
+        service.send(loanId);
+
+        jdbc.update("UPDATE m_loan SET loan_status_id = 200 WHERE id = ?", loanId);
+
+        assertFalse(service.revalidateAutomation(loanId));
+        assertFalse(service.bypassesIcReview(loanId));
+        assertTrue(jdbc.queryForObject("SELECT reason_codes FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId)
+                .contains(CreditDecisionReasonCodes.REVALIDATION_STATUS_CHANGED));
+        // withdrawn/rejected loans are not listed on the pending-approval exception queue
+        assertFalse(service.isOnExceptionQueue(loanId));
     }
 
     @Test
@@ -1244,7 +1302,8 @@ class CreditDecisionLoanServiceDbTest {
                         Thread.currentThread().interrupt();
                     }
                     return reply("{\"recommendation\":\"AUTO_APPROVE\"}");
-                }, published::add, CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch);
+                }, published::add, CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch,
+                mock(CreditDecisionDelegatedAuthority.class));
 
         final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
         try {
