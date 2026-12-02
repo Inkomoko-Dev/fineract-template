@@ -49,6 +49,8 @@ public class CreditDecisionExceptionOverride {
     public static final String STATUS_PENDING = "PENDING";
     public static final String STATUS_APPROVED = "APPROVED";
     public static final String STATUS_CANCELLED = "CANCELLED";
+    /** Supervisor turned the request down; the exception stays open (CGLT-849 QA TC-04). */
+    public static final String STATUS_REJECTED = "REJECTED";
     private static final Set<String> ACTIONS = Set.of(ACTION_REEVALUATE, ACTION_MANUAL_IC);
 
     private final JdbcTemplate jdbc;
@@ -149,6 +151,31 @@ public class CreditDecisionExceptionOverride {
 
     @Transactional
     public OverrideData cancel(final Long overrideId, final DecideBody body) {
+        return closeWithoutApproving(overrideId, body, STATUS_CANCELLED, "Exception override cancelled");
+    }
+
+    /**
+     * Supervisor rejects a pending override: the exception stays unresolved and the rejection is audited (CGLT-849
+     * TC-04). Same permission as approve; the maker cannot reject their own request — they cancel instead.
+     */
+    @Transactional
+    public OverrideData reject(final Long overrideId, final DecideBody body) {
+        final OverrideData pending = requirePending(overrideId);
+        final String user = context.authenticatedUser().getUsername();
+        if (user.equalsIgnoreCase(pending.getRequestedBy())) {
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.exception.override.same.user",
+                    "The person who requested the override cannot reject it. Withdraw it with cancel instead.");
+        }
+        context.authenticatedUser().validateHasPermissionTo("APPROVE_CREDITDECISIONEXCEPTIONOVERRIDE");
+        final String note = body == null || body.getNote() == null ? null : body.getNote().trim();
+        decide(overrideId, STATUS_REJECTED, user, note);
+        loans.recordOverrideEvent(pending.getLoanId(), "Exception override rejected"
+                + (note == null || note.isEmpty() ? "" : ": " + note));
+        return byId(overrideId);
+    }
+
+    private OverrideData closeWithoutApproving(final Long overrideId, final DecideBody body, final String status,
+            final String eventPrefix) {
         final OverrideData pending = requirePending(overrideId);
         final String user = context.authenticatedUser().getUsername();
         final boolean maker = user.equalsIgnoreCase(pending.getRequestedBy());
@@ -156,9 +183,8 @@ public class CreditDecisionExceptionOverride {
             context.authenticatedUser().validateHasPermissionTo("APPROVE_CREDITDECISIONEXCEPTIONOVERRIDE");
         }
         final String note = body == null || body.getNote() == null ? null : body.getNote().trim();
-        decide(overrideId, STATUS_CANCELLED, user, note);
-        loans.recordOverrideEvent(pending.getLoanId(), "Exception override cancelled"
-                + (note == null || note.isEmpty() ? "" : ": " + note));
+        decide(overrideId, status, user, note);
+        loans.recordOverrideEvent(pending.getLoanId(), eventPrefix + (note == null || note.isEmpty() ? "" : ": " + note));
         return byId(overrideId);
     }
 

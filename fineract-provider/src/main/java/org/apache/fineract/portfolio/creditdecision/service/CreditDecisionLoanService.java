@@ -357,21 +357,29 @@ public class CreditDecisionLoanService {
             final CreditDecisionHandoff.Routing routing = CreditDecisionHandoff.route(reply.getDecision(), reply.getRecommendedAction());
             String decision = routing.getDirective();
             String reasonCodes = joinCodes(reply.getReasonCodes(), routing.getHoldReason());
-            // Kill only rewrites LIVE auto-approval; SHADOW stays observational.
+            // Kill stops LIVE auto-approval and routes to manual IC Level 1 (CGLT-849 TC-05/06). SHADOW stays observational.
+            // Held/conflict GO replies are also forced to a clear IC path so the application is not left looking blocked.
             final CreditDecisionKillSwitch.KillHit kill = killSwitch.evaluate(loan.currencyCode, loan.productId);
             String killNote = null;
-            if (liveMode && kill.isKilled() && CreditDecisionOutcome.AUTO_APPROVE.equals(decision)) {
-                decision = CreditDecisionOutcome.IC_REVIEW_REQUIRED;
-                killNote = "Kill switch " + kill.getScope() + "/" + kill.getScopeKey() + " forced manual IC Level 1 instead of AUTO_APPROVE"
+            boolean killForcedIc = false;
+            if (liveMode && kill.isKilled() && !CreditDecisionOutcome.INELIGIBLE.equals(decision)) {
+                killForcedIc = true;
+                killNote = "Kill switch " + kill.getScope() + "/" + kill.getScopeKey() + " forced manual IC Level 1"
+                        + (CreditDecisionOutcome.AUTO_APPROVE.equals(decision) ? " instead of AUTO_APPROVE" : "")
                         + (kill.getReason() == null || kill.getReason().isBlank() ? "" : ": " + kill.getReason());
+                decision = CreditDecisionOutcome.IC_REVIEW_REQUIRED;
                 reasonCodes = joinCodes(reasonCodes, CreditDecisionReasonCodes.KILL_SWITCH);
             }
-            final String workflowState = !liveMode ? "SHADOW_ONLY" : routing.isHeld() ? "HELD_FOR_REVIEW" : "HANDED_OFF";
+            final String workflowState = !liveMode ? "SHADOW_ONLY"
+                    : (routing.isHeld() && !killForcedIc) ? "HELD_FOR_REVIEW" : "HANDED_OFF";
+            final String stepHint = killForcedIc
+                    ? "Goes to IC Level 1 (kill switch " + kill.getScope() + "/" + kill.getScopeKey() + ")"
+                    : nextStep(decision, liveMode);
 
             // The reply is recorded first: a reply already recorded is not acted on twice, and a conflicting one is kept
             // beside the first instead of overwriting it.
-            final LogEntryData logged = entry(loan, profile, "DECIDED", decision, reply.getScore(), reasonCodes, replyMs,
-                    nextStep(decision, liveMode), requestJson, replyJson);
+            final LogEntryData logged = entry(loan, profile, "DECIDED", decision, reply.getScore(), reasonCodes, replyMs, stepHint,
+                    requestJson, replyJson);
             logged.setRiskTier(reply.getRiskTier());
             logged.setMaxExposure(reply.getMaxExposure());
             logged.setModelVersion(reply.getModelVersion());
@@ -408,7 +416,7 @@ public class CreditDecisionLoanService {
                         null, null, logId);
                 return status(loanId);
             }
-            if (routing.isHeld() && liveMode) {
+            if (routing.isHeld() && liveMode && !killForcedIc) {
                 event(loanId, CreditDecisionLoanData.EVENT_ROUTED, truncate(CreditDecisionHandoff.holdNote(routing.getHoldReason()), MAX_NOTE),
                         decision, reply.getScore(), logId);
             }

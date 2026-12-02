@@ -94,4 +94,17 @@ class CreditDecisionExceptionOverrideGuardTest {
         assertTrue(ex.getGlobalisationMessageCode().contains("not.eligible"));
         verify(loans, never()).forceManualIc(anyLong(), any());
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void makerCannotRejectTheirOwnOverride() {
+        when(user.getUsername()).thenReturn("maker");
+        when(jdbc.query(anyString(), any(RowMapper.class), eq(5L))).thenReturn(List.of(
+                CreditDecisionExceptionOverride.OverrideData.builder().id(5L).loanId(9L).action("MANUAL_IC")
+                        .status("PENDING").requestedBy("maker").requestedOn("2026-01-01T00:00:00").build()));
+        final GeneralPlatformDomainRuleException ex = assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> service.reject(5L, null));
+        assertTrue(ex.getGlobalisationMessageCode().contains("same.user"));
+        verify(jdbc, never()).update(anyString(), any(), any(), any(), any(), any());
+    }
 }

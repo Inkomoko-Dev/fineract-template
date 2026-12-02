@@ -342,17 +342,19 @@ public class CreditDecisionApiResource {
     @Path("exceptions/overrides/{overrideId}")
     @Consumes({ MediaType.APPLICATION_JSON })
     @Produces({ MediaType.APPLICATION_JSON })
-    @Operation(summary = "command=approve or cancel a pending exception override")
+    @Operation(summary = "command=approve, reject or cancel a pending exception override")
     public String decideExceptionOverride(@PathParam("overrideId") final Long overrideId,
             @QueryParam("command") @DefaultValue("") final String command, final String body) {
         switch (command) {
             case "approve":
                 context.authenticatedUser().validateHasPermissionTo("APPROVE_CREDITDECISIONEXCEPTIONOVERRIDE");
                 return toApiJsonSerializer.serialize(exceptionOverride.approve(overrideId, parse(body, DecideBody.class)));
+            case "reject":
+                return toApiJsonSerializer.serialize(exceptionOverride.reject(overrideId, parse(body, DecideBody.class)));
             case "cancel":
                 return toApiJsonSerializer.serialize(exceptionOverride.cancel(overrideId, parse(body, DecideBody.class)));
             default:
-                throw new UnrecognizedQueryParamException("command", command, "approve", "cancel");
+                throw new UnrecognizedQueryParamException("command", command, "approve", "reject", "cancel");
         }
     }
 
