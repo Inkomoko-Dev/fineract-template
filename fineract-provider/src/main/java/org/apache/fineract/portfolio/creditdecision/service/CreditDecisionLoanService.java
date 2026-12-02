@@ -582,6 +582,21 @@ public class CreditDecisionLoanService {
         return count != null && count > 0;
     }
 
+    /**
+     * True when scoring was held for missing profile details (NOT_SENT + error_message) and the application is still in
+     * Review Application — the state that can be cleared automatically once bureau or other facts arrive.
+     */
+    @Transactional(readOnly = true)
+    public boolean isHeldForMissingData(final Long loanId) {
+        final LoanRow loan = loan(loanId);
+        if (!reviewStageOpen(loan)) {
+            return false;
+        }
+        final DecisionRow row = decision(loanId);
+        return row != null && row.required && CreditDecisionLoanData.NOT_SENT.equals(row.requestStatus)
+                && row.errorMessage != null && !row.errorMessage.isBlank();
+    }
+
     /** The risk tier the engine gave this application, null when it gave none or has not decided. */
     @Transactional(readOnly = true)
     public String riskTier(final Long loanId) {
