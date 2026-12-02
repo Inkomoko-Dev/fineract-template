@@ -146,10 +146,19 @@ class CreditDecisionLoanServiceDbTest {
                 + "description VARCHAR(500))");
         jdbc.execute("CREATE TABLE m_code_value (id BIGINT AUTO_INCREMENT PRIMARY KEY, code_value VARCHAR(100))");
         jdbc.execute("CREATE TABLE m_client (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), date_of_birth DATE, "
-                + "submittedon_date DATE, activation_date DATE, client_classification_cv_id BIGINT)");
+                + "submittedon_date DATE, activation_date DATE, client_classification_cv_id BIGINT, image_id BIGINT NULL)");
         jdbc.execute("CREATE TABLE m_loan (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), client_id BIGINT, "
                 + "product_id BIGINT, loan_status_id INT, loan_decision_state INT NULL, currency_code VARCHAR(3), principal_amount_proposed DECIMAL(19,6), "
-                + "term_frequency INT, term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, writtenoffon_date DATE)");
+                + "term_frequency INT, term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, writtenoffon_date DATE, "
+                + "description VARCHAR(500) NULL)");
+        jdbc.execute("CREATE TABLE m_image (id BIGINT AUTO_INCREMENT PRIMARY KEY, location VARCHAR(500), storage_type_enum INT NULL)");
+        jdbc.execute("CREATE TABLE m_client_identifier (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, document_type_id BIGINT, "
+                + "document_key VARCHAR(100), status INT, active INT NULL, description VARCHAR(1000) NULL)");
+        jdbc.execute("CREATE TABLE m_document (id BIGINT AUTO_INCREMENT PRIMARY KEY, parent_entity_type VARCHAR(50), parent_entity_id BIGINT, "
+                + "name VARCHAR(250), file_name VARCHAR(250), location VARCHAR(500), is_kiva_profile_image TINYINT(1) NULL, "
+                + "document_type_cv_id BIGINT NULL)");
+        jdbc.execute("CREATE TABLE m_business_owners (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, ownership DECIMAL(5,2), "
+                + "image_id BIGINT NULL)");
         jdbc.execute("CREATE TABLE m_loan_repayment_schedule (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, duedate DATE, "
                 + "obligations_met_on_date DATE, completed_derived TINYINT(1))");
         jdbc.execute("CREATE TABLE m_loan_arrears_aging (loan_id BIGINT PRIMARY KEY, total_overdue_derived DECIMAL(19,6))");
@@ -1256,6 +1265,61 @@ class CreditDecisionLoanServiceDbTest {
         assertFalse(values.containsKey("channel"));
         assertFalse(values.containsKey("kyc"));
         assertFalse(values.containsKey("bbank"));
+    }
+
+    @Test
+    void applicantKycAndKybFieldsComeFromIdentifiersImagesAndLoanEvidence() {
+        jdbc.update("INSERT INTO m_code_value (code_value) VALUES ('National ID'), ('ID Front')");
+        final long nationalId = jdbc.queryForObject("SELECT id FROM m_code_value WHERE code_value = 'National ID'", Long.class);
+        final long loanId = applicant("A-KYC");
+        final Long clientId = jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, loanId);
+
+        jdbc.update("INSERT INTO m_image (location) VALUES ('clients/face.jpg'), ('owners/owner.jpg')");
+        jdbc.update("UPDATE m_client SET image_id = 1 WHERE id = ?", clientId);
+        jdbc.update("INSERT INTO m_client_identifier (client_id, document_type_id, document_key, status, active) VALUES (?, ?, '12345678', 100, 1)",
+                clientId, nationalId);
+        final long identifierId = jdbc.queryForObject("SELECT id FROM m_client_identifier WHERE client_id = ?", Long.class, clientId);
+        jdbc.update("INSERT INTO m_document (parent_entity_type, parent_entity_id, name, file_name, location, document_type_cv_id) "
+                + "VALUES ('client_identifiers', ?, 'National ID front', 'id-front.jpg', 'ids/front.jpg', "
+                + "(SELECT id FROM m_code_value WHERE code_value = 'ID Front'))", identifierId);
+        jdbc.update("INSERT INTO m_document (parent_entity_type, parent_entity_id, name, file_name, location) "
+                + "VALUES ('client_identifiers', ?, 'National ID back', 'id-back.jpg', 'ids/back.jpg')", identifierId);
+        jdbc.update("UPDATE m_loan SET description = 'Retail shop in Kigali' WHERE id = ?", loanId);
+        jdbc.update("INSERT INTO m_document (parent_entity_type, parent_entity_id, name, file_name, location, is_kiva_profile_image) "
+                + "VALUES ('loans', ?, 'Shop photo', 'shop.jpg', 'loans/shop.jpg', 1)", loanId);
+        jdbc.update("INSERT INTO m_business_owners (client_id, ownership, image_id) VALUES (?, 60.00, 2)", clientId);
+
+        final Map<String, Object> values = facts.resolve(loanId,
+                List.of("idType", "idNo", "idFront", "idBack", "face", "bizDesc", "bizPhoto", "ownerPhoto"), TODAY);
+
+        assertEquals("National ID", values.get("idType"));
+        assertEquals("12345678", values.get("idNo"));
+        assertEquals("Retail shop in Kigali", values.get("bizDesc"));
+        @SuppressWarnings("unchecked")
+        final Map<String, Object> front = (Map<String, Object>) values.get("idFront");
+        assertEquals("ids/front.jpg", front.get("location"));
+        @SuppressWarnings("unchecked")
+        final Map<String, Object> back = (Map<String, Object>) values.get("idBack");
+        assertEquals("ids/back.jpg", back.get("location"));
+        @SuppressWarnings("unchecked")
+        final Map<String, Object> face = (Map<String, Object>) values.get("face");
+        assertEquals("clients/face.jpg", face.get("location"));
+        @SuppressWarnings("unchecked")
+        final Map<String, Object> bizPhoto = (Map<String, Object>) values.get("bizPhoto");
+        assertEquals("loans/shop.jpg", bizPhoto.get("location"));
+        @SuppressWarnings("unchecked")
+        final Map<String, Object> ownerPhoto = (Map<String, Object>) values.get("ownerPhoto");
+        assertEquals("owners/owner.jpg", ownerPhoto.get("location"));
+    }
+
+    @Test
+    void missingKycKybEvidenceIsOmittedRatherThanInvented() {
+        final long loanId = applicant("A-NO-KYC");
+        final Map<String, Object> values = facts.resolve(loanId,
+                List.of("idType", "idNo", "idFront", "idBack", "face", "bizDesc", "bizPhoto", "ownerPhoto"), TODAY);
+        for (final String missing : List.of("idType", "idNo", "idFront", "idBack", "face", "bizDesc", "bizPhoto", "ownerPhoto")) {
+            assertFalse(values.containsKey(missing), missing + " should be omitted when CBS has no source");
+        }
     }
 
     @Test

@@ -54,9 +54,23 @@ public final class CreditDecisionCatalogue {
         groups.add(group("Applicant", "CBS client record", item("age", "applicantAge", "Age", "In completed years", MISSING_NULL),
                 item("tenure", "customerTenureMonths", "Months as a customer", "Since the client was first registered", MISSING_NULL),
                 item("sector", "businessSector", "Business sector", "Main activity of the business", MISSING_NULL),
-                item("kyc", "kycStatus", "KYC status", "Verified, pending or rejected", MISSING_BLOCK),
+                item("kyc", "kycStatus", "KYC status", "Verified, pending or rejected — not held in CBS yet", MISSING_BLOCK),
                 item("resid", "countryOfResidence", "Country of residence", "Country on the client's active address", MISSING_NULL),
                 item("bizMonths", "monthsInBusiness", "Months in business", "Since the business was started", MISSING_NULL)));
+        // CGLT-879: identity (KYC) and business (KYB) evidence for the Applicant section of data sent
+        groups.add(group("Applicant KYC", "CBS client identity",
+                item("idType", "idType", "Client identification type", "Document type on the client's active identifier", MISSING_NULL),
+                item("idNo", "idNumber", "Client identification number", "Document number on the client's active identifier", MISSING_NULL),
+                item("idFront", "idFrontPhoto", "ID front photo", "Evidence reference for the front of the identity document",
+                        MISSING_OMIT),
+                item("idBack", "idBackPhoto", "ID back photo", "Evidence reference for the back of the identity document", MISSING_OMIT),
+                item("face", "clientFacePhoto", "Client face photo", "Evidence reference for the client's profile image", MISSING_OMIT)));
+        groups.add(group("Applicant KYB", "CBS business verification",
+                item("bizDesc", "businessDescription", "Business description", "Description held on the loan application", MISSING_OMIT),
+                item("bizPhoto", "businessPhoto", "Business photo", "Evidence reference for the loan/business profile image",
+                        MISSING_OMIT),
+                item("ownerPhoto", "businessOwnerPhoto", "Business owner photo",
+                        "Evidence reference for the primary business owner's image", MISSING_OMIT)));
         groups.add(group("Loan history", "CBS loan accounts",
                 item("cycles", "completedCycles", "Completed loan cycles", "Loans fully repaid with Inkomoko", MISSING_NULL),
                 item("dpd", "maxDaysPastDue12m", "Max days past due", "Worst delay in the last 12 months", MISSING_NULL),
