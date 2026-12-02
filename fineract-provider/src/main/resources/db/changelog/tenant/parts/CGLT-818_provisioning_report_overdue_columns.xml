@@ -19,11 +19,12 @@
     under the License.
 
 -->
-<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+<databaseChangeLog logicalFilePath="db/changelog/tenant/custom-changelog/CGLT-818_provisioning_report_overdue_columns.xml" xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
                    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.1.xsd">
 
     <changeSet id="CGLT-818-1-provisioning-report-overdue-columns" author="willy" runOnChange="true">
+        <!-- The report is tenant-configured; retry the update once it is installed. -->
         <preConditions onFail="CONTINUE">
             <sqlCheck expectedResult="1">SELECT COUNT(*) FROM stretchy_report WHERE report_name = 'Provisioning Report'</sqlCheck>
             <columnExists tableName="stretchy_report" columnName="report_count_sql"/>
@@ -129,7 +130,7 @@ overdue AS (
 SELECT
     o.name AS `Office Name`,
     p.name AS `Product Name`,
-    pc.category_name AS `Category`,
+    COALESCE(d.category_name, pc.category_name) AS `Category`,
     c.display_name AS `Client Name`,
 
     l.id AS `Loan ID`,
@@ -140,8 +141,7 @@ SELECT
 
     COALESCE(d.provision_percentage, 0) AS `Provisioning Percentage`,
     CAST(ROUND(COALESCE(od.total_amount_overdue, 0), l.currency_digits) AS DECIMAL(19, 2)) AS `Total Amount Overdue`,
-    (m.reseve_amount / COUNT(lpl.loan_id)
-        OVER (PARTITION BY m.id)) AS `Provisioning Amount`,
+    COALESCE(lpl.provisioning_amount, 0) AS `Provisioning Amount`,
     CONCAT('P', m.history_id) AS `Transaction ID`,
     la.name AS `Liability Account`,
     ea.name AS `Expense Account`
@@ -170,9 +170,7 @@ LEFT JOIN m_provision_category pc
     ON pc.id = m.category_id
 
 LEFT JOIN m_provisioning_criteria_definition d
-    ON d.criteria_id = m.criteria_id
-   AND d.category_id = m.category_id
-   AND m.overdue_in_days BETWEEN d.min_age AND d.max_age
+    ON d.id = m.criteria_definition_id
 
 LEFT JOIN acc_gl_account la
     ON la.id = m.liability_account

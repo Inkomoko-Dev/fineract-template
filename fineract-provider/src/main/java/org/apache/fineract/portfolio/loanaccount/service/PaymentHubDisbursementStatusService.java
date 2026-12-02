@@ -20,6 +20,7 @@ package org.apache.fineract.portfolio.loanaccount.service;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
@@ -32,6 +33,7 @@ import org.apache.fineract.portfolio.loanaccount.data.PaymentHubDisbursementStat
 import org.apache.fineract.portfolio.loanaccount.data.PaymentHubStatusQueryResult;
 import org.apache.fineract.portfolio.loanaccount.data.PaymentHubTransactionStatus;
 import org.apache.fineract.portfolio.loanaccount.exception.LoanDisbursementRequestException;
+import org.apache.fineract.portfolio.loanaccount.excessrefund.service.ExcessRefundWritePlatformService;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanDisbursementDetails;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanRepository;
@@ -41,6 +43,7 @@ import org.apache.fineract.portfolio.note.domain.Note;
 import org.apache.fineract.portfolio.note.domain.NoteRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -57,11 +60,13 @@ public class PaymentHubDisbursementStatusService {
     private final NoteRepository noteRepository;
     private final FromJsonHelper fromApiJsonHelper;
     private final PlatformTransactionManager transactionManager;
+    private final ExcessRefundWritePlatformService excessRefundWritePlatformService;
 
     public PaymentHubDisbursementStatusService(final PaymentHubDisbursementPollRepository pollRepository,
             final DisbursementRequestService disbursementRequestService, final LoanRepository loanRepository,
             final LoanWritePlatformService loanWritePlatformService, final NoteRepository noteRepository,
-            final FromJsonHelper fromApiJsonHelper, final PlatformTransactionManager transactionManager) {
+            final FromJsonHelper fromApiJsonHelper, final PlatformTransactionManager transactionManager,
+            @Lazy final ExcessRefundWritePlatformService excessRefundWritePlatformService) {
         this.pollRepository = pollRepository;
         this.disbursementRequestService = disbursementRequestService;
         this.loanRepository = loanRepository;
@@ -69,6 +74,7 @@ public class PaymentHubDisbursementStatusService {
         this.noteRepository = noteRepository;
         this.fromApiJsonHelper = fromApiJsonHelper;
         this.transactionManager = transactionManager;
+        this.excessRefundWritePlatformService = excessRefundWritePlatformService;
     }
 
     public PaymentHubDisbursementStatusData queryForLoan(final Long loanId) {
@@ -111,6 +117,14 @@ public class PaymentHubDisbursementStatusService {
             if (!PaymentHubTransactionStatus.PENDING.equals(poll.getStatus())) {
                 return statusData(poll, "This payment status was already checked.");
             }
+            if (isExcessRefundRequest(poll.getRequestId())) {
+                if (hubStatus.isSuccess() || hubStatus.isFailed()) {
+                    this.excessRefundWritePlatformService.applyHubCallback(poll.getRequestId(), hubStatus.isSuccess(),
+                            hubStatus.getTransactionRef(), hubStatus.getReason());
+                    return statusData(poll, "The Payment Hub refund outcome was recorded.");
+                }
+                return statusData(poll, "The refund is awaiting a definitive Payment Hub outcome.");
+            }
             if (hubStatus.isPending()) {
                 poll.recordStillPending(hubStatus);
                 this.pollRepository.save(poll);
@@ -143,6 +157,9 @@ public class PaymentHubDisbursementStatusService {
                 return statusData(poll, "This payment status was already checked.");
             }
             final String reason = StringUtils.defaultIfBlank(errorMessage, "No payment matches this Payment Hub request.");
+            if (isExcessRefundRequest(poll.getRequestId())) {
+                return statusData(poll, "The Payment Hub has no record yet. The refund remains pending reconciliation.");
+            }
             failDisbursement(poll, null, "404", reason);
             return statusData(poll, "The Payment Hub has no record of this disbursement.");
         });
@@ -151,6 +168,10 @@ public class PaymentHubDisbursementStatusService {
     private static PaymentHubDisbursementStatusData statusData(final PaymentHubDisbursementPoll poll, final String message) {
         return new PaymentHubDisbursementStatusData(poll.getLoanId(), poll.getRequestId(), poll.getStatus(), poll.getReason(),
                 poll.getTransactionRef(), message);
+    }
+
+    private static boolean isExcessRefundRequest(final String requestId) {
+        return StringUtils.startsWith(requestId, "cbs_refund_");
     }
 
     private void completeDisbursement(final PaymentHubDisbursementPoll poll, final PaymentHubTransactionStatus hubStatus) {
@@ -170,7 +191,8 @@ public class PaymentHubDisbursementStatusService {
         final JsonCommand command = jsonCommand(disbursementCommandJson(poll.getPaymentTypeId(), loan.getPrincpal().getAmount(),
                 disbursementDate, "200", hubStatus.getTransactionRef()), loan.getId());
         this.loanWritePlatformService.updateDisbursement(loan.getId(), command);
-        this.loanWritePlatformService.disburseLoan(loan.getId(), command, false, false);
+        final String postingJson = withPostingMfiCode(command.json(), poll.getPostingMfiCode());
+        this.loanWritePlatformService.disburseLoan(loan.getId(), jsonCommand(postingJson, loan.getId()), false, false);
         createResultNote(loan, "200", hubStatus.getTransactionRef(), hubStatus.getReason());
         poll.markTerminal(PaymentHubTransactionStatus.SUCCESS, hubStatus, hubStatus.getReason());
         this.pollRepository.save(poll);
@@ -243,6 +265,15 @@ public class PaymentHubDisbursementStatusService {
             return requestedDate;
         }
         return DateUtils.getBusinessLocalDate();
+    }
+
+    static String withPostingMfiCode(final String commandJson, final String postingMfiCode) {
+        if (postingMfiCode == null) {
+            return commandJson;
+        }
+        final JsonObject body = JsonParser.parseString(commandJson).getAsJsonObject();
+        body.addProperty("mfiCode", postingMfiCode);
+        return body.toString();
     }
 
     static String disbursementCommandJson(final Long paymentTypeId, final BigDecimal amount, final LocalDate disbursementDate,

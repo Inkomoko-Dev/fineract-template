@@ -38,7 +38,7 @@ import org.w3c.dom.NodeList;
 
 class ProvisioningReportChangelogTest {
 
-    private static final String CHANGELOG = "src/main/resources/db/changelog/tenant/custom-changelog/CGLT-818_provisioning_report_overdue_columns.xml";
+    private static final String CHANGELOG = "src/main/resources/db/changelog/tenant/parts/CGLT-818_provisioning_report_overdue_columns.xml";
 
     private static final List<String> EXPECTED_COLUMNS = List.of("Office Name", "Product Name", "Category", "Client Name", "Loan ID",
             "Account No.", "Currency Code", "Days In Arrears", "Last Expected Repayment Date", "Provisioning Percentage",
@@ -144,6 +144,15 @@ class ProvisioningReportChangelogTest {
         assertTrue(reportCountSql.contains("SELECT MAX(id)\n        FROM m_provisioning_history"));
         assertTrue(reportCountSql.contains("${officeId} IS NULL"));
         assertTrue(reportSql.contains("${officeId} IS NULL"));
+    }
+
+    @Test
+    void provisioningReportUsesDefinitionAndCategorySnapshotsWithPerLoanAmounts() {
+        assertTrue(reportSql.contains("ON d.id = m.criteria_definition_id"));
+        assertTrue(reportSql.contains("COALESCE(d.category_name, pc.category_name) AS `Category`"));
+        assertTrue(reportSql.contains("COALESCE(lpl.provisioning_amount, 0) AS `Provisioning Amount`"));
+        assertFalse(reportSql.contains("m.reseve_amount / COUNT(lpl.loan_id)"));
+        assertFalse(reportSql.contains("m.overdue_in_days BETWEEN d.min_age AND d.max_age"));
     }
 
     private static String cte(final String name) {

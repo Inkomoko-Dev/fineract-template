@@ -49,6 +49,17 @@ public class PaymentHubDisbursementPoll extends AbstractPersistableCustom {
     @Column(name = "payment_type_id")
     private Long paymentTypeId;
 
+    @Column(name = "posting_mfi_code", length = 50)
+    private String postingMfiCode;
+
+    public String getPostingMfiCode() {
+        return this.postingMfiCode;
+    }
+
+    public void setPostingMfiCode(final String postingMfiCode) {
+        this.postingMfiCode = postingMfiCode;
+    }
+
     @Column(name = "actual_disbursement_date")
     private LocalDate actualDisbursementDate;
 
@@ -123,6 +134,14 @@ public class PaymentHubDisbursementPoll extends AbstractPersistableCustom {
             this.reason = truncate(reason);
         }
         this.lastCheckedOn = DateUtils.getLocalDateTimeOfTenant();
+    }
+
+    /** Records the terminal outcome of a refund payout and its Hub reference. */
+    public void markRefundOutcome(final boolean success, final String reference, final String reason) {
+        if (StringUtils.isNotBlank(reference)) {
+            this.transactionRef = reference;
+        }
+        markTerminal(success ? PaymentHubTransactionStatus.SUCCESS : PaymentHubTransactionStatus.FAILED, null, reason);
     }
 
     public boolean isSuccess() {

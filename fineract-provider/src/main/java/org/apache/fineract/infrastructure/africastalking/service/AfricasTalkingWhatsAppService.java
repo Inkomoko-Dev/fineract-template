@@ -28,17 +28,20 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.fineract.infrastructure.africastalking.data.ResolvedRecipientData;
 import org.apache.fineract.infrastructure.africastalking.domain.CommunicationMessage;
 import org.apache.fineract.infrastructure.africastalking.domain.CommunicationMessageRepository;
+import org.apache.fineract.infrastructure.africastalking.domain.RecipientType;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
 import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
 import org.apache.fineract.infrastructure.notifications.constants.NotificationPurpose;
 import org.apache.fineract.infrastructure.notifications.data.NotificationCommand;
 import org.apache.fineract.infrastructure.notifications.data.NotificationResult;
+import org.apache.fineract.infrastructure.notifications.policy.WhatsAppOutboundPolicyExceptionFactory;
 import org.apache.fineract.infrastructure.notifications.service.NotificationCommandService;
 import org.apache.fineract.organisation.staff.domain.Staff;
 import org.apache.fineract.organisation.staff.domain.StaffRepositoryWrapper;
 import org.apache.fineract.portfolio.client.domain.Client;
 import org.apache.fineract.portfolio.client.domain.ClientRepositoryWrapper;
 import org.apache.fineract.infrastructure.whatsapp.interactive.service.WhatsAppInboundConversationService;
+import org.apache.fineract.infrastructure.whatsapp.interactive.service.WhatsAppSharedNumberDisambiguationService;
 import org.apache.fineract.infrastructure.whatsapp.provider.CommunicationMessageStatusUpdater;
 import org.apache.fineract.infrastructure.whatsapp.provider.WhatsAppProvider;
 import org.springframework.stereotype.Service;
@@ -57,6 +60,7 @@ public class AfricasTalkingWhatsAppService {
     private final FromJsonHelper fromJsonHelper;
     private final NotificationCommandService notificationCommandService;
     private final WhatsAppInboundConversationService inboundConversationService;
+    private final WhatsAppSharedNumberDisambiguationService sharedNumberDisambiguationService;
     private final CommunicationMessageStatusUpdater statusUpdater;
 
     @Transactional
@@ -88,7 +92,7 @@ public class AfricasTalkingWhatsAppService {
 
         final NotificationResult result = notificationCommandService.send(command);
         if (!result.isAccepted()) {
-            throw new IllegalStateException(result.getRejectionReason());
+            throw WhatsAppOutboundPolicyExceptionFactory.create(phoneNumber, result.getRejectionReason());
         }
         return CommandProcessingResult.resourceResult(result.getResourceId(), null);
     }
@@ -106,9 +110,9 @@ public class AfricasTalkingWhatsAppService {
 
     @Transactional
     public void processInboundMessage(final String payload) {
-        final Map<String, String> values = AfricasTalkingPayloadParser.toMap(payload);
+        final Map<String, String> values = AfricasTalkingPayloadParser.toWhatsAppInboundMap(payload);
         final String phoneNumber = AfricasTalkingPayloadParser.firstNonBlank(values, "from", "phoneNumber", "waId", "sender");
-        final String messageBody = AfricasTalkingPayloadParser.firstNonBlank(values, "message", "text", "body");
+        final String messageBody = values.get("message");
         final String externalId = AfricasTalkingPayloadParser.firstNonBlank(values, "messageId", "id");
         if (StringUtils.isAnyBlank(phoneNumber, messageBody)) {
             log.warn("Ignoring incomplete WhatsApp inbound payload");
@@ -126,6 +130,10 @@ public class AfricasTalkingWhatsAppService {
                 recipient.getRecipientType(), client, staff, messageBody, externalId);
         message.setProvider(WhatsAppProvider.AFRICASTALKING.name());
         communicationMessageRepository.save(message);
+        if (recipient.getRecipientType() == RecipientType.MULTI_CLIENT || recipient.getRecipientType() == RecipientType.CLIENT_AND_STAFF) {
+            sharedNumberDisambiguationService.handleAmbiguousInbound(recipient.getNormalizedPhoneNumber(), messageBody, recipient);
+            return;
+        }
         inboundConversationService.handleInbound(recipient.getNormalizedPhoneNumber(), messageBody, recipient.getRecipientType(), client,
                 staff);
     }

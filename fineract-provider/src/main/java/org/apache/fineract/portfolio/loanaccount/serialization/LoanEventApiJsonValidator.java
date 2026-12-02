@@ -96,13 +96,13 @@ public final class LoanEventApiJsonValidator {
         } else {
             disbursementParameters = new HashSet<>(Arrays.asList("actualDisbursementDate", "externalId", "note", "locale", "dateFormat",
                     "resultCode", "paymentTypeId", "accountNumber", "checkNumber", "routingCode", "receiptNumber", "bankNumber",
-                    "adjustRepaymentDate", LoanApiConstants.principalDisbursedParameterName, LoanApiConstants.emiAmountParameterName,
-                    LoanApiConstants.postDatedChecks, LoanApiConstants.disbursementNetDisbursalAmountParameterName,
-                    LoanApiConstants.disbursementTypeParameterName, LoanApiConstants.fxRateParameterName,
-                    LoanApiConstants.usdAmountParameterName, LoanApiConstants.fxSourceParameterName, LoanApiConstants.fxTimestampParameterName,
-                    LoanApiConstants.disbursementDataParameterName, LoanApiConstants.disbursementDateParameterName,
-                    LoanApiConstants.approvedLoanAmountParameterName, LoanApiConstants.BUDGET_LOCATION_PARAM,
-                    LoanApiConstants.BUDGET_REVIEW_REQUIRED_PARAM));
+                    LoanApiConstants.mfiCodeParameterName, "adjustRepaymentDate", LoanApiConstants.principalDisbursedParameterName,
+                    LoanApiConstants.emiAmountParameterName, LoanApiConstants.postDatedChecks,
+                    LoanApiConstants.disbursementNetDisbursalAmountParameterName, LoanApiConstants.disbursementTypeParameterName,
+                    LoanApiConstants.fxRateParameterName, LoanApiConstants.usdAmountParameterName, LoanApiConstants.fxSourceParameterName,
+                    LoanApiConstants.fxTimestampParameterName, LoanApiConstants.disbursementDataParameterName,
+                    LoanApiConstants.disbursementDateParameterName, LoanApiConstants.approvedLoanAmountParameterName,
+                    LoanApiConstants.BUDGET_LOCATION_PARAM, LoanApiConstants.BUDGET_REVIEW_REQUIRED_PARAM));
         }
 
         final Type typeOfMap = new TypeToken<Map<String, Object>>() {}.getType();
@@ -231,6 +231,10 @@ public final class LoanEventApiJsonValidator {
     }
 
     public void validateNewRepaymentTransaction(final String json) {
+        validateNewRepaymentTransaction(json, true);
+    }
+
+    public void validateNewRepaymentTransaction(final String json, final boolean paymentTypeRequired) {
 
         if (StringUtils.isBlank(json)) {
             throw new InvalidJsonException();
@@ -261,11 +265,34 @@ public final class LoanEventApiJsonValidator {
         baseDataValidator.reset().parameter("note").value(note).notExceedingLengthOf(1000);
 
         validatePaymentDetails(baseDataValidator, element);
+        if (paymentTypeRequired) {
+            validatePaymentTypeIsPresent(baseDataValidator, element);
+        }
         final Long originalTransactionId = this.fromApiJsonHelper.extractLongNamed("originalTransactionId", element);
         if (originalTransactionId != null) {
             baseDataValidator.reset().parameter("originalTransactionId").value(originalTransactionId).longGreaterThanZero();
         }
         throwExceptionIfValidationWarningsExist(dataValidationErrors);
+    }
+
+    public void validateRepaymentAdjustment(final String json) {
+        if (StringUtils.isBlank(json)) {
+            throw new InvalidJsonException();
+        }
+        final JsonElement element = this.fromApiJsonHelper.parse(json);
+        final BigDecimal transactionAmount = this.fromApiJsonHelper.extractBigDecimalWithLocaleNamed("transactionAmount", element);
+        if (transactionAmount == null || transactionAmount.signum() <= 0) {
+            return;
+        }
+        final List<ApiParameterError> dataValidationErrors = new ArrayList<>();
+        final DataValidatorBuilder baseDataValidator = new DataValidatorBuilder(dataValidationErrors).resource("loan.transaction");
+        validatePaymentTypeIsPresent(baseDataValidator, element);
+        throwExceptionIfValidationWarningsExist(dataValidationErrors);
+    }
+
+    private void validatePaymentTypeIsPresent(final DataValidatorBuilder baseDataValidator, final JsonElement element) {
+        final String paymentTypeId = this.fromApiJsonHelper.extractStringNamed("paymentTypeId", element);
+        baseDataValidator.reset().parameter("paymentTypeId").value(StringUtils.trimToNull(paymentTypeId)).notNull();
     }
 
     public void validateRecoveryPaymentReversal(final String json) {
@@ -276,6 +303,30 @@ public final class LoanEventApiJsonValidator {
 
         final Set<String> transactionParameters = new HashSet<>(
                 Arrays.asList("transactionDate", "note", "locale", "dateFormat", "correctionDate"));
+
+        final Type typeOfMap = new TypeToken<Map<String, Object>>() {}.getType();
+        this.fromApiJsonHelper.checkForUnsupportedParameters(typeOfMap, json, transactionParameters);
+
+        final List<ApiParameterError> dataValidationErrors = new ArrayList<>();
+        final DataValidatorBuilder baseDataValidator = new DataValidatorBuilder(dataValidationErrors).resource("loan.transaction");
+
+        final JsonElement element = this.fromApiJsonHelper.parse(json);
+        final LocalDate transactionDate = this.fromApiJsonHelper.extractLocalDateNamed("transactionDate", element);
+        baseDataValidator.reset().parameter("transactionDate").value(transactionDate).notNull();
+
+        final String note = this.fromApiJsonHelper.extractStringNamed("note", element);
+        baseDataValidator.reset().parameter("note").value(note).notExceedingLengthOf(1000);
+
+        throwExceptionIfValidationWarningsExist(dataValidationErrors);
+    }
+
+    public void validateAccrualReversal(final String json) {
+
+        if (StringUtils.isBlank(json)) {
+            throw new InvalidJsonException();
+        }
+
+        final Set<String> transactionParameters = new HashSet<>(Arrays.asList("transactionDate", "note", "locale", "dateFormat"));
 
         final Type typeOfMap = new TypeToken<Map<String, Object>>() {}.getType();
         this.fromApiJsonHelper.checkForUnsupportedParameters(typeOfMap, json, transactionParameters);
@@ -308,6 +359,31 @@ public final class LoanEventApiJsonValidator {
         }
     }
 
+    private static final int PAYMENT_MFI_CODE_MAX_LENGTH = 50;
+    private static final String PAYMENT_MFI_CODE_PATTERN = "^[A-Za-z0-9 _/-]*$";
+
+    /**
+     * Resolves the payment MFI for posting. Request validation already checks an explicit posting code.
+     */
+    public String resolveDisbursementPaymentMfiCode(final boolean postingCodeProvided, final String postingCode, final String storedCode) {
+        if (postingCodeProvided) {
+            final String normalized = StringUtils.trimToNull(postingCode);
+            final List<ApiParameterError> errors = new ArrayList<>();
+            validatePaymentMfiCode(new DataValidatorBuilder(errors).resource("loan"), normalized);
+            throwExceptionIfValidationWarningsExist(errors);
+            return normalized;
+        }
+        final String inheritedCode = StringUtils.trimToNull(storedCode);
+        if (inheritedCode != null
+                && (inheritedCode.length() > PAYMENT_MFI_CODE_MAX_LENGTH || !inheritedCode.matches(PAYMENT_MFI_CODE_PATTERN))) {
+            throwExceptionIfValidationWarningsExist(List.of(ApiParameterError.parameterError(
+                    "validation.msg.loan.mfiCode.invalid.inherited.mfi.code",
+                    "Enter a corrected MFI Code of up to 50 characters using only letters, numbers, spaces, - _ /.",
+                    LoanApiConstants.mfiCodeParameterName)));
+        }
+        return inheritedCode;
+    }
+
     private void validatePaymentDetails(final DataValidatorBuilder baseDataValidator, final JsonElement element) {
         // Validate all string payment detail fields for max length
         final Integer paymentTypeId = this.fromApiJsonHelper.extractIntegerWithLocaleNamed("paymentTypeId", element);
@@ -319,6 +395,15 @@ public final class LoanEventApiJsonValidator {
             baseDataValidator.reset().parameter(paymentDetailParameterName).value(paymentDetailParameterValue).ignoreIfNull()
                     .notExceedingLengthOf(50);
         }
+
+        // MFI code must be alphanumeric (letters, numbers, hyphens, underscores, spaces, slashes only)
+        final String mfiCode = this.fromApiJsonHelper.extractStringNamed("mfiCode", element);
+        validatePaymentMfiCode(baseDataValidator, mfiCode);
+    }
+
+    private void validatePaymentMfiCode(final DataValidatorBuilder baseDataValidator, final String mfiCode) {
+        baseDataValidator.reset().parameter("mfiCode").value(mfiCode).ignoreIfNull().notExceedingLengthOf(PAYMENT_MFI_CODE_MAX_LENGTH)
+                .matchesRegularExpression(PAYMENT_MFI_CODE_PATTERN, "MFI Code can only contain letters, numbers, spaces, - _ /");
     }
 
     public void validateTransactionWithNoAmount(final String json) {
