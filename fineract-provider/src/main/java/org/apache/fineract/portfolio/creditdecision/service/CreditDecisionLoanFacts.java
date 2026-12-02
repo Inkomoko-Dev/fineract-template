@@ -112,6 +112,11 @@ public class CreditDecisionLoanFacts {
         private Integer bureauAgeDays;
         private Map<String, Object> diligence;
         private boolean diligenceLoaded;
+        private Boolean ideaClient;
+        private boolean ideaClientLoaded;
+        private BigDecimal cachedSales;
+        private BigDecimal cachedExpenses;
+        private boolean cashflowLoaded;
 
         Session(final long loanId, final LocalDate today) {
             this.loanId = loanId;
@@ -171,6 +176,24 @@ public class CreditDecisionLoanFacts {
                     return countryOfResidence();
                 case "bizMonths":
                     return monthsInBusiness();
+                case "cfSales":
+                    return cashflowAmount("sales");
+                case "cfExp":
+                    return cashflowAmount("expenses");
+                case "cfNet":
+                    return cashflowAmount("net");
+                case "cfType":
+                    return financialAssessmentType();
+                case "cfStmt":
+                    return statementReference();
+                case "cfUse":
+                    return codeValue(loan().get("loanpurpose_cv_id"));
+                case "cfUseNote":
+                    return loanUseNotes();
+                case "cfLimit":
+                    return plain(loan().get("approved_principal"));
+                case "cfRepay":
+                    return plain(loan().get("fixed_emi_amount"));
                 case "ddDone":
                     return diligence() == null ? null : (isTrue(diligence().get("is_due_diligence_signed")) ? YES : NO);
                 case "ddRes":
@@ -186,8 +209,8 @@ public class CreditDecisionLoanFacts {
         private Map<String, Object> loan() {
             if (loan == null) {
                 final List<Map<String, Object>> rows = jdbc.queryForList(
-                        "SELECT client_id, currency_code, principal_amount_proposed, term_frequency, term_period_frequency_enum, "
-                                + "loanpurpose_cv_id FROM m_loan WHERE id = ?",
+                        "SELECT client_id, currency_code, principal_amount_proposed, approved_principal, fixed_emi_amount, "
+                                + "term_frequency, term_period_frequency_enum, loanpurpose_cv_id, description FROM m_loan WHERE id = ?",
                         loanId);
                 loan = rows.isEmpty() ? Map.of() : rows.get(0);
             }
@@ -556,11 +579,143 @@ public class CreditDecisionLoanFacts {
                 diligenceLoaded = true;
                 final List<Map<String, Object>> rows = jdbc.queryForList(
                         "SELECT is_due_diligence_signed, is_reject_due_diligence, due_diligence_recommended_amount, "
-                                + "due_diligence_term_frequency, due_diligence_term_period_frequency_type FROM m_loan_decision WHERE loan_id = ?",
+                                + "due_diligence_term_frequency, due_diligence_term_period_frequency_type, is_idea_client "
+                                + "FROM m_loan_decision WHERE loan_id = ?",
                         loanId);
                 diligence = rows.isEmpty() ? null : rows.get(0);
             }
             return diligence;
+        }
+
+        // ---------------------------------------------------------------- cashflow (CGLT-880)
+
+        private boolean isIdeaClient() {
+            if (!ideaClientLoaded) {
+                ideaClientLoaded = true;
+                final Map<String, Object> d = diligence();
+                ideaClient = d != null && d.get("is_idea_client") != null && isTrue(d.get("is_idea_client"));
+            }
+            return Boolean.TRUE.equals(ideaClient);
+        }
+
+        private Object financialAssessmentType() {
+            final Map<String, Object> d = diligence();
+            if (d == null || d.get("is_idea_client") == null) {
+                // still identify Actual when cashflow Month0 exists without a decision row
+                loadCashflow();
+                return cachedSales != null || cachedExpenses != null ? "Actual" : null;
+            }
+            return isIdeaClient() ? "Projected" : "Actual";
+        }
+
+        private Object cashflowAmount(final String which) {
+            loadCashflow();
+            if ("sales".equals(which)) {
+                return plain(cachedSales);
+            }
+            if ("expenses".equals(which)) {
+                return plain(cachedExpenses);
+            }
+            if (cachedSales == null && cachedExpenses == null) {
+                return null;
+            }
+            final BigDecimal sales = cachedSales == null ? BigDecimal.ZERO : cachedSales;
+            final BigDecimal expenses = cachedExpenses == null ? BigDecimal.ZERO : cachedExpenses;
+            return plain(sales.subtract(expenses));
+        }
+
+        /**
+         * Idea-stage uses first projected month amounts; otherwise Month0 actuals from loan_cashflow_information —
+         * same income/expense particular types as the financial-ratio report.
+         */
+        private void loadCashflow() {
+            if (cashflowLoaded) {
+                return;
+            }
+            cashflowLoaded = true;
+            if (isIdeaClient()) {
+                cachedSales = projectedSum(
+                        "cashFlowT.code_value = 'INCOME' AND particularT.code_value IN ('Sales Income', 'Other Income')");
+                cachedExpenses = projectedSum(
+                        "cashFlowT.code_value = 'EXPENSE' AND particularT.code_value IN ('Purchases', 'Business Expenses', 'Household Expenses')");
+                return;
+            }
+            cachedSales = actualMonth0Sum(
+                    "cashFlowT.code_value = 'INCOME' AND particularT.code_value IN ('Sales Income', 'Other Income')");
+            cachedExpenses = actualMonth0Sum(
+                    "cashFlowT.code_value = 'EXPENSE' AND particularT.code_value IN ('Purchases', 'Business Expenses', 'Household Expenses')");
+        }
+
+        private BigDecimal actualMonth0Sum(final String typeClause) {
+            final List<BigDecimal> rows = jdbc.query(
+                    "SELECT COALESCE(SUM(cf.`Month0`), 0) FROM loan_cashflow_information cf "
+                            + "JOIN m_code_value cashFlowT ON cashFlowT.id = cf.`CashFlowType_cd_CashFlowType` "
+                            + "JOIN m_code_value particularT ON particularT.id = cf.`ParticularType_cd_ParticularType` "
+                            + "WHERE cf.loan_id = ? AND " + typeClause,
+                    (rs, i) -> rs.getBigDecimal(1), loanId);
+            if (rows.isEmpty() || rows.get(0) == null) {
+                return null;
+            }
+            // distinguish "no cashflow rows at all" from a real zero total
+            final Long count = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM loan_cashflow_information cf "
+                            + "JOIN m_code_value cashFlowT ON cashFlowT.id = cf.`CashFlowType_cd_CashFlowType` "
+                            + "JOIN m_code_value particularT ON particularT.id = cf.`ParticularType_cd_ParticularType` "
+                            + "WHERE cf.loan_id = ? AND " + typeClause,
+                    Long.class, loanId);
+            return count == null || count == 0L ? null : rows.get(0);
+        }
+
+        private BigDecimal projectedSum(final String typeClause) {
+            final List<Map<String, Object>> rows = jdbc.queryForList(
+                    "SELECT proj.schedule_id AS installment, COALESCE(SUM(proj.amount), 0) AS total "
+                            + "FROM m_loan_cashflow_projection proj "
+                            + "JOIN loan_cashflow_information info ON info.id = proj.cashflow_info_id "
+                            + "JOIN m_code_value cashFlowT ON cashFlowT.id = info.`CashFlowType_cd_CashFlowType` "
+                            + "JOIN m_code_value particularT ON particularT.id = info.`ParticularType_cd_ParticularType` "
+                            + "WHERE info.loan_id = ? AND " + typeClause + " GROUP BY proj.schedule_id ORDER BY proj.schedule_id ASC LIMIT 1",
+                    loanId);
+            if (rows.isEmpty() || rows.get(0).get("total") == null) {
+                return null;
+            }
+            final Object total = rows.get(0).get("total");
+            return total instanceof BigDecimal ? (BigDecimal) total : new BigDecimal(total.toString());
+        }
+
+        private Object statementReference() {
+            final List<Map<String, Object>> docs = jdbc.queryForList(
+                    "SELECT d.id, d.name, d.file_name, d.location FROM m_document d "
+                            + "LEFT JOIN m_code_value cv ON cv.id = d.document_type_cv_id "
+                            + "WHERE d.parent_entity_type = 'loans' AND d.parent_entity_id = ? "
+                            + "AND (LOWER(COALESCE(d.name, '')) LIKE '%statement%' OR LOWER(COALESCE(d.file_name, '')) LIKE '%statement%' "
+                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%statement%' OR LOWER(COALESCE(d.name, '')) LIKE '%momo%' "
+                            + "OR LOWER(COALESCE(d.name, '')) LIKE '%bank%' OR LOWER(COALESCE(cv.code_value, '')) LIKE '%momo%' "
+                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%bank%') ORDER BY d.id DESC LIMIT 1",
+                    loanId);
+            if (docs.isEmpty()) {
+                return null;
+            }
+            final Map<String, Object> doc = docs.get(0);
+            final Map<String, Object> ref = new LinkedHashMap<>();
+            ref.put("documentId", ((Number) doc.get("id")).longValue());
+            final Object name = doc.get("name");
+            if (name != null && !name.toString().isBlank()) {
+                ref.put("name", name.toString());
+            }
+            final Object fileName = doc.get("file_name");
+            if (fileName != null && !fileName.toString().isBlank()) {
+                ref.put("fileName", fileName.toString());
+            }
+            final Object location = doc.get("location");
+            if (location != null && !location.toString().isBlank()) {
+                ref.put("location", location.toString());
+            }
+            return ref;
+        }
+
+        private Object loanUseNotes() {
+            final Object description = loan().get("description");
+            return description == null || description.toString().isBlank() ? null : description.toString().trim();
         }
 
         private Object dueDiligenceResult() {

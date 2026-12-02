@@ -96,6 +96,25 @@ public final class CreditDecisionCatalogue {
                         "Not held yet: referee confirmation outcome has no CBS source", MISSING_OMIT),
                 item("psychScore", "psychometricAssessmentScore", "Psychometric assessment score",
                         "Not held yet: psychometric assessment score has no CBS source", MISSING_OMIT)));
+        // CGLT-880: Cashflow and supporting assessment fields for repayment-capacity context
+        groups.add(group("Cashflow", "CBS cashflow and loan application",
+                item("cfSales", "monthlyBusinessSales", "Monthly business sales",
+                        "Sales Income (+ Other Income) for the assessment month — Month0 actuals or first projected month",
+                        MISSING_NULL),
+                item("cfExp", "monthlyBusinessExpenses", "Monthly business expenses",
+                        "Purchases + Business Expenses + Household Expenses for the assessment month", MISSING_NULL),
+                item("cfNet", "monthlyNetCashFlow", "Monthly net cash flow", "Sales minus expenses for the assessment month",
+                        MISSING_NULL),
+                item("cfType", "financialAssessmentType", "Financial assessment type",
+                        "Actual for running businesses; Projected for Idea-stage (is_idea_client)", MISSING_OMIT),
+                item("cfStmt", "statementReference", "MoMo or bank statement reference",
+                        "Evidence reference for a loan document whose name/type mentions statement, MoMo or bank", MISSING_OMIT),
+                item("cfUse", "intendedLoanUse", "Intended use of loan funds", "Loan purpose on the application", MISSING_OMIT),
+                item("cfUseNote", "loanUseReconfirmationNotes", "Loan-use reconfirmation notes",
+                        "Free-text description on the loan when held; otherwise omitted", MISSING_OMIT),
+                item("cfLimit", "selectedLoanLimit", "Selected loan limit", "Approved principal when set on the loan", MISSING_OMIT),
+                item("cfRepay", "monthlyRepaymentAmount", "Monthly repayment amount", "Fixed EMI amount on the loan when set",
+                        MISSING_OMIT)));
         groups.add(group("Due diligence", "IMS and SurveyCTO",
                 item("ddDone", "dueDiligenceCompleted", "Due diligence completed", "Yes or no", MISSING_BLOCK),
                 item("ddRes", "dueDiligenceResult", "Due diligence result", "Recommended amount and finding", MISSING_NULL)));

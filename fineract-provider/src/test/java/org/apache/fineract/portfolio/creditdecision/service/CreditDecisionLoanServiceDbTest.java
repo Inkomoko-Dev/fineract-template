@@ -149,7 +149,16 @@ class CreditDecisionLoanServiceDbTest {
                 + "submittedon_date DATE, activation_date DATE, client_classification_cv_id BIGINT)");
         jdbc.execute("CREATE TABLE m_loan (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), client_id BIGINT, "
                 + "product_id BIGINT, loan_status_id INT, loan_decision_state INT NULL, currency_code VARCHAR(3), principal_amount_proposed DECIMAL(19,6), "
-                + "term_frequency INT, term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, writtenoffon_date DATE)");
+                + "approved_principal DECIMAL(19,6) NULL, fixed_emi_amount DECIMAL(19,6) NULL, term_frequency INT, "
+                + "term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, writtenoffon_date DATE, description VARCHAR(500) NULL)");
+        jdbc.execute("CREATE TABLE loan_cashflow_information (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, "
+                + "`CashFlowType_cd_CashFlowType` INT, `ParticularType_cd_ParticularType` INT, `Name` VARCHAR(100), "
+                + "`PreviousMonth2` DECIMAL(19,6), `PreviousMonth1` DECIMAL(19,6), `Month0` DECIMAL(19,6))");
+        jdbc.execute("CREATE TABLE m_loan_cashflow_projection (id BIGINT AUTO_INCREMENT PRIMARY KEY, schedule_id INT, "
+                + "cashflow_info_id BIGINT, projection_rate INT, amount DECIMAL(30,6))");
+        jdbc.execute("CREATE TABLE m_document (id BIGINT AUTO_INCREMENT PRIMARY KEY, parent_entity_type VARCHAR(50), "
+                + "parent_entity_id BIGINT, name VARCHAR(250), file_name VARCHAR(250), location VARCHAR(500), "
+                + "document_type_cv_id BIGINT NULL)");
         jdbc.execute("CREATE TABLE m_loan_repayment_schedule (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, duedate DATE, "
                 + "obligations_met_on_date DATE, completed_derived TINYINT(1))");
         jdbc.execute("CREATE TABLE m_loan_arrears_aging (loan_id BIGINT PRIMARY KEY, total_overdue_derived DECIMAL(19,6))");
@@ -159,6 +168,9 @@ class CreditDecisionLoanServiceDbTest {
                 + "positive_score VARCHAR(255))");
         jdbc.execute("CREATE TABLE m_transunion_crb_summary (id BIGINT AUTO_INCREMENT PRIMARY KEY, header_id BIGINT, "
                 + "npa_accounts_all_sectors INT, open_accounts_all_sectors INT, fc_all_sectors INT)");
+        jdbc.execute("CREATE TABLE m_transunion_crb_account (id BIGINT AUTO_INCREMENT PRIMARY KEY, header_id BIGINT, "
+                + "worst_arrear VARCHAR(50) NULL, arrear_days VARCHAR(50) NULL, balance_amount DECIMAL(19,6) NULL, "
+                + "scheduled_payment_amount DECIMAL(19,6) NULL, is_my_account VARCHAR(10) NULL)");
         jdbc.execute("CREATE TABLE m_address (id BIGINT AUTO_INCREMENT PRIMARY KEY, country_id BIGINT NULL)");
         jdbc.execute("CREATE TABLE m_client_address (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, address_id BIGINT, "
                 + "is_active TINYINT(1))");
@@ -175,7 +187,7 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.execute("CREATE TABLE m_appuser_role (appuser_id BIGINT, role_id BIGINT)");
         jdbc.execute("CREATE TABLE m_loan_decision (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, "
                 + "is_due_diligence_signed TINYINT(1), is_reject_due_diligence TINYINT(1), due_diligence_recommended_amount DECIMAL(19,6), "
-                + "due_diligence_term_frequency INT, due_diligence_term_period_frequency_type INT)");
+                + "due_diligence_term_frequency INT, due_diligence_term_period_frequency_type INT, is_idea_client TINYINT(1) NULL)");
         jdbc.update("INSERT INTO m_role (name) VALUES ('Super user')");
         jdbc.update("INSERT INTO m_product_loan (name, currency_code) VALUES ('Business loan - individual', 'KES'), "
                 + "('Digital micro-loan', 'RWF')");
@@ -1256,6 +1268,76 @@ class CreditDecisionLoanServiceDbTest {
         assertFalse(values.containsKey("channel"));
         assertFalse(values.containsKey("kyc"));
         assertFalse(values.containsKey("bbank"));
+    }
+
+    @Test
+    void cashflowFieldsUseActualsForRunningAndProjectionsForIdeaStage() {
+        assertEquals("monthlyBusinessSales", CreditDecisionCatalogue.find("cfSales").getDefaultField());
+        assertEquals("financialAssessmentType", CreditDecisionCatalogue.find("cfType").getDefaultField());
+        assertEquals("statementReference", CreditDecisionCatalogue.find("cfStmt").getDefaultField());
+
+        jdbc.update("INSERT INTO m_code_value (code_value) VALUES ('INCOME'), ('EXPENSE'), ('Sales Income'), ('Other Income'), "
+                + "('Purchases'), ('Business Expenses'), ('Household Expenses'), ('Stock purchase'), ('Bank statement')");
+        final long income = code("INCOME");
+        final long expense = code("EXPENSE");
+        final long sales = code("Sales Income");
+        final long other = code("Other Income");
+        final long purchases = code("Purchases");
+        final long bizExp = code("Business Expenses");
+        final long house = code("Household Expenses");
+        final long stock = code("Stock purchase");
+        final long stmtType = code("Bank statement");
+
+        final long running = applicant("A-CF-RUN");
+        jdbc.update("UPDATE m_loan SET loanpurpose_cv_id = ?, description = 'Restock inventory', approved_principal = 50000, "
+                + "fixed_emi_amount = 4200 WHERE id = ?", stock, running);
+        jdbc.update("INSERT INTO m_loan_decision (loan_id, is_idea_client) VALUES (?, 0)", running);
+        jdbc.update("INSERT INTO loan_cashflow_information (loan_id, `CashFlowType_cd_CashFlowType`, `ParticularType_cd_ParticularType`, "
+                + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES "
+                + "(?, ?, ?, 'Sales', 8000, 9000, 10000), (?, ?, ?, 'Other', 0, 0, 500), "
+                + "(?, ?, ?, 'Buy', 3000, 3000, 4000), (?, ?, ?, 'Biz', 1000, 1000, 1500), (?, ?, ?, 'Home', 500, 500, 500)",
+                running, income, sales, running, income, other, running, expense, purchases, running, expense, bizExp, running, expense,
+                house);
+        jdbc.update("INSERT INTO m_document (parent_entity_type, parent_entity_id, name, file_name, location, document_type_cv_id) "
+                + "VALUES ('loans', ?, 'MoMo statement March', 'momo.pdf', 'docs/momo.pdf', ?)", running, stmtType);
+
+        final Map<String, Object> actual = facts.resolve(running,
+                List.of("cfSales", "cfExp", "cfNet", "cfType", "cfStmt", "cfUse", "cfUseNote", "cfLimit", "cfRepay"), TODAY);
+        assertEquals("Actual", actual.get("cfType"));
+        assertEquals(0, new BigDecimal("10500").compareTo((BigDecimal) actual.get("cfSales")));
+        assertEquals(0, new BigDecimal("6000").compareTo((BigDecimal) actual.get("cfExp")));
+        assertEquals(0, new BigDecimal("4500").compareTo((BigDecimal) actual.get("cfNet")));
+        assertEquals("Stock purchase", actual.get("cfUse"));
+        assertEquals("Restock inventory", actual.get("cfUseNote"));
+        assertEquals(0, new BigDecimal("50000").compareTo((BigDecimal) actual.get("cfLimit")));
+        assertEquals(0, new BigDecimal("4200").compareTo((BigDecimal) actual.get("cfRepay")));
+        @SuppressWarnings("unchecked")
+        final Map<String, Object> stmt = (Map<String, Object>) actual.get("cfStmt");
+        assertEquals("MoMo statement March", stmt.get("name"));
+
+        final long idea = applicant("A-CF-IDEA");
+        jdbc.update("INSERT INTO m_loan_decision (loan_id, is_idea_client) VALUES (?, 1)", idea);
+        jdbc.update("INSERT INTO loan_cashflow_information (loan_id, `CashFlowType_cd_CashFlowType`, `ParticularType_cd_ParticularType`, "
+                + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES (?, ?, ?, 'Sales', 0, 0, 0), (?, ?, ?, 'Buy', 0, 0, 0)",
+                idea, income, sales, idea, expense, purchases);
+        final long salesInfo = jdbc.queryForObject(
+                "SELECT id FROM loan_cashflow_information WHERE loan_id = ? AND `ParticularType_cd_ParticularType` = ?", Long.class, idea,
+                sales);
+        final long buyInfo = jdbc.queryForObject(
+                "SELECT id FROM loan_cashflow_information WHERE loan_id = ? AND `ParticularType_cd_ParticularType` = ?", Long.class, idea,
+                purchases);
+        jdbc.update("INSERT INTO m_loan_cashflow_projection (schedule_id, cashflow_info_id, projection_rate, amount) VALUES "
+                + "(1, ?, 10, 12000), (2, ?, 10, 13000), (1, ?, 10, 7000), (2, ?, 10, 7500)", salesInfo, salesInfo, buyInfo, buyInfo);
+
+        final Map<String, Object> projected = facts.resolve(idea, List.of("cfSales", "cfExp", "cfNet", "cfType"), TODAY);
+        assertEquals("Projected", projected.get("cfType"));
+        assertEquals(0, new BigDecimal("12000").compareTo((BigDecimal) projected.get("cfSales")));
+        assertEquals(0, new BigDecimal("7000").compareTo((BigDecimal) projected.get("cfExp")));
+        assertEquals(0, new BigDecimal("5000").compareTo((BigDecimal) projected.get("cfNet")));
+    }
+
+    private long code(final String value) {
+        return jdbc.queryForObject("SELECT id FROM m_code_value WHERE code_value = ?", Long.class, value);
     }
 
     @Test
