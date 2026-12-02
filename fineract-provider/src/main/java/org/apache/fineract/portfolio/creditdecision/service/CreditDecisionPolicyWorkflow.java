@@ -67,11 +67,13 @@ public class CreditDecisionPolicyWorkflow {
         final boolean executedByCommandHandler = makerChecker.approve(taskId);
         if (!executedByCommandHandler) {
             service.approve(profileId, versionNo);
+            final ProfileData profile = service.profile(profileId);
+            // inbox/approveEntry path notifies via MakerCheckerNotificationServiceImpl; this path does it here
+            makerChecker.tellMaker(taskId, profileId, "POLICY_APPROVED",
+                    "Credit decision policy version " + versionNo + " of " + profile.getName() + " was approved.");
+            return profile;
         }
-        final ProfileData profile = service.profile(profileId);
-        makerChecker.tellMaker(taskId, profileId, "POLICY_APPROVED",
-                "Credit decision policy version " + versionNo + " of " + profile.getName() + " was approved.");
-        return profile;
+        return service.profile(profileId);
     }
 
     /** The checker turns the version down with the reason. Same as rejecting the task in the Checker Inbox. */
@@ -80,10 +82,12 @@ public class CreditDecisionPolicyWorkflow {
         final Long taskId = service.makerCheckerIdOf(profileId, versionNo);
         service.reject(profileId, versionNo, reason);
         if (taskId != null) {
-            makerChecker.reject(taskId, reason);
-            final ProfileData profile = service.profile(profileId);
-            makerChecker.tellMaker(taskId, profileId, "POLICY_REJECTED",
-                    "Credit decision policy version " + versionNo + " of " + profile.getName() + " was sent back: " + reason);
+            final boolean notifiedByInbox = makerChecker.reject(taskId, reason);
+            if (!notifiedByInbox) {
+                final ProfileData profile = service.profile(profileId);
+                makerChecker.tellMaker(taskId, profileId, "POLICY_REJECTED",
+                        "Credit decision policy version " + versionNo + " of " + profile.getName() + " was sent back: " + reason);
+            }
         }
         return service.profile(profileId);
     }
