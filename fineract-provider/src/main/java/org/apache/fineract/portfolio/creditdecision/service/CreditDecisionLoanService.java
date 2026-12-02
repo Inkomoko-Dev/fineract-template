@@ -72,7 +72,8 @@ public class CreditDecisionLoanService {
     private static final int DUE_DILIGENCE = 1200;
     /** With this switched on, an application goes through Review Application, Due Diligence, IC review and so on. */
     private static final String EXTENDED_LIFECYCLE = "Add-More-Stages-To-A-Loan-Life-Cycle";
-    private static final java.util.Set<String> BUREAU_KEYS = java.util.Set.of("bscore", "blist", "bactive", "bdate", "benq", "bfraud");
+    private static final java.util.Set<String> BUREAU_KEYS = java.util.Set.of("bscore", "blist", "bactive", "bdate", "benq", "bfraud",
+            "bmaxLate", "bextOut", "bextMth");
     /**
      * How long after the n-th failed send in a row the next automatic retry is due. When the list runs out the credit team is
      * alerted and the application waits in the exception queue for somebody to send it again.
