@@ -139,11 +139,13 @@ public final class CreditDecisionLoanData {
         /** Approval is refused until the engine has replied. */
         private final boolean blocksApproval;
         /**
-         * Prepare and sign contract is refused: from Due Diligence only an AUTO_APPROVE goes straight to the contract. An application
-         * that needs IC review gets there through the IC levels, and an ineligible one cannot get there.
+         * Prepare and sign contract is refused until the application has progressed past Due Diligence through IC review
+         * (GO and REVIEW both require the last/first IC path). An ineligible application cannot get there.
          */
         private final boolean blocksContract;
-        /** IC review is refused: only an IC_REVIEW_REQUIRED outcome goes through the IC levels. */
+        /**
+         * IC review is refused unless the engine returned AUTO_APPROVE (last IC) or IC_REVIEW_REQUIRED (IC Level 1).
+         */
         private final boolean blocksIcReview;
         /** CGLT-883 engine response contract for the latest reply, so the loan shows what the log shows. */
         private final String decisionId;

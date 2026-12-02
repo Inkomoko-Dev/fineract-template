@@ -790,19 +790,25 @@ class CreditDecisionLoanServiceDbTest {
     }
 
     @Test
-    void aLiveProfileLetsAnAutoApprovedApplicationStraightOnToTheContract() {
+    void aLiveGoOutcomeRoutesToLastIcReviewRatherThanStraightToContract() {
         final long loanId = readyApplication();
         engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720}"));
         final LoanDecisionData decided = service.send(loanId);
 
-        assertFalse(decided.isBlocksContract());
-        assertTrue(decided.isBlocksIcReview(), "an approved application skips IC review");
-        assertTrue(service.bypassesIcReview(loanId));
-        service.assertContractAllowed(loanId, "moved to Prepare and sign contract");
+        // CGLT-876: GO still needs the last IC review — contract stays blocked until past Due Diligence / IC
+        assertTrue(decided.isBlocksContract(), "GO does not open Prepare and sign contract before IC");
+        assertFalse(decided.isBlocksIcReview(), "GO enters IC at the last configured level");
+        assertTrue(service.routesToLastIcReview(loanId));
         service.assertOutcomeReceived(loanId);
-        final GeneralPlatformDomainRuleException ic = assertThrows(GeneralPlatformDomainRuleException.class,
-                () -> service.assertIcReviewAllowed(loanId));
-        assertEquals("error.msg.creditdecision.loan.ic.review.not.allowed", ic.getGlobalisationMessageCode());
+        service.assertIcReviewAllowed(loanId);
+        final GeneralPlatformDomainRuleException early = assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> service.assertContractAllowed(loanId, "moved to Prepare and sign contract"));
+        assertEquals("error.msg.creditdecision.loan.ic.review.required", early.getGlobalisationMessageCode());
+
+        // after IC progress past Due Diligence, contract is open (same gate as REVIEW)
+        stage(loanId, 1800);
+        service.assertContractAllowed(loanId, "moved to Prepare and sign contract");
+        assertFalse(service.status(loanId).isBlocksContract());
     }
 
     @Test
@@ -814,7 +820,7 @@ class CreditDecisionLoanServiceDbTest {
         // Due Diligence still happens, IC review is open and the contract is not
         assertTrue(decided.isBlocksContract());
         assertFalse(decided.isBlocksIcReview());
-        assertFalse(service.bypassesIcReview(loanId));
+        assertFalse(service.routesToLastIcReview(loanId));
         service.assertOutcomeReceived(loanId, "moved to Due Diligence");
         service.assertNotIneligible(loanId, "moved to Due Diligence");
         service.assertIcReviewAllowed(loanId);
@@ -846,7 +852,7 @@ class CreditDecisionLoanServiceDbTest {
         service.assertNotIneligible(loanId, "approved");
         service.assertContractAllowed(loanId, "moved to Prepare and sign contract");
         service.assertIcReviewAllowed(loanId);
-        assertFalse(service.bypassesIcReview(loanId));
+        assertFalse(service.routesToLastIcReview(loanId));
         final LoanDecisionData shadow = service.status(loanId);
         assertFalse(shadow.isBlocksContract());
         assertFalse(shadow.isBlocksIcReview());
@@ -1127,11 +1133,11 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(List.of(CreditDecisionLoanData.BLOCKER_OUTCOME_FINAL), done.getBlockers());
         assertThrows(GeneralPlatformDomainRuleException.class, () -> service.send(loanId));
 
-        // nothing is sent once Due Diligence has been accepted
+        // nothing is sent once Due Diligence has been accepted; GO still needs last IC before contract
         stage(loanId, 1200);
         assertFalse(service.status(loanId).isSendStageOpen());
-        assertTrue(service.status(loanId).isBlocksIcReview());
-        assertFalse(service.status(loanId).isBlocksContract(), "AUTO_APPROVE goes from Due Diligence to the contract");
+        assertFalse(service.status(loanId).isBlocksIcReview(), "GO opens IC at the last level");
+        assertTrue(service.status(loanId).isBlocksContract(), "GO does not open contract from Due Diligence alone");
     }
 
     @Test

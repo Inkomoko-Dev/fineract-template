@@ -126,7 +126,7 @@ public class CreditDecisionLoanService {
                 .requestJson(row == null ? null : row.requestJson).replyJson(row == null ? null : row.replyJson).blockers(blockers)
                 .blocksApproval(required && !decided && live(profile))
                 .blocksContract(required && live(profile) && !(decided && contractOpen(row.decision, loan.decisionState)))
-                .blocksIcReview(required && live(profile) && !(decided && CreditDecisionOutcome.IC_REVIEW_REQUIRED.equals(row.decision)))
+                .blocksIcReview(required && live(profile) && !(decided && icReviewOpen(row.decision)))
                 .decisionId(row == null ? null : row.decisionId).decisionScenario(row == null ? null : row.decisionScenario)
                 .trancheNumber(row == null ? null : row.trancheNumber).recommendedAction(row == null ? null : row.recommendedAction)
                 .failedRulesJson(row == null ? null : row.failedRulesJson).passedRulesJson(row == null ? null : row.passedRulesJson)
@@ -750,8 +750,8 @@ public class CreditDecisionLoanService {
     }
 
     /**
-     * Prepare and sign contract is reached from Due Diligence when the engine said AUTO_APPROVE, because then no IC review is
-     * needed. An IC_REVIEW_REQUIRED application reaches it through the IC levels, and an INELIGIBLE one never does.
+     * Prepare and sign contract is reached after IC review for both GO and REVIEW outcomes. An INELIGIBLE application never
+     * does. Shadow mode never holds the contract.
      */
     @Transactional(readOnly = true)
     public void assertContractAllowed(final Long loanId, final String action) {
@@ -764,14 +764,16 @@ public class CreditDecisionLoanService {
         final LoanRow loan = loan(loanId);
         if (!contractOpen(row.decision, loan.decisionState)) {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.review.required",
-                    "The decision engine returned IC_REVIEW_REQUIRED for this application, so it cannot be " + action
-                            + " until it has been through IC review.");
+                    "This application still needs IC review before it can be " + action + ".");
         }
     }
 
-    /** True when the engine's AUTO_APPROVE lets this application skip IC review. Shadow mode never skips anything. */
+    /**
+     * True when a LIVE AUTO_APPROVE (GO) outcome should enter at the last configured IC review level after Due Diligence
+     * (CGLT-876). Shadow mode never routes this way. Does not approve the loan — the last IC review remains mandatory.
+     */
     @Transactional(readOnly = true)
-    public boolean bypassesIcReview(final Long loanId) {
+    public boolean routesToLastIcReview(final Long loanId) {
         final DecisionRow row = decision(loanId);
         return row != null && row.required && CreditDecisionLoanData.DECIDED.equals(row.requestStatus)
                 && CreditDecisionOutcome.AUTO_APPROVE.equals(row.decision) && live(loanId);
@@ -806,8 +808,8 @@ public class CreditDecisionLoanService {
     }
 
     /**
-     * In a Live profile only an application the engine marked IC_REVIEW_REQUIRED goes through the IC levels. One it approved
-     * goes straight to the contract, and one it found ineligible can only be rejected.
+     * In a Live profile GO (AUTO_APPROVE) and REVIEW (IC_REVIEW_REQUIRED) both go through IC review — last level and Level 1
+     * respectively (CGLT-876). An ineligible application can only be rejected.
      */
     @Transactional(readOnly = true)
     public void assertIcReviewAllowed(final Long loanId) {
@@ -817,10 +819,9 @@ public class CreditDecisionLoanService {
         }
         assertOutcomeReceived(loanId, "put through IC review");
         assertNotIneligible(loanId, "put through IC review");
-        if (!CreditDecisionOutcome.IC_REVIEW_REQUIRED.equals(row.decision)) {
+        if (!icReviewOpen(row.decision)) {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.review.not.allowed",
-                    "IC review is not needed for this application because the decision engine returned " + row.decision
-                            + ". It goes straight on to Prepare and sign contract.");
+                    "IC review is not allowed for this application because the decision engine returned " + row.decision + ".");
         }
     }
 
@@ -1053,12 +1054,15 @@ public class CreditDecisionLoanService {
         return live(profiles.profileForProduct(loan(loanId).productId));
     }
 
-    /** From Due Diligence only AUTO_APPROVE reaches the contract, and past it anything the IC levels let through. */
+    /**
+     * Contract opens only after the loan has progressed past Due Diligence through IC (same gate for GO and REVIEW).
+     */
     private static boolean contractOpen(final String decision, final Integer decisionState) {
-        if (CreditDecisionOutcome.AUTO_APPROVE.equals(decision)) {
-            return true;
-        }
-        return CreditDecisionOutcome.IC_REVIEW_REQUIRED.equals(decision) && decisionState != null && decisionState > DUE_DILIGENCE;
+        return icReviewOpen(decision) && decisionState != null && decisionState > DUE_DILIGENCE;
+    }
+
+    private static boolean icReviewOpen(final String decision) {
+        return CreditDecisionOutcome.AUTO_APPROVE.equals(decision) || CreditDecisionOutcome.IC_REVIEW_REQUIRED.equals(decision);
     }
 
     private static String nextStep(final String decision, final boolean live) {
@@ -1067,11 +1071,11 @@ public class CreditDecisionLoanService {
         }
         switch (decision) {
             case CreditDecisionOutcome.AUTO_APPROVE:
-                return "Skips IC review and goes to Prepare and sign contract";
+                return "Due Diligence complete; goes to the last IC review level";
             case CreditDecisionOutcome.INELIGIBLE:
                 return "The application is rejected";
             default:
-                return "Goes to IC review";
+                return "Due Diligence complete; goes to IC Level 1";
         }
     }
 
