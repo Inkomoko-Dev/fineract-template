@@ -4774,17 +4774,17 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         final boolean originalDateClosed = isDateInClosedAccountingPeriod(loan, originalTransactionDate);
         final boolean transactionDateChanged = !newTransactionDate.isEqual(originalTransactionDate);
 
-        // When the charge (or the requested new date) falls in a closed accounting period, redirect the correcting
-        // GL entries into the first open day instead of blocking the edit. Mirrors the recovery-payment correction
-        // flow (resolveCorrectionDate / CGLT-530) and requires the corrections-in-closed-period global configuration
-        // to be enabled. resolveCorrectionDate returns null when neither date is in a closed period (entries then
-        // post on the transaction date) and rejects a client-supplied correctionDate for open-period edits.
+        // When the charge (or the requested new date) falls in a closed accounting period, flag the correcting
+        // GL entries with a correction date in the open period instead of blocking the edit. The journal entry
+        // date stays on the loan transaction date. Mirrors the recovery-payment correction flow
+        // (resolveCorrectionDate / CGLT-530) and requires the corrections-in-closed-period global configuration
+        // to be enabled. resolveCorrectionDate returns null when neither date is in a closed period and rejects a
+        // client-supplied correctionDate for open-period edits.
         final LocalDate suppliedCorrectionDate = command.parameterExists("correctionDate")
                 ? command.localDateValueOfParameterNamed("correctionDate")
                 : null;
         final LocalDate closedPeriodAnchor = originalDateClosed ? originalTransactionDate : newTransactionDate;
         final LocalDate correctionDate = resolveCorrectionDate(loan, closedPeriodAnchor, suppliedCorrectionDate);
-        final LocalDate postingDate = correctionDate != null ? correctionDate : newTransactionDate;
 
         final BigDecimal amountDelta = newAmount.subtract(previousAmount);
         final boolean amountChanged = amountDelta.compareTo(BigDecimal.ZERO) != 0;
@@ -4980,7 +4980,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         final LoanTransaction chargeAdjustmentJournalTransaction = amountAdjustmentTransaction != null ? amountAdjustmentTransaction
                 : replacementTransaction == null ? originalTransaction : replacementTransaction;
         postChargeCustomerBalanceAdjustmentJournalEntries(loan, chargeAdjustmentJournalTransaction, allocation, previousIncomeGlAccount,
-                newIncomeGlAccount, postingDate, correctionDate, changes);
+                newIncomeGlAccount, newTransactionDate, correctionDate, changes);
 
         if (paidIncomeGlReclassificationNeeded) {
             final LoanTransaction reclassificationTransaction = replacementTransaction != null ? replacementTransaction
@@ -4988,10 +4988,10 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             this.journalEntryRepository.save(buildManualJournalEntry(loan, paidIncomeReclassificationSourceGlAccount,
                     JournalEntryType.DEBIT, paidIncomeReclassificationPortion,
                     "Disbursement charge paid portion reclassification - reduce previous income GL", reclassificationTransaction,
-                    postingDate, correctionDate));
+                    newTransactionDate, correctionDate));
             this.journalEntryRepository.save(buildManualJournalEntry(loan, newIncomeGlAccount, JournalEntryType.CREDIT,
                     paidIncomeReclassificationPortion, "Disbursement charge paid portion reclassification - apply charge income GL",
-                    reclassificationTransaction, postingDate, correctionDate));
+                    reclassificationTransaction, newTransactionDate, correctionDate));
             changes.put("previousIncomeGlAccountId", glAccountId(previousIncomeGlAccount));
             changes.put("newIncomeGlAccountId", newIncomeGlAccount.getId());
             changes.put("replacementIncomeGlAccountId", glAccountId(replacementIncomeGlAccount));
@@ -5004,11 +5004,11 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             this.journalEntryRepository.save(
                     buildManualJournalEntry(loan, previousIncomeGlAccount, JournalEntryType.DEBIT, outstandingIncomeReclassificationPortion,
                             "Disbursement charge outstanding portion reclassification - reduce previous income GL",
-                            reclassificationTransaction, postingDate, correctionDate));
+                            reclassificationTransaction, newTransactionDate, correctionDate));
             this.journalEntryRepository.save(
                     buildManualJournalEntry(loan, newIncomeGlAccount, JournalEntryType.CREDIT, outstandingIncomeReclassificationPortion,
                             "Disbursement charge outstanding portion reclassification - apply charge income GL",
-                            reclassificationTransaction, postingDate, correctionDate));
+                            reclassificationTransaction, newTransactionDate, correctionDate));
             changes.put("previousIncomeGlAccountId", glAccountId(previousIncomeGlAccount));
             changes.put("newIncomeGlAccountId", newIncomeGlAccount.getId());
             changes.put("outstandingIncomeGlReclassifiedAmount", outstandingIncomeReclassificationPortion);
@@ -5736,8 +5736,8 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 null, // clientTransaction
                 null // shareTransactionId
         );
-        // Flag closed-period corrections so downstream consumers (Odoo export, correction reporting) treat the
-        // manual entry as a correction posted into the open period rather than a normal current-period entry.
+        // Flag closed-period corrections so downstream consumers (Odoo export, correction reporting) can
+        // tell this entry apart from a normal one. entry_date stays on the loan transaction date.
         if (correctionDate != null) {
             journalEntry.setCorrection(true);
             journalEntry.setCorrectionDate(correctionDate);
