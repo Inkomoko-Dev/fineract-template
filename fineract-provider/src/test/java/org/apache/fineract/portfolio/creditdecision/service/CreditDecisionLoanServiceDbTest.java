@@ -1250,7 +1250,7 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals("Running", values.get("bizStage"));
         assertEquals(2, values.get("loanCycle"));
         assertEquals(1L, values.get("doneCycles"));
-        assertEquals(1, values.get("tranche"));
+        assertFalse(values.containsKey("tranche"), "no disbursement rows means trancheNumber is omitted, not invented as 1");
         assertEquals(0, new BigDecimal("38000").compareTo((BigDecimal) values.get("selLimit")));
         assertEquals(0, new BigDecimal("3500").compareTo((BigDecimal) values.get("monthlyRepay")));
         assertEquals(36, values.get("age"));

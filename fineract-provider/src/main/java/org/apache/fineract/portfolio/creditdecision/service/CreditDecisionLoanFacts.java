@@ -263,8 +263,8 @@ public class CreditDecisionLoanFacts {
         }
 
         /**
-         * Next undisbursed tranche (1-based) on a multi-disbursement schedule; sole tranche {@code 1} when the loan has
-         * no disbursement-detail rows yet. Omits when multi-disbursement rows exist but every tranche is already paid.
+         * Next undisbursed tranche (1-based) from this loan's disbursement-detail rows. Omits when there are no rows
+         * (a loan without a tranche is not assumed to be tranche 1) or when every tranche is already paid.
          */
         private Object trancheNumber() {
             final List<Map<String, Object>> rows = jdbc.queryForList(
@@ -272,7 +272,7 @@ public class CreditDecisionLoanFacts {
                             + "ORDER BY expected_disbursement_date IS NULL, expected_disbursement_date, id",
                     loanId);
             if (rows.isEmpty()) {
-                return 1;
+                return null;
             }
             for (int i = 0; i < rows.size(); i++) {
                 if (rows.get(i).get("actual_disbursement_date") == null) {
