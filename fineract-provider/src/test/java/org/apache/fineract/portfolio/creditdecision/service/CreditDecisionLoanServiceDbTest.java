@@ -169,7 +169,7 @@ class CreditDecisionLoanServiceDbTest {
                 + "name VARCHAR(250), file_name VARCHAR(250), location VARCHAR(500), is_kiva_profile_image TINYINT(1) NULL, "
                 + "document_type_cv_id BIGINT NULL)");
         jdbc.execute("CREATE TABLE m_business_owners (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, ownership DECIMAL(5,2), "
-                + "image_id BIGINT NULL)");
+                + "image_id BIGINT NULL, is_active TINYINT(1) DEFAULT 1)");
         jdbc.execute("CREATE TABLE m_loan_repayment_schedule (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, duedate DATE, "
                 + "obligations_met_on_date DATE, completed_derived TINYINT(1))");
         jdbc.execute("CREATE TABLE m_loan_arrears_aging (loan_id BIGINT PRIMARY KEY, total_overdue_derived DECIMAL(19,6))");
@@ -1440,10 +1440,16 @@ class CreditDecisionLoanServiceDbTest {
                 + "(SELECT id FROM m_code_value WHERE code_value = 'ID Front'))", identifierId);
         jdbc.update("INSERT INTO m_document (parent_entity_type, parent_entity_id, name, file_name, location) "
                 + "VALUES ('client_identifiers', ?, 'National ID back', 'id-back.jpg', 'ids/back.jpg')", identifierId);
+        // Later client-level "front" must not override the identifier attachment
+        jdbc.update("INSERT INTO m_document (parent_entity_type, parent_entity_id, name, file_name, location) "
+                + "VALUES ('clients', ?, 'Other front scan', 'other-front.jpg', 'clients/other-front.jpg')", clientId);
         jdbc.update("UPDATE m_loan SET description = 'Retail shop in Kigali' WHERE id = ?", loanId);
         jdbc.update("INSERT INTO m_document (parent_entity_type, parent_entity_id, name, file_name, location, is_kiva_profile_image) "
                 + "VALUES ('loans', ?, 'Shop photo', 'shop.jpg', 'loans/shop.jpg', 1)", loanId);
-        jdbc.update("INSERT INTO m_business_owners (client_id, ownership, image_id) VALUES (?, 60.00, 2)", clientId);
+        // Inactive owner with higher ownership must not win the owner photo
+        jdbc.update("INSERT INTO m_image (location) VALUES ('owners/inactive.jpg')");
+        jdbc.update("INSERT INTO m_business_owners (client_id, ownership, image_id, is_active) VALUES (?, 90.00, 3, 0), (?, 60.00, 2, 1)",
+                clientId, clientId);
 
         final Map<String, Object> values = facts.resolve(loanId,
                 List.of("idType", "idNo", "idFront", "idBack", "face", "bizDesc", "bizPhoto", "ownerPhoto"), TODAY);

@@ -310,8 +310,9 @@ public class CreditDecisionLoanFacts {
         }
 
         /**
-         * Evidence reference for an ID-side document whose name or type mentions {@code side} (front/back). Matching is
-         * label-based only; no verification outcome is inferred when nothing matches.
+         * Evidence reference for an ID-side document whose name or type mentions {@code side} (front/back). Prefer
+         * documents on the chosen identifier over client-level files so a later unrelated client upload cannot win.
+         * Label-based only; no verification outcome is inferred when nothing matches.
          */
         private Object identifierPhoto(final String side) {
             final Map<String, Object> row = identifier();
@@ -326,7 +327,8 @@ public class CreditDecisionLoanFacts {
                             + "WHERE ((d.parent_entity_type = 'client_identifiers' AND d.parent_entity_id = ?) "
                             + "OR (d.parent_entity_type = 'clients' AND d.parent_entity_id = ?)) "
                             + "AND (LOWER(COALESCE(d.name, '')) LIKE ? OR LOWER(COALESCE(d.file_name, '')) LIKE ? "
-                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE ?) ORDER BY d.id DESC LIMIT 1",
+                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE ?) "
+                            + "ORDER BY CASE WHEN d.parent_entity_type = 'client_identifiers' THEN 0 ELSE 1 END, d.id DESC LIMIT 1",
                     identifierId, clientId(), "%" + needle + "%", "%" + needle + "%", "%" + needle + "%");
             return docs.isEmpty() ? null : evidenceRef(docs.get(0));
         }
@@ -350,14 +352,14 @@ public class CreditDecisionLoanFacts {
             return docs.isEmpty() ? null : evidenceRef(docs.get(0));
         }
 
-        /** Primary owner by highest ownership share that has an image. */
+        /** Active primary owner by highest ownership share that has an image. */
         private Object businessOwnerPhoto() {
             final Long id = clientId();
             if (id == null) {
                 return null;
             }
             final List<Map<String, Object>> rows = jdbc.queryForList(
-                    "SELECT image_id FROM m_business_owners WHERE client_id = ? AND image_id IS NOT NULL "
+                    "SELECT image_id FROM m_business_owners WHERE client_id = ? AND image_id IS NOT NULL AND is_active = 1 "
                             + "ORDER BY ownership DESC, id ASC LIMIT 1",
                     id);
             if (rows.isEmpty() || rows.get(0).get("image_id") == null) {
