@@ -33,9 +33,7 @@ import javax.persistence.PersistenceException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
-import org.apache.fineract.portfolio.creditdecision.data.DelegatedAuthorityData.EntryData;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionAutoStart;
-import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionDelegatedAuthority;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLoanService;
 import org.apache.fineract.portfolio.loanaccount.domain.DefaultLoanLifecycleStateMachine;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanLifecycleStateMachine;
@@ -122,7 +120,6 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
     private final LoanDecisionStateUtilService loanDecisionStateUtilService;
     private final CreditDecisionLoanService creditDecisionLoanService;
     private final CreditDecisionAutoStart creditDecisionAutoStart;
-    private final CreditDecisionDelegatedAuthority delegatedAuthority;
     private final DocumentReadPlatformService documentReadPlatformService;
     private final MetropolCrbIdentityVerificationRepository metropolCrbIdentityVerificationRepository;
     private final TransunionCrbHeaderRepository transunionCrbHeaderRepository;
@@ -968,45 +965,49 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
 
         LoanDecision loanDecisionObj = loanDecisionAssembler.assembleDueDiligenceFrom(command, currentUser, loanDecision);
 
-        // bypassesIcReview revalidates first (FR-03): concurrent loans, arrears or status change withdraw AUTO_APPROVE
-        final boolean skipsIcReview = this.creditDecisionLoanService.bypassesIcReview(loanId);
-        loanDecisionObj.setNextLoanIcReviewDecisionState(
-                (skipsIcReview ? LoanDecisionState.PREPARE_AND_SIGN_CONTRACT : LoanDecisionState.IC_REVIEW_LEVEL_ONE).getValue());
-
-        // An application that needs IC review enters at the level the delegated authority rules give, skipping the ones below.
-        // Kill switch / MANUAL_IC override always force IC Level 1 (CGLT-849).
+        // FR-03: revalidate before GO routing so concurrent loans / arrears / status change withdraw AUTO_APPROVE.
+        // CGLT-876: after Due Diligence, GO → last configured IC level (earlier levels bypassed); REVIEW → IC Level 1.
+        // AUTO_APPROVE no longer skips IC to Prepare and sign contract.
+        this.creditDecisionLoanService.revalidateAutomation(loanId);
         List<IcReviewLevelConfig> bypassedLevels = List.of();
         AppUser designatedApprover = null;
         String routedTo = null;
+        final boolean goToLastIc = this.creditDecisionLoanService.routesToLastIcReview(loanId);
+        final boolean reviewToFirstIc = this.creditDecisionLoanService.requiresIcReview(loanId);
         final boolean forceIcLevelOne = this.creditDecisionLoanService.forcesIcLevelOne(loanId);
-        if (!skipsIcReview && this.creditDecisionLoanService.requiresIcReview(loanId) && !forceIcLevelOne) {
-            final EntryData entry = this.delegatedAuthority.resolve(loan.getCurrencyCode(),
-                    loanDecisionObj.getDueDiligenceRecommendedAmount(), this.creditDecisionLoanService.riskTier(loanId));
-            final List<IcReviewLevelConfig> levels = entry == null || entry.getEntryLevelNumber() <= 1 ? List.of()
-                    : this.icReviewLevelConfigRepository.findAllActiveOrderByDisplayOrder();
-            int entryIndex = -1;
-            for (int i = 0; i < levels.size(); i++) {
-                if (levels.get(i).getLevelNumber().equals(entry.getEntryLevelNumber())) {
-                    entryIndex = i;
-                }
+        if (goToLastIc) {
+            final List<IcReviewLevelConfig> levels = this.icReviewLevelConfigRepository.findAllActiveOrderByDisplayOrder();
+            if (levels.isEmpty()) {
+                throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.level.unresolved",
+                        "The decision engine returned GO, but no active IC review level is configured, so the loan cannot be routed.");
             }
-            if (entryIndex > 0) {
-                bypassedLevels = new ArrayList<>(levels.subList(0, entryIndex));
-                final IcReviewLevelConfig entryLevel = levels.get(entryIndex);
-                loanDecisionObj.setNextLoanIcReviewDecisionState(entryLevel.getDecisionStateValue());
-                routedTo = "Sent straight to " + entryLevel.getLevelName() + " under delegated authority " + entry.getDescription()
-                        + ", skipping " + bypassedLevels.stream().map(IcReviewLevelConfig::getLevelName).collect(Collectors.joining(", "));
-                if (entry.getApproverUserId() != null && command.longValueOfParameterNamed("nextApproverUserId") == null) {
-                    designatedApprover = this.appUserRepository.findById(entry.getApproverUserId()).orElse(null);
-                }
-            } else if (entry != null && entry.getEntryLevelNumber() > 1) {
-                log.warn("Delegated authority {} points at IC level {} which is not active; loan {} starts at the first level",
-                        entry.getRuleId(), entry.getEntryLevelNumber(), loanId);
+            final IcReviewLevelConfig last = levels.get(levels.size() - 1);
+            loanDecisionObj.setNextLoanIcReviewDecisionState(last.getDecisionStateValue());
+            if (levels.size() > 1) {
+                bypassedLevels = new ArrayList<>(levels.subList(0, levels.size() - 1));
+                routedTo = "GO outcome: Due Diligence complete; sent straight to " + last.getLevelName()
+                        + " (last IC review level), skipping "
+                        + bypassedLevels.stream().map(IcReviewLevelConfig::getLevelName).collect(Collectors.joining(", "));
+            } else {
+                routedTo = "GO outcome: Due Diligence complete; routed to " + last.getLevelName() + " (only configured IC level)";
+                this.creditDecisionLoanService.recordRouting(loanId, routedTo);
             }
-        } else if (forceIcLevelOne && !skipsIcReview && this.creditDecisionLoanService.requiresIcReview(loanId)) {
+        } else if (reviewToFirstIc || forceIcLevelOne) {
+            // REVIEW (and kill-switch / MANUAL_IC) always enter at the first active IC level — not via delegated authority
+            final Integer firstState = this.dynamicIcReviewLevelHelper.getFirstIcReviewDecisionState();
+            loanDecisionObj.setNextLoanIcReviewDecisionState(
+                    firstState != null ? firstState : LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
+            if (forceIcLevelOne && reviewToFirstIc) {
+                this.creditDecisionLoanService.recordRouting(loanId,
+                        "Forced to IC Level 1 by kill switch or exception MANUAL_IC override (delegated authority skipped)");
+            } else if (reviewToFirstIc) {
+                this.creditDecisionLoanService.recordRouting(loanId,
+                        "REVIEW outcome: Due Diligence complete; routed to IC Level 1");
+            } else {
+                loanDecisionObj.setNextLoanIcReviewDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
+            }
+        } else {
             loanDecisionObj.setNextLoanIcReviewDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
-            this.creditDecisionLoanService.recordRouting(loanId,
-                    "Forced to IC Level 1 by kill switch or exception MANUAL_IC override (delegated authority skipped)");
         }
         Integer nextStage = loanDecisionObj.getNextLoanIcReviewDecisionState();
         final AppUser nextApprover = designatedApprover != null ? designatedApprover : getNextApprover(command, nextStage);
@@ -1025,7 +1026,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
             for (final IcReviewLevelConfig level : bypassedLevels) {
                 markLevelBypassed(savedObj, level, bypassedOn, savedObj.getDueDiligenceRecommendedAmount(),
                         savedObj.getDueDiligenceTermFrequency(), savedObj.getDueDiligenceTermFrequencyType(),
-                        "Bypassed: not needed under the delegated authority rules");
+                        "Bypassed: earlier IC level not required for GO — routed to last IC review (CGLT-876)");
             }
             final Integer lastBypassed = bypassedLevels.get(bypassedLevels.size() - 1).getDecisionStateValue();
             savedObj.setLoanDecisionState(lastBypassed);

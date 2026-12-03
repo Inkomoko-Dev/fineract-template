@@ -22,7 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -114,7 +114,7 @@ class CreditDecisionCrbFieldsTest {
         final JdbcTemplate jdbc = mock(JdbcTemplate.class);
         final LocalDate today = LocalDate.of(2026, 12, 1);
 
-        when(jdbc.queryForList(anyString(), any(Object[].class))).thenAnswer(inv -> {
+        when(jdbc.queryForList(anyString(), anyLong())).thenAnswer(inv -> {
             final String sql = inv.getArgument(0, String.class);
             final Object arg = inv.getArgument(1);
             if (sql.contains("FROM m_loan WHERE id = ?")) {
