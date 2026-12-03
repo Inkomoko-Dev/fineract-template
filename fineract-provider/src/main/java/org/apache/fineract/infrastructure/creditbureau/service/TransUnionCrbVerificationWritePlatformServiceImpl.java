@@ -49,6 +49,7 @@ import org.apache.fineract.infrastructure.core.data.CommandProcessingResultBuild
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.creditbureau.data.CrbRequestType;
+import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionAutoStart;
 import org.apache.fineract.portfolio.client.domain.Client;
 import org.apache.fineract.portfolio.client.domain.ClientRepositoryWrapper;
 import org.apache.fineract.portfolio.client.domain.LegalForm;
@@ -111,6 +112,7 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
     private final TransunionCrbAccountRepository transunionCrbAccountRepository;
     private final LoanRepositoryWrapper loanRepositoryWrapper;
     private final CrbDuplicateRequestGuard crbDuplicateRequestGuard;
+    private final CreditDecisionAutoStart creditDecisionAutoStart;
 
     @Autowired
     private Environment env;
@@ -130,6 +132,7 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
 
         Optional<Long> recentReportId = this.crbDuplicateRequestGuard.acquire(CrbRequestType.TRANSUNION_RWANDA, loanId);
         if (recentReportId.isPresent()) {
+            this.creditDecisionAutoStart.scheduleIfHeld(loanId);
             return new CommandProcessingResultBuilder()
                     .withCommandId(command.commandId())
                     .withEntityId(clientObj.getId())
@@ -144,6 +147,7 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
             LOG.info("Skipping TransUnion Rwanda call - valid report (id={}) already exists for client {}, generated on {}",
                     existingHeader.getId(), clientObj.getId(), existingHeader.getCreatedDate());
 
+            this.creditDecisionAutoStart.scheduleIfHeld(loanId);
             return new CommandProcessingResultBuilder()
                     .withCommandId(command.commandId())
                     .withEntityId(clientObj.getId())
@@ -189,6 +193,7 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
                 }
                 if (transunionCrbHeader != null) {
                     this.crbDuplicateRequestGuard.complete(CrbRequestType.TRANSUNION_RWANDA, loanId, transunionCrbHeader.getId());
+                    this.creditDecisionAutoStart.scheduleIfHeld(loanId);
                 }
 
             }

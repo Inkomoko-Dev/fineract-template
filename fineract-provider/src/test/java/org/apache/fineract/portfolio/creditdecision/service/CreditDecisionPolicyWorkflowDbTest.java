@@ -124,8 +124,8 @@ class CreditDecisionPolicyWorkflowDbTest {
         connection.setAutoCommit(true);
 
         context = mock(PlatformSecurityContext.class);
-        service = new CreditDecisionService(jdbc, context);
         inbox = mock(CreditDecisionMakerChecker.class);
+        service = new CreditDecisionService(jdbc, context);
         workflow = new CreditDecisionPolicyWorkflow(service, inbox);
         actAs("credit.analyst");
     }
@@ -233,6 +233,8 @@ class CreditDecisionPolicyWorkflowDbTest {
         runMigration();
         final long profileId = draft("Business loans");
         when(inbox.file(anyLong(), anyInt(), anyString(), anyString())).thenReturn(41L);
+        // the checker path: the task's own handler ran the approval, so the service must not approve it a second time
+        when(inbox.approve(41L)).thenReturn(true);
         workflow.submit(profileId, 1, "Initial rollout");
 
         workflow.approve(profileId, 1);
@@ -240,6 +242,39 @@ class CreditDecisionPolicyWorkflowDbTest {
         verify(inbox).approve(41L);
         // the stand-in inbox did nothing, so the version is still waiting: only the task's handler activates it
         assertEquals("PENDING", v1(service.profile(profileId)).getStatus());
+        // inbox/approveEntry path notifies the maker; the workflow must not notify a second time
+        verify(inbox, never()).tellMaker(anyLong(), anyLong(), anyString(), anyString());
+    }
+
+    @Test
+    void aSecondPersonWithOnlyTheApprovePermissionApprovesThePendingVersionAndTheMakerIsTold() throws Exception {
+        runMigration();
+        final long profileId = draft("Business loans");
+        when(inbox.file(anyLong(), anyInt(), anyString(), anyString())).thenReturn(41L);
+        workflow.submit(profileId, 1, "Initial rollout");
+        // the approve-only path: the inbox does not run the approval, the service does
+        when(inbox.approve(41L)).thenReturn(false);
+        actAs("credit.head");
+
+        final ProfileData approved = workflow.approve(profileId, 1);
+
+        assertEquals("ACTIVE", v1(approved).getStatus());
+        verify(inbox).tellMaker(eq(41L), eq(profileId), eq("POLICY_APPROVED"), anyString());
+    }
+
+    @Test
+    void theMakerCannotApproveTheirOwnVersionEvenWithTheApprovePermission() throws Exception {
+        runMigration();
+        final long profileId = draft("Business loans");
+        when(inbox.file(anyLong(), anyInt(), anyString(), anyString())).thenReturn(41L);
+        workflow.submit(profileId, 1, "Initial rollout");
+        when(inbox.approve(41L)).thenReturn(false);
+
+        // still the person who prepared the version (credit.analyst), so the service refuses the approval
+        assertThrows(GeneralPlatformDomainRuleException.class, () -> workflow.approve(profileId, 1));
+
+        assertEquals("PENDING", v1(service.profile(profileId)).getStatus());
+        verify(inbox, never()).tellMaker(anyLong(), anyLong(), anyString(), anyString());
     }
 
     @Test
@@ -260,6 +295,8 @@ class CreditDecisionPolicyWorkflowDbTest {
         when(inbox.file(anyLong(), anyInt(), anyString(), anyString())).thenReturn(41L);
         workflow.submit(profileId, 1, "Initial rollout");
         actAs("credit.head");
+        // approve-only path: reject did not go through rejectEntry, so the workflow must tell the maker
+        when(inbox.reject(41L, "Cutoffs too loose")).thenReturn(false);
 
         final ProfileData profile = workflow.reject(profileId, 1, "Cutoffs too loose");
 
@@ -267,6 +304,22 @@ class CreditDecisionPolicyWorkflowDbTest {
         assertNull(v1(profile).getMakerCheckerId());
         assertTrue(v1(profile).getReason().contains("Cutoffs too loose"));
         verify(inbox).reject(41L, "Cutoffs too loose");
+        verify(inbox).tellMaker(eq(41L), eq(profileId), eq("POLICY_REJECTED"), anyString());
+    }
+
+    @Test
+    void rejectingThroughTheCheckerInboxDoesNotNotifyTwice() throws Exception {
+        runMigration();
+        final long profileId = draft("Business loans");
+        when(inbox.file(anyLong(), anyInt(), anyString(), anyString())).thenReturn(41L);
+        workflow.submit(profileId, 1, "Initial rollout");
+        actAs("credit.head");
+        when(inbox.reject(41L, "Cutoffs too loose")).thenReturn(true);
+
+        workflow.reject(profileId, 1, "Cutoffs too loose");
+
+        verify(inbox).reject(41L, "Cutoffs too loose");
+        verify(inbox, never()).tellMaker(anyLong(), anyLong(), anyString(), anyString());
     }
 
     @Test

@@ -42,6 +42,7 @@ import liquibase.resource.FileSystemResourceAccessor;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.apache.fineract.organisation.office.domain.OfficeAccessScope;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.ActiveProfileData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.AuditData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.EffectiveRuleData;
@@ -128,10 +129,17 @@ class CreditDecisionServiceDbTest {
 
         new Liquibase("CGLT-846_policy_maker_checker.xml",
                 new FileSystemResourceAccessor(new File("src/main/resources/db/changelog/tenant/parts")), database).update("");
+        final FileSystemResourceAccessor parts = new FileSystemResourceAccessor(new File("src/main/resources/db/changelog/tenant/parts"));
+        new Liquibase("CGLT-847_decision_log_hashes.xml", parts, database).update("");
+        new Liquibase("CGLT-849_kill_switch.xml", parts, database).update("");
+        new Liquibase("CGLT-849_exception_override.xml", parts, database).update("");
+        new Liquibase("CGLT-849_log_next_step_widen.xml", parts, database).update("");
+        new Liquibase("CGLT-883_decision_log_contract.xml", parts, database).update("");
 
         context = mock(PlatformSecurityContext.class);
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".")));
         service = new CreditDecisionService(jdbc, context);
-        logs = new CreditDecisionLogReader(jdbc);
+        logs = new CreditDecisionLogReader(jdbc, context);
         actAs("credit.analyst");
     }
 
@@ -177,9 +185,13 @@ class CreditDecisionServiceDbTest {
     @Test
     void migrationCreatesTablesPermissionsAndTheConnectionRow() {
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM m_credit_decision_connection", Integer.class));
-        assertEquals(7, jdbc.queryForObject("SELECT COUNT(*) FROM m_permission WHERE entity_name LIKE 'CREDITDECISION%' AND entity_name <> 'CREDITDECISIONLOAN'", Integer.class));
-        assertEquals(10, jdbc.queryForObject("SELECT COUNT(*) FROM m_role_permission", Integer.class),
-                "the 5 profile permissions, the 3 per-loan ones and the 2 for activation through the Checker Inbox");
+        // the kill switch and exception override permissions (CGLT-849) are counted by their own tests
+        assertEquals(8, jdbc.queryForObject("SELECT COUNT(*) FROM m_permission WHERE entity_name LIKE 'CREDITDECISION%' "
+                + "AND entity_name NOT IN ('CREDITDECISIONLOAN', 'CREDITDECISIONKILLSWITCH', 'CREDITDECISIONEXCEPTIONOVERRIDE')", Integer.class));
+        assertEquals(11, jdbc.queryForObject("SELECT COUNT(*) FROM m_role_permission rp JOIN m_permission p ON p.id = rp.permission_id "
+                + "WHERE p.entity_name NOT IN ('CREDITDECISIONKILLSWITCH', 'CREDITDECISIONEXCEPTIONOVERRIDE')", Integer.class),
+                "the 5 profile permissions, the 3 per-loan ones, the 2 for activation through the Checker Inbox "
+                        + "and the payload permission added by CGLT-883");
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM c_configuration WHERE name = 'credit-decision-allow-self-approval'",
                 Integer.class));
         assertFalse(service.connection().isEnabled());
@@ -401,10 +413,13 @@ class CreditDecisionServiceDbTest {
         assertEquals(1, logs.page(filter(null, "0232")).getTotal());
         final LogEntryData row = logs.page(filter("AUTO_APPROVE", null)).getContent().get(0);
         assertNull(row.getRequestJson(), "the list leaves the request and reply out, they are read when an entry is opened");
-        final LogEntryData full = logs.entry(row.getId());
+        final LogEntryData full = logs.entry(row.getId(), true);
         assertEquals("{\"applicationId\":10231}", full.getRequestJson());
         assertEquals("{\"recommendation\":\"AUTO_APPROVE\"}", full.getReplyJson());
-        assertThrows(CreditDecisionLogNotFoundException.class, () -> logs.entry(999_999L));
+        final LogEntryData withoutPayloads = logs.entry(row.getId(), false);
+        assertNull(withoutPayloads.getRequestJson(), "a reader without payload access does not get the raw request");
+        assertNull(withoutPayloads.getReplyJson(), "a reader without payload access does not get the raw reply");
+        assertThrows(CreditDecisionLogNotFoundException.class, () -> logs.entry(999_999L, true));
         assertEquals("Engine A", row.getProvider(), "the provider defaults to the one configured when the entry was recorded");
         assertEquals(0, new BigDecimal("82").compareTo(row.getScore()));
         assertEquals("DECIDED", row.getStatus());
@@ -952,5 +967,12 @@ class CreditDecisionServiceDbTest {
                 "SELECT COUNT(*) FROM m_credit_decision_audit WHERE action = 'CONNECTION_CHANGED' AND field_name = 'endpointUrl' "
                         + "AND new_value = 'https://engine.example/decisions' AND acted_by = 'credit.analyst' AND profile_id IS NULL",
                 Integer.class));
+
+        final List<AuditData> connectionHistory = service.connectionHistory();
+        assertFalse(connectionHistory.isEmpty());
+        assertEquals("CONNECTION_CHANGED", connectionHistory.get(0).getAction());
+        assertEquals("endpointUrl", connectionHistory.get(0).getField());
+        assertEquals("https://engine.example/decisions", connectionHistory.get(0).getNewValue());
+        assertEquals("credit.analyst", connectionHistory.get(0).getActedBy());
     }
 }

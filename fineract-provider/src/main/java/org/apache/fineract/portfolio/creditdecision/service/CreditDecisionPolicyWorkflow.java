@@ -64,7 +64,15 @@ public class CreditDecisionPolicyWorkflow {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.task.missing",
                     "This version has no approval task in the Checker Inbox. Withdraw it and submit it again.");
         }
-        makerChecker.approve(taskId);
+        final boolean executedByCommandHandler = makerChecker.approve(taskId);
+        if (!executedByCommandHandler) {
+            service.approve(profileId, versionNo);
+            final ProfileData profile = service.profile(profileId);
+            // inbox/approveEntry path notifies via MakerCheckerNotificationServiceImpl; this path does it here
+            makerChecker.tellMaker(taskId, profileId, "POLICY_APPROVED",
+                    "Credit decision policy version " + versionNo + " of " + profile.getName() + " was approved.");
+            return profile;
+        }
         return service.profile(profileId);
     }
 
@@ -72,9 +80,14 @@ public class CreditDecisionPolicyWorkflow {
     @Transactional
     public ProfileData reject(final Long profileId, final int versionNo, final String reason) {
         final Long taskId = service.makerCheckerIdOf(profileId, versionNo);
-        final ProfileData profile = service.reject(profileId, versionNo, reason);
+        service.reject(profileId, versionNo, reason);
         if (taskId != null) {
-            makerChecker.reject(taskId, reason);
+            final boolean notifiedByInbox = makerChecker.reject(taskId, reason);
+            if (!notifiedByInbox) {
+                final ProfileData profile = service.profile(profileId);
+                makerChecker.tellMaker(taskId, profileId, "POLICY_REJECTED",
+                        "Credit decision policy version " + versionNo + " of " + profile.getName() + " was sent back: " + reason);
+            }
         }
         return service.profile(profileId);
     }

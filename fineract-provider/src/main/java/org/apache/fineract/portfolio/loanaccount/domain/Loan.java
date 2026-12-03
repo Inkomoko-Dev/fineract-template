@@ -4214,8 +4214,12 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
                     LoanStatus.fromInt(this.loanStatus));
             this.loanStatus = statusEnum.getValue();
 
-            this.closedOnDate = transactionDate;
-            this.actualMaturityDate = transactionDate;
+            final LoanTransaction latestLivePayment = getLatestLivePayment();
+            final LocalDate closureDate = latestLivePayment != null && latestLivePayment.getTransactionDate().isAfter(transactionDate)
+                    ? latestLivePayment.getTransactionDate()
+                    : transactionDate;
+            this.closedOnDate = closureDate;
+            this.actualMaturityDate = closureDate;
         } else if (LoanStatus.fromInt(this.loanStatus).isOverpaid()) {
             final LoanStatus statusEnum = loanLifecycleStateMachine.transition(LoanEvent.LOAN_REPAYMENT_OR_WAIVER,
                     LoanStatus.fromInt(this.loanStatus));
@@ -4464,6 +4468,8 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
 
         if (isClosedObligationsMet() || isClosedWrittenOff() || isClosedWithOutsandingAmountMarkedForReschedule()) {
             this.loanStatus = LoanStatus.ACTIVE.getValue();
+            this.closedOnDate = null;
+            this.actualMaturityDate = this.expectedMaturityDate;
         }
 
         if (newTransactionDetail.isRepaymentType() || newTransactionDetail.isInterestWaiver()) {
@@ -5866,6 +5872,13 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
 
     public void updateInterestRateFrequencyType() {
         this.loanRepaymentScheduleDetail.updatenterestPeriodFrequencyType(this.loanProduct.getInterestPeriodFrequencyType());
+    }
+
+    /** Updates the displayed contractual term after a repayment cadence change. */
+    public void updateTermFromRescheduledCadence(final int repaymentCount, final int repaymentEvery,
+            final PeriodFrequencyType frequencyType) {
+        this.termFrequency = Math.multiplyExact(repaymentCount, repaymentEvery);
+        this.termPeriodFrequencyType = frequencyType.getValue();
     }
 
     public Integer getTermFrequency() {
@@ -8172,6 +8185,25 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
             }
         }
 
+        final LoanTransaction settlingTransaction = getLatestLivePayment();
+        if (settlingTransaction != null) {
+            reconcileFutureInterestCancellation(settlingTransaction, settlingTransaction.getTransactionDate());
+        }
+    }
+
+    public LoanTransaction getLatestLivePayment() {
+        LoanTransaction latest = null;
+        for (final LoanTransaction transaction : this.loanTransactions) {
+            if (transaction.isReversed() || !(transaction.isRepaymentType() || transaction.isPayoff())) {
+                continue;
+            }
+            if (latest == null || transaction.getTransactionDate().isAfter(latest.getTransactionDate())
+                    || (transaction.getTransactionDate().isEqual(latest.getTransactionDate()) && transaction.getId() != null
+                            && latest.getId() != null && transaction.getId() > latest.getId())) {
+                latest = transaction;
+            }
+        }
+        return latest;
     }
 
     public void updateLoanScheduleOnForeclosure(final Collection<LoanRepaymentScheduleInstallment> installments) {
@@ -8582,27 +8614,38 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
             actualChanges.put(LoanApiConstants.icReviewRecommendedAmount, icReviewRecommendedAmount);
         }
 
-        if (icReviewTermFrequency != null) {
-            final Integer numberOfRepayments = numberOfRepaymentsForReviewedTerm(icReviewTermFrequency, icReviewTermPeriodFrequencyType);
-            this.termFrequency = icReviewTermFrequency;
-            this.loanRepaymentScheduleDetail.updateNumberOfRepayments(numberOfRepayments);
-            actualChanges.put(LoanApiConstants.icReviewTermFrequency, icReviewTermFrequency);
-        }
-
-        if (icReviewTermPeriodFrequencyType != null) {
-            // Term unit only — do not overwrite repaymentPeriodFrequencyType (keeps Months/3 or Months/6).
-            this.termPeriodFrequencyType = icReviewTermPeriodFrequencyType;
-            actualChanges.put(LoanApiConstants.icReviewTermPeriodFrequencyEnum, icReviewTermPeriodFrequencyType);
+        if (applyRecommendedRepaymentTerm(icReviewTermFrequency, icReviewTermPeriodFrequencyType)) {
+            actualChanges.put(LoanApiConstants.icReviewTermFrequency, this.termFrequency);
+            if (icReviewTermPeriodFrequencyType != null) {
+                actualChanges.put(LoanApiConstants.icReviewTermPeriodFrequencyEnum, this.termPeriodFrequencyType);
+            }
         }
 
         return actualChanges;
     }
 
     /**
-     * IC review stores the submitted term amount and unit. Installment count is that term converted to months
-     * ({@link LoanRepaymentFrequency#termInMonths}) divided by {@code repayEvery}. Repayment cadence
-     * ({@code repayEvery} + repayment period type) is left unchanged.
+     * Applies an accepted DD or IC term before disbursement. The term and installment count are updated together,
+     * while the repayment interval, period type, and principal stay as configured on the loan.
+     *
+     * @return whether the repayment schedule needs to be regenerated
      */
+    public boolean applyRecommendedRepaymentTerm(final Integer recommendedTerm, final Integer recommendedUnit) {
+        if (recommendedTerm == null || isDisbursed()) {
+            return false;
+        }
+        final Integer effectiveUnit = recommendedUnit == null ? this.termPeriodFrequencyType : recommendedUnit;
+        final Integer installments = numberOfRepaymentsForReviewedTerm(recommendedTerm, effectiveUnit);
+        if (Objects.equals(this.termFrequency, recommendedTerm) && Objects.equals(this.termPeriodFrequencyType, effectiveUnit)
+                && Objects.equals(this.loanRepaymentScheduleDetail.getNumberOfRepayments(), installments)) {
+            return false;
+        }
+        this.termFrequency = recommendedTerm;
+        this.termPeriodFrequencyType = effectiveUnit;
+        this.loanRepaymentScheduleDetail.updateNumberOfRepayments(installments);
+        return true;
+    }
+
     private Integer numberOfRepaymentsForReviewedTerm(final Integer termFrequency, final Integer termFrequencyType) {
         final Integer repaymentEvery = this.loanRepaymentScheduleDetail.getRepayEvery();
         final PeriodFrequencyType frequencyType = this.loanRepaymentScheduleDetail.getRepaymentPeriodFrequencyType();

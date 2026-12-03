@@ -52,6 +52,8 @@ public class CreditDecisionLoanFacts {
     // loan_status_id values: 300 active, 600 closed (obligations met), 601 written off, 602 closed (rescheduled), 700 overpaid
     private static final String HISTORY_STATUSES = "300, 600, 601, 700";
     private static final String CLOSED_STATUSES = "600, 601, 602, 700";
+    /** Paid-off for Loan History: obligations met or overpaid — not written off or rescheduled. */
+    private static final String PAID_OFF_STATUSES = "600, 700";
 
     private final JdbcTemplate jdbc;
 
@@ -103,6 +105,7 @@ public class CreditDecisionLoanFacts {
         private Map<String, Object> loan;
         private Delinquency delinquency;
         private Map<String, Object> bureauSummary;
+        private List<Map<String, Object>> bureauAccounts;
         private Long headerId;
         private boolean headerLoaded;
         /** A report exists but none of the candidates is fresh enough. */
@@ -111,6 +114,8 @@ public class CreditDecisionLoanFacts {
         private Integer bureauAgeDays;
         private Map<String, Object> diligence;
         private boolean diligenceLoaded;
+        private Map<String, Object> paidOffLoan;
+        private boolean paidOffLoaded;
 
         Session(final long loanId, final LocalDate today) {
             this.loanId = loanId;
@@ -148,6 +153,24 @@ public class CreditDecisionLoanFacts {
                     return previousLoanStatus();
                 case "wo":
                     return clientId() == null ? null : writtenOffRecently();
+                case "prevId":
+                    return paidOffField("id");
+                case "prevAmt":
+                    return plain(paidOffAmount());
+                case "prevTerm":
+                    return paidOffTermMonths();
+                case "prevDisb":
+                    return paidOffDate("disbursedon_date");
+                case "prevMat":
+                    return paidOffDate("expected_maturedon_date");
+                case "prevPay":
+                    return paidOffDate("closedon_date");
+                case "prevLate":
+                    return paidOffMonthsLate();
+                case "prevOnTime":
+                    return paidOffOnTime();
+                case "prevCur":
+                    return paidOffField("currency_code");
                 case "bscore":
                     return bureauScore();
                 case "blist":
@@ -160,6 +183,12 @@ public class CreditDecisionLoanFacts {
                     return bureauEnquiryReference();
                 case "bfraud":
                     return bureauNumber("fc_all_sectors", true);
+                case "bmaxLate":
+                    return bureauMaxLatePayoffDays();
+                case "bextOut":
+                    return bureauExternalSum("balance_amount");
+                case "bextMth":
+                    return bureauExternalSum("scheduled_payment_amount");
                 case "resid":
                     return countryOfResidence();
                 case "bizMonths":
@@ -169,7 +198,7 @@ public class CreditDecisionLoanFacts {
                 case "ddRes":
                     return dueDiligenceResult();
                 default:
-                    // channel, kyc and bankruptcy: not held anywhere yet
+                    // channel, kyc, bankruptcy and requestedAmountMultiplier: not held / not confirmed yet
                     return null;
             }
         }
@@ -283,6 +312,92 @@ public class CreditDecisionLoanFacts {
                 return "NONE";
             }
             return rows.get(0) == 601 ? "WRITTEN_OFF" : "CLOSED";
+        }
+
+        /**
+         * Most recent paid-off loan for this client (status 600/700), excluding the application under review — latest
+         * closedon_date, then highest id when dates tie or are missing.
+         */
+        private Map<String, Object> paidOffLoan() {
+            if (paidOffLoaded) {
+                return paidOffLoan;
+            }
+            paidOffLoaded = true;
+            if (clientId() == null) {
+                return null;
+            }
+            final List<Map<String, Object>> rows = jdbc.queryForList(
+                    "SELECT id, approved_principal, principal_amount_proposed, term_frequency, term_period_frequency_enum, "
+                            + "currency_code, disbursedon_date, expected_maturedon_date, closedon_date FROM m_loan "
+                            + "WHERE client_id = ? AND id <> ? AND loan_status_id IN (" + PAID_OFF_STATUSES + ") "
+                            + "ORDER BY (closedon_date IS NULL), closedon_date DESC, id DESC LIMIT 1",
+                    clientId(), loanId);
+            paidOffLoan = rows.isEmpty() ? null : rows.get(0);
+            return paidOffLoan;
+        }
+
+        private Object paidOffField(final String column) {
+            final Map<String, Object> row = paidOffLoan();
+            if (row == null) {
+                return null;
+            }
+            final Object value = row.get(column);
+            if (value instanceof Number && "id".equals(column)) {
+                return ((Number) value).longValue();
+            }
+            return value;
+        }
+
+        private Object paidOffAmount() {
+            final Map<String, Object> row = paidOffLoan();
+            if (row == null) {
+                return null;
+            }
+            final Object approved = row.get("approved_principal");
+            return approved != null ? approved : row.get("principal_amount_proposed");
+        }
+
+        private Object paidOffTermMonths() {
+            final Map<String, Object> row = paidOffLoan();
+            return row == null ? null : months(row.get("term_frequency"), row.get("term_period_frequency_enum"));
+        }
+
+        private Object paidOffDate(final String column) {
+            final Map<String, Object> row = paidOffLoan();
+            if (row == null) {
+                return null;
+            }
+            final LocalDate value = date(row.get(column));
+            return value == null ? null : value.toString();
+        }
+
+        private Object paidOffMonthsLate() {
+            final Map<String, Object> row = paidOffLoan();
+            if (row == null) {
+                return null;
+            }
+            final LocalDate maturity = date(row.get("expected_maturedon_date"));
+            final LocalDate payoff = date(row.get("closedon_date"));
+            if (maturity == null || payoff == null) {
+                return null;
+            }
+            if (!payoff.isAfter(maturity)) {
+                return 0L;
+            }
+            return ChronoUnit.MONTHS.between(maturity, payoff);
+        }
+
+        private Object paidOffOnTime() {
+            final Map<String, Object> row = paidOffLoan();
+            if (row == null) {
+                return null;
+            }
+            final LocalDate maturity = date(row.get("expected_maturedon_date"));
+            final LocalDate payoff = date(row.get("closedon_date"));
+            if (maturity == null || payoff == null) {
+                return null;
+            }
+            return payoff.isAfter(maturity) ? NO : YES;
         }
 
         private Object writtenOffRecently() {
@@ -451,6 +566,95 @@ public class CreditDecisionLoanFacts {
             final List<String> rows = jdbc.queryForList("SELECT request_no FROM m_transunion_crb_header WHERE id = ?", String.class,
                     header());
             return rows.isEmpty() || rows.get(0) == null || rows.get(0).isBlank() ? null : rows.get(0).trim();
+        }
+
+        private List<Map<String, Object>> bureauAccounts() {
+            if (header() == null) {
+                return List.of();
+            }
+            if (bureauAccounts == null) {
+                bureauAccounts = jdbc.queryForList(
+                        "SELECT worst_arrear, arrear_days, balance_amount, scheduled_payment_amount, is_my_account "
+                                + "FROM m_transunion_crb_account WHERE header_id = ?",
+                        header());
+            }
+            return bureauAccounts;
+        }
+
+        private Object bureauMaxLatePayoffDays() {
+            final List<Map<String, Object>> accounts = bureauAccounts();
+            if (accounts.isEmpty()) {
+                return null;
+            }
+            Integer max = null;
+            for (final Map<String, Object> row : accounts) {
+                Integer days = parseWholeNumber(row.get("worst_arrear"));
+                if (days == null) {
+                    days = parseWholeNumber(row.get("arrear_days"));
+                }
+                if (days != null && (max == null || days > max)) {
+                    max = days;
+                }
+            }
+            return max;
+        }
+
+        private Object bureauExternalSum(final String column) {
+            final List<Map<String, Object>> accounts = bureauAccounts();
+            if (accounts.isEmpty()) {
+                return null;
+            }
+            BigDecimal sum = null;
+            for (final Map<String, Object> row : accounts) {
+                if (isMyAccount(row.get("is_my_account"))) {
+                    continue;
+                }
+                final BigDecimal value = parseDecimal(row.get(column));
+                if (value != null) {
+                    sum = sum == null ? value : sum.add(value);
+                }
+            }
+            return sum == null ? null : sum.stripTrailingZeros().toPlainString();
+        }
+
+        private static boolean isMyAccount(final Object raw) {
+            if (raw == null) {
+                return false;
+            }
+            if (raw instanceof Boolean) {
+                return (Boolean) raw;
+            }
+            if (raw instanceof Number) {
+                return ((Number) raw).intValue() != 0;
+            }
+            final String s = raw.toString().trim();
+            return "true".equalsIgnoreCase(s) || "1".equals(s) || "yes".equalsIgnoreCase(s);
+        }
+
+        private static Integer parseWholeNumber(final Object raw) {
+            final BigDecimal d = parseDecimal(raw);
+            return d == null ? null : d.intValue();
+        }
+
+        private static BigDecimal parseDecimal(final Object raw) {
+            if (raw == null) {
+                return null;
+            }
+            if (raw instanceof BigDecimal) {
+                return (BigDecimal) raw;
+            }
+            if (raw instanceof Number) {
+                return BigDecimal.valueOf(((Number) raw).doubleValue());
+            }
+            final String s = raw.toString().trim().replace(",", "");
+            if (s.isEmpty()) {
+                return null;
+            }
+            try {
+                return new BigDecimal(s);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
         }
 
         // ---------------------------------------------------------------- due diligence

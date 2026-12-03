@@ -44,6 +44,12 @@ public final class SQLInjectionValidator {
     private static final String QUOTED_REPORT_NAMES_PATTERN = "'[^'\\\\]*'(,'[^'\\\\]*')*";
 
     public static void validateReportParameter(final String parameterKey, final String parameterValue) {
+        if ("${paymentMfiCode}".equals(parameterKey)) {
+            if (parameterValue != null && !parameterValue.matches("[A-Za-z0-9 _/-]{0,50}")) {
+                throw new SQLInjectionException();
+            }
+            return;
+        }
         validateSQLInput(parameterValue);
         if (StringUtils.isBlank(parameterValue)) {
             return;

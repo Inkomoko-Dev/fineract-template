@@ -18,6 +18,7 @@
  */
 package org.apache.fineract.portfolio.creditdecision.service;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -44,13 +45,18 @@ import liquibase.database.DatabaseFactory;
 import liquibase.database.jvm.JdbcConnection;
 import liquibase.resource.FileSystemResourceAccessor;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
+import org.apache.fineract.infrastructure.security.exception.NoAuthorizationException;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.apache.fineract.organisation.office.domain.OfficeAccessScope;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionCatalogue;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.CreateProfileRequest;
+import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogFilter;
+import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogPageData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.ProfileData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.SaveDraftRequest;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.LoanDecisionData;
+import org.apache.fineract.portfolio.creditdecision.exception.CreditDecisionLogNotFoundException;
 import org.apache.fineract.portfolio.loanaccount.exception.LoanNotFoundException;
 import org.apache.fineract.useradministration.domain.AppUser;
 import org.junit.jupiter.api.AfterEach;
@@ -83,8 +89,28 @@ class CreditDecisionLoanServiceDbTest {
             if (next instanceof IOException) {
                 throw (IOException) next;
             }
-            return (Response) next;
+            final Response response = (Response) next;
+            return response.getStatus() == 200 ? new Response(200, complete(response.getBody(), jsonBody)) : response;
         }
+    }
+
+    /**
+     * Makes a scripted reply the way the engine sends it: a complete contract that echoes the request it answers. A field a
+     * test wants left out is written as {@code null}, which is different from a field that was simply not written.
+     */
+    private static String complete(final String replyJson, final String requestJson) {
+        final com.google.gson.JsonObject reply = com.google.gson.JsonParser.parseString(replyJson).getAsJsonObject();
+        if (!reply.has("requestId")) {
+            reply.addProperty("requestId", com.google.gson.JsonParser.parseString(requestJson).getAsJsonObject().get("requestId").getAsString());
+        }
+        if (!reply.has("assessmentStatus")) {
+            reply.addProperty("assessmentStatus", "COMPLETED");
+        }
+        if (!reply.has("recommendedAction") && reply.has("recommendation")) {
+            final String decision = reply.get("recommendation").getAsString();
+            reply.addProperty("recommendedAction", "INELIGIBLE".equals(decision) ? "reject" : "proceed");
+        }
+        return reply.toString();
     }
 
     private Connection connection;
@@ -92,6 +118,8 @@ class CreditDecisionLoanServiceDbTest {
     private CreditDecisionService profiles;
     private CreditDecisionLoanService service;
     private CreditDecisionLoanFacts facts;
+    private CreditDecisionKillSwitch killSwitch;
+    private CreditDecisionAutoStart autoStart;
     private ScriptedEngine engine;
     private List<Object> published;
     private PlatformSecurityContext context;
@@ -124,11 +152,15 @@ class CreditDecisionLoanServiceDbTest {
                 + "date_value DATE NULL, string_value VARCHAR(100) NULL, enabled TINYINT(1), is_trap_door TINYINT(1), "
                 + "description VARCHAR(500))");
         jdbc.execute("CREATE TABLE m_code_value (id BIGINT AUTO_INCREMENT PRIMARY KEY, code_value VARCHAR(100))");
-        jdbc.execute("CREATE TABLE m_client (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), date_of_birth DATE, "
-                + "submittedon_date DATE, activation_date DATE, client_classification_cv_id BIGINT)");
+        jdbc.execute("CREATE TABLE m_office (id BIGINT AUTO_INCREMENT PRIMARY KEY, hierarchy VARCHAR(100))");
+        jdbc.execute("CREATE TABLE m_group (id BIGINT AUTO_INCREMENT PRIMARY KEY, office_id BIGINT)");
+        jdbc.execute("CREATE TABLE m_client (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), office_id BIGINT, "
+                + "date_of_birth DATE, submittedon_date DATE, activation_date DATE, client_classification_cv_id BIGINT)");
         jdbc.execute("CREATE TABLE m_loan (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), client_id BIGINT, "
-                + "product_id BIGINT, loan_status_id INT, loan_decision_state INT NULL, currency_code VARCHAR(3), principal_amount_proposed DECIMAL(19,6), "
-                + "term_frequency INT, term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, writtenoffon_date DATE)");
+                + "group_id BIGINT, product_id BIGINT, loan_status_id INT, loan_decision_state INT NULL, currency_code VARCHAR(3), "
+                + "principal_amount DECIMAL(19,6), principal_amount_proposed DECIMAL(19,6), disbursedon_date DATE, submittedon_date DATE, "
+                + "approved_principal DECIMAL(19,6) NULL, term_frequency INT, term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, "
+                + "writtenoffon_date DATE, expected_maturedon_date DATE NULL, closedon_date DATE NULL");
         jdbc.execute("CREATE TABLE m_loan_repayment_schedule (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, duedate DATE, "
                 + "obligations_met_on_date DATE, completed_derived TINYINT(1))");
         jdbc.execute("CREATE TABLE m_loan_arrears_aging (loan_id BIGINT PRIMARY KEY, total_overdue_derived DECIMAL(19,6))");
@@ -138,6 +170,9 @@ class CreditDecisionLoanServiceDbTest {
                 + "positive_score VARCHAR(255))");
         jdbc.execute("CREATE TABLE m_transunion_crb_summary (id BIGINT AUTO_INCREMENT PRIMARY KEY, header_id BIGINT, "
                 + "npa_accounts_all_sectors INT, open_accounts_all_sectors INT, fc_all_sectors INT)");
+        jdbc.execute("CREATE TABLE m_transunion_crb_account (id BIGINT AUTO_INCREMENT PRIMARY KEY, header_id BIGINT, "
+                + "worst_arrear VARCHAR(50) NULL, arrear_days VARCHAR(50) NULL, balance_amount DECIMAL(19,6) NULL, "
+                + "scheduled_payment_amount DECIMAL(19,6) NULL, is_my_account VARCHAR(10) NULL)");
         jdbc.execute("CREATE TABLE m_address (id BIGINT AUTO_INCREMENT PRIMARY KEY, country_id BIGINT NULL)");
         jdbc.execute("CREATE TABLE m_client_address (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, address_id BIGINT, "
                 + "is_active TINYINT(1))");
@@ -156,6 +191,8 @@ class CreditDecisionLoanServiceDbTest {
                 + "is_due_diligence_signed TINYINT(1), is_reject_due_diligence TINYINT(1), due_diligence_recommended_amount DECIMAL(19,6), "
                 + "due_diligence_term_frequency INT, due_diligence_term_period_frequency_type INT)");
         jdbc.update("INSERT INTO m_role (name) VALUES ('Super user')");
+        // the head office: every client in these tests sits in it unless a test moves it
+        jdbc.update("INSERT INTO m_office (hierarchy) VALUES ('.')");
         jdbc.update("INSERT INTO m_product_loan (name, currency_code) VALUES ('Business loan - individual', 'KES'), "
                 + "('Digital micro-loan', 'RWF')");
         product = jdbc.queryForObject("SELECT id FROM m_product_loan WHERE currency_code = 'KES'", Long.class);
@@ -166,15 +203,26 @@ class CreditDecisionLoanServiceDbTest {
         new Liquibase("CGLT-846_credit_decision_profiles.xml", files, database).update("");
         new Liquibase("CGLT-846_loan_credit_decision.xml", files, database).update("");
         new Liquibase("CGLT-846_policy_maker_checker.xml", files, database).update("");
+        new Liquibase("CGLT-847_decision_log_hashes.xml", files, database).update("");
+        new Liquibase("CGLT-849_kill_switch.xml", files, database).update("");
+        new Liquibase("CGLT-849_exception_override.xml", files, database).update("");
+        new Liquibase("CGLT-849_log_next_step_widen.xml", files, database).update("");
+        new Liquibase("CGLT-883_decision_log_contract.xml", files, database).update("");
+        new Liquibase("CGLT-877_auto_start_outbox.xml", files, database).update("");
+        new Liquibase("CGLT-884_assessment_snapshot.xml", files, database).update("");
 
         context = mock(PlatformSecurityContext.class);
+        // the default user sees every office; the tests that need a narrower user say so
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".")));
         actAs("credit.analyst");
         profiles = new CreditDecisionService(jdbc, context);
         facts = new CreditDecisionLoanFacts(jdbc);
         engine = new ScriptedEngine();
         published = new ArrayList<>();
+        killSwitch = new CreditDecisionKillSwitch(jdbc, context, profiles);
         service = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none());
+                CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch);
+        autoStart = new CreditDecisionAutoStart(service, jdbc);
     }
 
     @AfterEach
@@ -231,7 +279,8 @@ class CreditDecisionLoanServiceDbTest {
     }
 
     private long client(final String accountNo) {
-        jdbc.update("INSERT INTO m_client (account_no, date_of_birth, submittedon_date) VALUES (?, '1990-05-01', '2024-11-01')", accountNo);
+        jdbc.update("INSERT INTO m_client (account_no, date_of_birth, submittedon_date, office_id) "
+                + "VALUES (?, '1990-05-01', '2024-11-01', (SELECT id FROM m_office WHERE hierarchy = '.'))", accountNo);
         return jdbc.queryForObject("SELECT id FROM m_client WHERE account_no = ?", Long.class, accountNo);
     }
 
@@ -292,7 +341,8 @@ class CreditDecisionLoanServiceDbTest {
     @Test
     void migrationAddsTheTableAndTheThreePermissionsForTheSuperUser() {
         assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM m_permission WHERE entity_name = 'CREDITDECISIONLOAN'", Integer.class));
-        assertEquals(10, jdbc.queryForObject("SELECT COUNT(*) FROM m_role_permission", Integer.class));
+        assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM m_role_permission rp JOIN m_permission p ON p.id = rp.permission_id "
+                + "WHERE p.entity_name = 'CREDITDECISIONLOAN'", Integer.class));
     }
 
     @Test
@@ -381,6 +431,256 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(CreditDecisionLoanData.NOT_SENT, reopened.getRequestStatus());
         assertNull(reopened.getDecision());
         assertTrue(reopened.isBlocksApproval());
+    }
+
+    // ---------------------------------------------------------------- what the tab shows
+
+    @Test
+    void reopeningTheDetailsClearsTheAssessmentAndItIsShownAsSupersededNotAsCurrent() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720,\"decisionId\":\"DEC-1\","
+                + "\"passedRules\":[{\"key\":\"amount\"}]}"));
+        service.send(loanId);
+        assertEquals(CreditDecisionLoanData.ATTEMPT_CURRENT, service.status(loanId).getAttemptState());
+        assertNull(service.status(loanId).getPriorCompleted());
+
+        final LoanDecisionData reopened = service.unverify(loanId);
+        assertEquals(CreditDecisionLoanData.ATTEMPT_NOT_SENT, reopened.getAttemptState());
+        // nothing of the old assessment is left as if it were current
+        assertNull(reopened.getDecision());
+        assertNull(reopened.getDecisionId());
+        assertNull(reopened.getPassedRulesJson());
+        assertNull(reopened.getWorkflowState());
+        assertNull(reopened.getRequestedAmount());
+        assertNull(reopened.getCurrencyCode());
+        // the completed one is kept in the log and offered as superseded, with its rules
+        assertNotNull(reopened.getPriorCompleted());
+        assertEquals("DEC-1", reopened.getPriorCompleted().getDecisionId());
+        assertEquals("AUTO_APPROVE", reopened.getPriorCompleted().getDecision());
+        assertTrue(reopened.getPriorCompleted().getPassedRulesJson().contains("amount"));
+    }
+
+    @Test
+    void theAmountsAreWhatWasAssessedNotWhatTheLoanSaysNow() {
+        final long loanId = readyApplication();
+        final long clientId = jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, loanId);
+        final long earlier = loan("A-0", clientId, product, 300, "25000");
+        jdbc.update("UPDATE m_loan SET principal_amount = 25000 WHERE id = ?", earlier);
+        jdbc.update("UPDATE m_loan SET principal_amount = 40000 WHERE id = ?", loanId);
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720}"));
+        service.send(loanId);
+
+        // the loan changes after the assessment: the tab keeps showing what was assessed
+        jdbc.update("UPDATE m_loan SET principal_amount = 99999 WHERE id = ?", loanId);
+        jdbc.update("UPDATE m_loan SET principal_amount = 1 WHERE id = ?", earlier);
+        final LoanDecisionData shown = service.status(loanId);
+        assertEquals(0, new BigDecimal("40000").compareTo(shown.getRequestedAmount()));
+        assertEquals(0, new BigDecimal("25000").compareTo(shown.getPreviousLoanAmount()));
+        assertEquals("KES", shown.getCurrencyCode());
+    }
+
+    @Test
+    void aHeldResendAfterADecisionLeavesTheCompletedOneOnRecordAndIsNotPresentedAsANewOne() {
+        final long loanId = readyApplication();
+        extendedLifecycle(true);
+        stage(loanId, 1000);
+        engine.script.add(reply("{\"recommendation\":\"IC_REVIEW_REQUIRED\",\"score\":640,\"decisionId\":\"DEC-1\"}"));
+        service.send(loanId);
+        assertEquals(CreditDecisionLoanData.ATTEMPT_CURRENT, service.status(loanId).getAttemptState());
+
+        // the bureau report is taken away, so the next send is held back for missing details
+        jdbc.update("DELETE FROM m_transunion_crb_header WHERE loan_id = ?", loanId);
+        assertThrows(GeneralPlatformDomainRuleException.class, () -> service.send(loanId));
+
+        final LoanDecisionData held = service.status(loanId);
+        assertEquals(CreditDecisionLoanData.ATTEMPT_HELD_AFTER_DECISION, held.getAttemptState());
+        assertTrue(held.getErrorMessage().startsWith("Missing details"), held.getErrorMessage());
+        assertEquals(CreditDecisionLoanData.DECIDED, held.getRequestStatus());
+        assertEquals("DEC-1", held.getPriorCompleted().getDecisionId());
+    }
+
+    @Test
+    void aHoldBeforeAnyAssessmentSaysWhatIsMissingInsteadOfShowingNothing() {
+        final long loanId = applicant("A-1");
+        profile("LIVE", "amount", "bscore");
+        connectEngine();
+        service.setRequired(loanId, true);
+        service.verify(loanId, null);
+        assertThrows(GeneralPlatformDomainRuleException.class, () -> service.send(loanId));
+
+        final LoanDecisionData held = service.status(loanId);
+        assertEquals(CreditDecisionLoanData.ATTEMPT_HELD, held.getAttemptState());
+        assertTrue(held.getErrorMessage().contains("Missing details"), held.getErrorMessage());
+        assertNull(held.getPriorCompleted());
+    }
+
+    @Test
+    void theDecisionIsRefusedOutsideTheUsersOfficesAndForAnApplicationWithNoOffice() {
+        final long loanId = readyApplication();
+        // no office on the application: refused even for a user who may see every office
+        jdbc.update("UPDATE m_client SET office_id = NULL WHERE id = (SELECT client_id FROM m_loan WHERE id = ?)", loanId);
+        assertThrows(NoAuthorizationException.class, () -> service.read(loanId));
+        assertThrows(NoAuthorizationException.class, () -> service.history(loanId));
+
+        inOffice(loanId, ".2.");
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".1.")));
+        assertThrows(NoAuthorizationException.class, () -> service.read(loanId));
+        assertThrows(NoAuthorizationException.class, () -> service.history(loanId));
+        assertThrows(NoAuthorizationException.class, () -> service.assertAccess(loanId));
+
+        // a user who works in both .1. and .2. (a multi-office user) can see it, and so can the root office
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".1.", ".2.")));
+        assertEquals(loanId, service.read(loanId).getLoanId());
+        assertDoesNotThrow(() -> service.history(loanId));
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".")));
+        assertEquals(loanId, service.read(loanId).getLoanId());
+    }
+
+    @Test
+    void theLogShowsOnlyTheEntriesOfTheUsersOffices() {
+        final long mine = readyApplication();
+        inOffice(mine, ".1.");
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720}"));
+        service.send(mine);
+        final long theirs = readyApplication("A-2");
+        inOffice(theirs, ".2.");
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720}"));
+        service.send(theirs);
+        final long theirsLog = jdbc.queryForObject("SELECT id FROM m_credit_decision_log WHERE loan_id = ?", Long.class, theirs);
+
+        final CreditDecisionLogReader logs = new CreditDecisionLogReader(jdbc, context);
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".1.")));
+        final LogPageData page = logs.page(new LogFilter());
+        assertEquals(1, page.getTotal());
+        assertEquals(mine, page.getContent().get(0).getLoanId());
+        assertEquals(1, logs.forExport(new LogFilter()).size());
+        assertThrows(CreditDecisionLogNotFoundException.class, () -> logs.entry(theirsLog));
+
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".")));
+        assertEquals(2, logs.page(new LogFilter()).getTotal());
+        assertEquals(theirs, logs.entry(theirsLog).getLoanId());
+    }
+
+    /** Puts the client of this application in the office with this hierarchy. */
+    private void inOffice(final long loanId, final String hierarchy) {
+        jdbc.update("INSERT INTO m_office (hierarchy) VALUES (?)", hierarchy);
+        final long office = jdbc.queryForObject("SELECT MAX(id) FROM m_office", Long.class);
+        jdbc.update("UPDATE m_client SET office_id = ? WHERE id = (SELECT client_id FROM m_loan WHERE id = ?)", office, loanId);
+
+    // ---------------------------------------------------------- engine contract and handoff (CGLT-883 review)
+
+    /** The directives the engine's outcomes handed to the workflow for this application, in order. */
+    private List<String> outcomes(final long loanId) {
+        final List<String> decisions = new ArrayList<>();
+        for (final Object event : published) {
+            if (event instanceof CreditDecisionOutcomeRecorded && ((CreditDecisionOutcomeRecorded) event).getLoanId() == loanId) {
+                decisions.add(((CreditDecisionOutcomeRecorded) event).getDecision());
+            }
+        }
+        return decisions;
+    }
+
+    @Test
+    void theWholeEngineContractIsKeptOnTheLoanAndInTheLog() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"decisionId\":\"dec_900\",\"decisionScenario\":\"NEW_LOAN\",\"trancheNumber\":1,"
+                + "\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":\"proceed\",\"policyVersion\":\"policy-v2.4\","
+                + "\"decisionTimestamp\":\"2026-11-30T10:15:30+03:00\",\"passedRules\":[{\"rule\":\"MIN_AGE\"}],\"failedRules\":[]}"));
+
+        final LoanDecisionData sent = service.send(loanId);
+
+        assertEquals("AUTO_APPROVE", sent.getDecision());
+        assertEquals("dec_900", sent.getDecisionId());
+        assertEquals("NEW_LOAN", sent.getDecisionScenario());
+        assertEquals(1, sent.getTrancheNumber());
+        assertEquals("proceed", sent.getRecommendedAction());
+        assertEquals("policy-v2.4", sent.getPolicyVersion());
+        assertEquals("2026-11-30T10:15:30+03:00", sent.getDecisionTimestamp());
+        assertEquals("COMPLETED", sent.getAssessmentStatus());
+        assertEquals("HANDED_OFF", sent.getWorkflowState());
+        assertTrue(sent.getPassedRulesJson().contains("MIN_AGE"));
+        assertEquals(List.of("AUTO_APPROVE"), outcomes(loanId));
+        assertEquals("dec_900", jdbc.queryForObject("SELECT decision_id FROM m_credit_decision_log WHERE loan_id = ?", String.class, loanId));
+        assertEquals(java.sql.Date.valueOf("2026-11-30"), jdbc.queryForObject(
+                "SELECT decision_date FROM m_credit_decision_log WHERE loan_id = ?", java.sql.Date.class, loanId),
+                "the date filters use the engine's decision date");
+
+        final LoanDecisionData reopened = service.unverify(loanId);
+        assertNull(reopened.getDecisionId(), "re-opening the verification clears the engine contract as well as the outcome");
+        assertNull(reopened.getWorkflowState());
+    }
+
+    @Test
+    void goWithoutARecommendedActionIsRoutedToManualReviewAndNotApproved() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":null,\"score\":720}"));
+
+        final LoanDecisionData sent = service.send(loanId);
+
+        assertEquals("IC_REVIEW_REQUIRED", sent.getDecision());
+        assertTrue(sent.getReasonCodes().contains(CreditDecisionReasonCodes.ENGINE_NO_RECOMMENDATION), sent.getReasonCodes());
+        assertEquals("HELD_FOR_REVIEW", sent.getWorkflowState());
+        assertFalse(sent.isBlocksIcReview(), "the held application can go to IC review");
+        assertEquals(List.of("IC_REVIEW_REQUIRED"), outcomes(loanId), "the GO is never handed over as an approval");
+    }
+
+    @Test
+    void noGoWithProceedIsRoutedToManualReviewAndNotRejected() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"recommendation\":\"INELIGIBLE\",\"recommendedAction\":\"proceed\",\"score\":300}"));
+
+        final LoanDecisionData sent = service.send(loanId);
+
+        assertEquals("IC_REVIEW_REQUIRED", sent.getDecision());
+        assertTrue(sent.getReasonCodes().contains(CreditDecisionReasonCodes.ENGINE_OUTCOME_CONFLICT), sent.getReasonCodes());
+        assertEquals(List.of("IC_REVIEW_REQUIRED"), outcomes(loanId), "a NO-GO that contradicts itself does not reject the loan");
+    }
+
+    @Test
+    void fullDdIsRoutedToDueDiligenceWhateverTheOutcome() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":\"full DD\",\"score\":720}"));
+
+        final LoanDecisionData sent = service.send(loanId);
+
+        assertEquals("IC_REVIEW_REQUIRED", sent.getDecision());
+        assertTrue(sent.getReasonCodes().contains(CreditDecisionReasonCodes.ENGINE_FULL_DD), sent.getReasonCodes());
+        assertEquals(List.of("IC_REVIEW_REQUIRED"), outcomes(loanId));
+    }
+
+    @Test
+    void aReplyForAnotherRequestIsNotUsedForThisApplication() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"requestId\":\"req_someone_else\",\"recommendation\":\"AUTO_APPROVE\","
+                + "\"recommendedAction\":\"proceed\",\"score\":720}"));
+
+        final LoanDecisionData sent = service.send(loanId);
+
+        assertEquals(CreditDecisionLoanData.FAILED, sent.getRequestStatus());
+        assertTrue(sent.getErrorMessage().contains("does not answer this request"), sent.getErrorMessage());
+        assertNull(sent.getDecision());
+        assertEquals(List.of(), outcomes(loanId));
+    }
+
+    @Test
+    void aConflictingReplyForAKnownDecisionIsKeptAndDoesNotDecideTheOtherApplication() {
+        final long first = readyApplication();
+        engine.script.add(reply("{\"decisionId\":\"dec_dup\",\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":\"proceed\","
+                + "\"score\":720}"));
+        assertEquals("AUTO_APPROVE", service.send(first).getDecision());
+
+        final long second = readyApplication("A-2");
+        engine.script.add(reply("{\"decisionId\":\"dec_dup\",\"recommendation\":\"INELIGIBLE\",\"recommendedAction\":\"reject\","
+                + "\"score\":300}"));
+        final LoanDecisionData other = service.send(second);
+
+        assertFalse(CreditDecisionLoanData.DECIDED.equals(other.getRequestStatus()));
+        assertTrue(other.getErrorMessage().contains("different reply"), other.getErrorMessage());
+        assertEquals(List.of(), outcomes(second), "the conflicting reply does not decide the second application");
+        assertEquals("BLOCKED_CONFLICT", jdbc.queryForObject(
+                "SELECT workflow_state FROM m_credit_decision_log WHERE loan_id = ? AND duplicate_conflict = TRUE", String.class, second),
+                "the conflicting reply is kept in the log for investigation");
+        assertEquals("AUTO_APPROVE", service.status(first).getDecision(), "the first reply still stands");
     }
 
     // ---------------------------------------------------------------- send
@@ -582,7 +882,7 @@ class CreditDecisionLoanServiceDbTest {
         final long[] clock = { 1_000_000L };
         final CreditDecisionCircuitBreaker breaker = new CreditDecisionCircuitBreaker(2, 60_000, () -> clock[0]);
         final CreditDecisionLoanService guarded = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                breaker, CreditDecisionBackoff.none());
+                breaker, CreditDecisionBackoff.none(), killSwitch);
         final long first = readyApplication();
         final long second = readyApplication("A-2");
         final long third = readyApplication("A-3");
@@ -614,7 +914,7 @@ class CreditDecisionLoanServiceDbTest {
     void aRefusalFromTheEngineDoesNotCountAsAFailureOfTheEngine() {
         final CreditDecisionCircuitBreaker breaker = new CreditDecisionCircuitBreaker(2, 60_000, () -> 0L);
         final CreditDecisionLoanService guarded = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                breaker, CreditDecisionBackoff.none());
+                breaker, CreditDecisionBackoff.none(), killSwitch);
         final long loanId = readyApplication();
         for (int i = 0; i < 4; i++) {
             engine.script.add(new CreditDecisionEngineTransport.Response(400, "bad request"));
@@ -847,6 +1147,70 @@ class CreditDecisionLoanServiceDbTest {
         service.autoStart(second);
         assertEquals(CreditDecisionLoanData.NOT_SENT, service.status(second).getRequestStatus());
         assertTrue(service.status(second).isRequired());
+    }
+
+    @Test
+    void aPendingAutoStartOutboxRowIsDrainedAndMarkedDone() {
+        // CGLT-877: enqueue survives until drain/process — simulating a restart that lost the in-memory worker
+        profile("LIVE", "amount", "term", "currency");
+        connectEngine();
+        extendedLifecycle(true);
+        final long loanId = applicant("A-OUTBOX");
+        stage(loanId, 1000);
+        engine.script.add(reply("{\"recommendation\":\"IC_REVIEW_REQUIRED\",\"score\":640}"));
+
+        autoStart.enqueue(loanId);
+        assertEquals(CreditDecisionAutoStart.PENDING,
+                jdbc.queryForObject("SELECT status FROM m_credit_decision_auto_start WHERE loan_id = ?", String.class, loanId));
+
+        assertEquals(1, autoStart.drainPending());
+        assertEquals(CreditDecisionLoanData.DECIDED, service.status(loanId).getRequestStatus());
+        assertEquals(CreditDecisionAutoStart.DONE,
+                jdbc.queryForObject("SELECT status FROM m_credit_decision_auto_start WHERE loan_id = ?", String.class, loanId));
+        assertEquals(1, engine.bodies.size());
+
+        // draining again does not re-send
+        assertEquals(0, autoStart.drainPending());
+        assertEquals(1, engine.bodies.size());
+    }
+
+    @Test
+    void aHeldApplicationIsReevaluatedAutomaticallyOnceMissingBureauDataArrives() {
+        // CGLT-877: HELD for missing bureau → officer pulls CRB → scheduleIfHeld re-sends without REEVALUATE
+        profile("LIVE", "amount", "bscore");
+        connectEngine();
+        extendedLifecycle(true);
+        final long loanId = applicant("A-HELD-REEVAL");
+        stage(loanId, 1000);
+        service.setRequired(loanId, true);
+        service.verify(loanId, null);
+
+        assertThrows(GeneralPlatformDomainRuleException.class, () -> service.send(loanId));
+        assertTrue(service.isHeldForMissingData(loanId));
+        assertEquals(CreditDecisionLoanData.NOT_SENT, service.status(loanId).getRequestStatus());
+
+        // not held → scheduleIfHeld must not enqueue
+        final long ready = applicant("A-READY");
+        stage(ready, 1000);
+        bureau(ready, "700", 0);
+        service.setRequired(ready, true);
+        service.verify(ready, null);
+        service.send(ready);
+        assertFalse(service.isHeldForMissingData(ready));
+        autoStart.scheduleIfHeld(ready);
+        assertEquals(0, jdbc.queryForList("SELECT loan_id FROM m_credit_decision_auto_start WHERE loan_id = ?", ready).size());
+
+        // missing data arrives; gate still open, then durable outbox path (enqueue + drain) re-sends
+        bureau(loanId, "688", 0);
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":688}"));
+        assertTrue(service.isHeldForMissingData(loanId));
+        autoStart.enqueue(loanId);
+        assertEquals(1, autoStart.drainPending());
+        assertEquals(CreditDecisionLoanData.DECIDED, service.status(loanId).getRequestStatus());
+        assertEquals("AUTO_APPROVE", service.status(loanId).getDecision());
+        assertFalse(service.isHeldForMissingData(loanId));
+        assertEquals(CreditDecisionAutoStart.DONE,
+                jdbc.queryForObject("SELECT status FROM m_credit_decision_auto_start WHERE loan_id = ?", String.class, loanId));
     }
 
     // ---------------------------------------------------------------- loan stages
@@ -1118,7 +1482,8 @@ class CreditDecisionLoanServiceDbTest {
     void aFirstTimeCustomerHasNoHistoryRatherThanAPerfectOne() {
         final long current = applicant("A-9");
         final Map<String, Object> values = facts.resolve(current, List.of("cycles", "activeInt", "arrears", "prev", "wo", "dpd", "late", "bscore",
-                "blist", "ddDone", "ddRes", "purpose", "sector", "benq", "bfraud", "resid", "bizMonths"), TODAY);
+                "blist", "ddDone", "ddRes", "purpose", "sector", "benq", "bfraud", "resid", "bizMonths", "prevId", "prevAmt", "prevLate",
+                "prevOnTime", "prevMult"), TODAY);
 
         assertEquals(0L, values.get("cycles"));
         assertEquals(0L, values.get("activeInt"));
@@ -1126,9 +1491,49 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals("NONE", values.get("prev"));
         assertEquals("No", values.get("wo"));
         for (final String missing : List.of("dpd", "late", "bscore", "blist", "ddDone", "ddRes", "purpose", "sector", "benq", "bfraud", "resid",
-                "bizMonths")) {
+                "bizMonths", "prevId", "prevAmt", "prevLate", "prevOnTime", "prevMult")) {
             assertFalse(values.containsKey(missing), missing + " should be missing");
         }
+    }
+
+    @Test
+    void mostRecentPaidOffLoanDetailsPreferLatestClosedOnDateAndExcludeWrittenOff() {
+        assertEquals("completedLoanCycles", CreditDecisionCatalogue.find("cycles").getDefaultField());
+        assertEquals("activeInternalLoanCount", CreditDecisionCatalogue.find("activeInt").getDefaultField());
+        assertEquals("previousLoanId", CreditDecisionCatalogue.find("prevId").getDefaultField());
+        assertEquals("previousMonthsLate", CreditDecisionCatalogue.find("prevLate").getDefaultField());
+        assertEquals("requestedAmountMultiplier", CreditDecisionCatalogue.find("prevMult").getDefaultField());
+
+        final long clientId = client("C-PAID");
+        final long older = loan("L-OLD", clientId, product, 600, "15000");
+        jdbc.update("UPDATE m_loan SET approved_principal = 15000, term_frequency = 6, term_period_frequency_enum = 2, currency_code = 'KES', "
+                + "disbursedon_date = '2024-01-10', expected_maturedon_date = '2024-07-10', closedon_date = '2024-07-05' WHERE id = ?", older);
+        final long recentLate = loan("L-LATE", clientId, product, 600, "25000");
+        jdbc.update("UPDATE m_loan SET approved_principal = 25000, term_frequency = 12, term_period_frequency_enum = 2, currency_code = 'UGX', "
+                + "disbursedon_date = '2025-01-15', expected_maturedon_date = '2026-01-15', closedon_date = '2026-04-20' WHERE id = ?",
+                recentLate);
+        final long overpaidEarlier = loan("L-OVER", clientId, product, 700, "18000");
+        jdbc.update("UPDATE m_loan SET approved_principal = 18000, closedon_date = '2025-12-01', expected_maturedon_date = '2025-12-01' WHERE id = ?",
+                overpaidEarlier);
+        final long writtenOff = loan("L-WO", clientId, product, 601, "9000");
+        jdbc.update("UPDATE m_loan SET writtenoffon_date = '2026-05-01', closedon_date = '2026-05-01' WHERE id = ?", writtenOff);
+
+        final long current = loan("L-NOW", clientId, product, 100, "40000");
+        final Map<String, Object> values = facts.resolve(current, List.of("cycles", "activeInt", "prevId", "prevAmt", "prevTerm", "prevDisb",
+                "prevMat", "prevPay", "prevLate", "prevOnTime", "prevCur", "prevMult"), TODAY);
+
+        assertEquals(3L, values.get("cycles")); // older + recentLate + overpaid; written-off is not a completed cycle
+        assertEquals(0L, values.get("activeInt"));
+        assertEquals(recentLate, values.get("prevId"));
+        assertEquals(0, new BigDecimal("25000").compareTo((BigDecimal) values.get("prevAmt")));
+        assertEquals(12L, values.get("prevTerm"));
+        assertEquals("2025-01-15", values.get("prevDisb"));
+        assertEquals("2026-01-15", values.get("prevMat"));
+        assertEquals("2026-04-20", values.get("prevPay"));
+        assertEquals(3L, values.get("prevLate"));
+        assertEquals("No", values.get("prevOnTime"));
+        assertEquals("UGX", values.get("prevCur"));
+        assertFalse(values.containsKey("prevMult"), "multiplier formula is not confirmed yet");
     }
 
     @Test
@@ -1236,8 +1641,8 @@ class CreditDecisionLoanServiceDbTest {
                     } catch (final InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
-                    return reply("{\"recommendation\":\"AUTO_APPROVE\"}");
-                }, published::add, CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none());
+                    return reply(complete("{\"recommendation\":\"AUTO_APPROVE\"}", body));
+                }, published::add, CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch);
 
         final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
         try {
