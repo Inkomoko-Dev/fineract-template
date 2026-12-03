@@ -89,8 +89,28 @@ class CreditDecisionLoanServiceDbTest {
             if (next instanceof IOException) {
                 throw (IOException) next;
             }
-            return (Response) next;
+            final Response response = (Response) next;
+            return response.getStatus() == 200 ? new Response(200, complete(response.getBody(), jsonBody)) : response;
         }
+    }
+
+    /**
+     * Makes a scripted reply the way the engine sends it: a complete contract that echoes the request it answers. A field a
+     * test wants left out is written as {@code null}, which is different from a field that was simply not written.
+     */
+    private static String complete(final String replyJson, final String requestJson) {
+        final com.google.gson.JsonObject reply = com.google.gson.JsonParser.parseString(replyJson).getAsJsonObject();
+        if (!reply.has("requestId")) {
+            reply.addProperty("requestId", com.google.gson.JsonParser.parseString(requestJson).getAsJsonObject().get("requestId").getAsString());
+        }
+        if (!reply.has("assessmentStatus")) {
+            reply.addProperty("assessmentStatus", "COMPLETED");
+        }
+        if (!reply.has("recommendedAction") && reply.has("recommendation")) {
+            final String decision = reply.get("recommendation").getAsString();
+            reply.addProperty("recommendedAction", "INELIGIBLE".equals(decision) ? "reject" : "proceed");
+        }
+        return reply.toString();
     }
 
     private Connection connection;
@@ -539,6 +559,121 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.update("INSERT INTO m_office (hierarchy) VALUES (?)", hierarchy);
         final long office = jdbc.queryForObject("SELECT MAX(id) FROM m_office", Long.class);
         jdbc.update("UPDATE m_client SET office_id = ? WHERE id = (SELECT client_id FROM m_loan WHERE id = ?)", office, loanId);
+
+    // ---------------------------------------------------------- engine contract and handoff (CGLT-883 review)
+
+    /** The directives the engine's outcomes handed to the workflow for this application, in order. */
+    private List<String> outcomes(final long loanId) {
+        final List<String> decisions = new ArrayList<>();
+        for (final Object event : published) {
+            if (event instanceof CreditDecisionOutcomeRecorded && ((CreditDecisionOutcomeRecorded) event).getLoanId() == loanId) {
+                decisions.add(((CreditDecisionOutcomeRecorded) event).getDecision());
+            }
+        }
+        return decisions;
+    }
+
+    @Test
+    void theWholeEngineContractIsKeptOnTheLoanAndInTheLog() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"decisionId\":\"dec_900\",\"decisionScenario\":\"NEW_LOAN\",\"trancheNumber\":1,"
+                + "\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":\"proceed\",\"policyVersion\":\"policy-v2.4\","
+                + "\"decisionTimestamp\":\"2026-11-30T10:15:30+03:00\",\"passedRules\":[{\"rule\":\"MIN_AGE\"}],\"failedRules\":[]}"));
+
+        final LoanDecisionData sent = service.send(loanId);
+
+        assertEquals("AUTO_APPROVE", sent.getDecision());
+        assertEquals("dec_900", sent.getDecisionId());
+        assertEquals("NEW_LOAN", sent.getDecisionScenario());
+        assertEquals(1, sent.getTrancheNumber());
+        assertEquals("proceed", sent.getRecommendedAction());
+        assertEquals("policy-v2.4", sent.getPolicyVersion());
+        assertEquals("2026-11-30T10:15:30+03:00", sent.getDecisionTimestamp());
+        assertEquals("COMPLETED", sent.getAssessmentStatus());
+        assertEquals("HANDED_OFF", sent.getWorkflowState());
+        assertTrue(sent.getPassedRulesJson().contains("MIN_AGE"));
+        assertEquals(List.of("AUTO_APPROVE"), outcomes(loanId));
+        assertEquals("dec_900", jdbc.queryForObject("SELECT decision_id FROM m_credit_decision_log WHERE loan_id = ?", String.class, loanId));
+        assertEquals(java.sql.Date.valueOf("2026-11-30"), jdbc.queryForObject(
+                "SELECT decision_date FROM m_credit_decision_log WHERE loan_id = ?", java.sql.Date.class, loanId),
+                "the date filters use the engine's decision date");
+
+        final LoanDecisionData reopened = service.unverify(loanId);
+        assertNull(reopened.getDecisionId(), "re-opening the verification clears the engine contract as well as the outcome");
+        assertNull(reopened.getWorkflowState());
+    }
+
+    @Test
+    void goWithoutARecommendedActionIsRoutedToManualReviewAndNotApproved() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":null,\"score\":720}"));
+
+        final LoanDecisionData sent = service.send(loanId);
+
+        assertEquals("IC_REVIEW_REQUIRED", sent.getDecision());
+        assertTrue(sent.getReasonCodes().contains(CreditDecisionReasonCodes.ENGINE_NO_RECOMMENDATION), sent.getReasonCodes());
+        assertEquals("HELD_FOR_REVIEW", sent.getWorkflowState());
+        assertFalse(sent.isBlocksIcReview(), "the held application can go to IC review");
+        assertEquals(List.of("IC_REVIEW_REQUIRED"), outcomes(loanId), "the GO is never handed over as an approval");
+    }
+
+    @Test
+    void noGoWithProceedIsRoutedToManualReviewAndNotRejected() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"recommendation\":\"INELIGIBLE\",\"recommendedAction\":\"proceed\",\"score\":300}"));
+
+        final LoanDecisionData sent = service.send(loanId);
+
+        assertEquals("IC_REVIEW_REQUIRED", sent.getDecision());
+        assertTrue(sent.getReasonCodes().contains(CreditDecisionReasonCodes.ENGINE_OUTCOME_CONFLICT), sent.getReasonCodes());
+        assertEquals(List.of("IC_REVIEW_REQUIRED"), outcomes(loanId), "a NO-GO that contradicts itself does not reject the loan");
+    }
+
+    @Test
+    void fullDdIsRoutedToDueDiligenceWhateverTheOutcome() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":\"full DD\",\"score\":720}"));
+
+        final LoanDecisionData sent = service.send(loanId);
+
+        assertEquals("IC_REVIEW_REQUIRED", sent.getDecision());
+        assertTrue(sent.getReasonCodes().contains(CreditDecisionReasonCodes.ENGINE_FULL_DD), sent.getReasonCodes());
+        assertEquals(List.of("IC_REVIEW_REQUIRED"), outcomes(loanId));
+    }
+
+    @Test
+    void aReplyForAnotherRequestIsNotUsedForThisApplication() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"requestId\":\"req_someone_else\",\"recommendation\":\"AUTO_APPROVE\","
+                + "\"recommendedAction\":\"proceed\",\"score\":720}"));
+
+        final LoanDecisionData sent = service.send(loanId);
+
+        assertEquals(CreditDecisionLoanData.FAILED, sent.getRequestStatus());
+        assertTrue(sent.getErrorMessage().contains("does not answer this request"), sent.getErrorMessage());
+        assertNull(sent.getDecision());
+        assertEquals(List.of(), outcomes(loanId));
+    }
+
+    @Test
+    void aConflictingReplyForAKnownDecisionIsKeptAndDoesNotDecideTheOtherApplication() {
+        final long first = readyApplication();
+        engine.script.add(reply("{\"decisionId\":\"dec_dup\",\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":\"proceed\","
+                + "\"score\":720}"));
+        assertEquals("AUTO_APPROVE", service.send(first).getDecision());
+
+        final long second = readyApplication("A-2");
+        engine.script.add(reply("{\"decisionId\":\"dec_dup\",\"recommendation\":\"INELIGIBLE\",\"recommendedAction\":\"reject\","
+                + "\"score\":300}"));
+        final LoanDecisionData other = service.send(second);
+
+        assertFalse(CreditDecisionLoanData.DECIDED.equals(other.getRequestStatus()));
+        assertTrue(other.getErrorMessage().contains("different reply"), other.getErrorMessage());
+        assertEquals(List.of(), outcomes(second), "the conflicting reply does not decide the second application");
+        assertEquals("BLOCKED_CONFLICT", jdbc.queryForObject(
+                "SELECT workflow_state FROM m_credit_decision_log WHERE loan_id = ? AND duplicate_conflict = TRUE", String.class, second),
+                "the conflicting reply is kept in the log for investigation");
+        assertEquals("AUTO_APPROVE", service.status(first).getDecision(), "the first reply still stands");
     }
 
     // ---------------------------------------------------------------- send
@@ -1394,7 +1529,7 @@ class CreditDecisionLoanServiceDbTest {
                     } catch (final InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
-                    return reply("{\"recommendation\":\"AUTO_APPROVE\"}");
+                    return reply(complete("{\"recommendation\":\"AUTO_APPROVE\"}", body));
                 }, published::add, CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch);
 
         final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();

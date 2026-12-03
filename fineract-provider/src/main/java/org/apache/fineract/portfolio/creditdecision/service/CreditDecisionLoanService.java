@@ -76,7 +76,8 @@ public class CreditDecisionLoanService {
     private static final int DUE_DILIGENCE = 1200;
     /** With this switched on, an application goes through Review Application, Due Diligence, IC review and so on. */
     private static final String EXTENDED_LIFECYCLE = "Add-More-Stages-To-A-Loan-Life-Cycle";
-    private static final java.util.Set<String> BUREAU_KEYS = java.util.Set.of("bscore", "blist", "bactive", "bdate", "benq", "bfraud");
+    private static final java.util.Set<String> BUREAU_KEYS = java.util.Set.of("bscore", "blist", "bactive", "bdate", "benq", "bfraud",
+            "bmaxLate", "bextOut", "bextMth");
     /**
      * How long after the n-th failed send in a row the next automatic retry is due. When the list runs out the credit team is
      * alerted and the application waits in the exception queue for somebody to send it again.
@@ -405,22 +406,54 @@ public class CreditDecisionLoanService {
         final int replyMs = (int) Math.min(Integer.MAX_VALUE, System.currentTimeMillis() - started);
 
         final Timestamp now = Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem());
+        if (failure == null && !requestId.equals(reply.getRequestId())) {
+            // a reply that does not answer this request is kept for investigation but is not used for this application
+            failure = "The decision engine's reply does not answer this request, so it is not used for this application";
+            reply = null;
+        }
         if (failure == null) {
-            String decision = reply.getDecision();
-            String reasonCodes = reply.getReasonCodes();
             final boolean liveMode = "LIVE".equals(profile.getMode());
-            // Kill only rewrites LIVE auto-approval; SHADOW stays observational.
+            // Only the engine's GO with proceed, or NO-GO with reject, is automated; everything else is routed to manual review.
+            final CreditDecisionHandoff.Routing routing = CreditDecisionHandoff.route(reply.getDecision(), reply.getRecommendedAction());
+            String decision = routing.getDirective();
+            String reasonCodes = joinCodes(reply.getReasonCodes(), routing.getHoldReason());
+            // Kill stops LIVE auto-approval and routes to manual IC Level 1 (CGLT-849 TC-05/06). SHADOW stays observational.
+            // Held/conflict GO replies are also forced to a clear IC path so the application is not left looking blocked.
             final CreditDecisionKillSwitch.KillHit kill = killSwitch.evaluate(loan.currencyCode, loan.productId);
-            if (liveMode && kill.isKilled() && CreditDecisionOutcome.AUTO_APPROVE.equals(decision)) {
-                decision = CreditDecisionOutcome.IC_REVIEW_REQUIRED;
-                final String killNote = "Kill switch " + kill.getScope() + "/" + kill.getScopeKey()
-                        + " forced manual IC Level 1 instead of AUTO_APPROVE"
+            String killNote = null;
+            boolean killForcedIc = false;
+            if (liveMode && kill.isKilled() && !CreditDecisionOutcome.INELIGIBLE.equals(decision)) {
+                killForcedIc = true;
+                killNote = "Kill switch " + kill.getScope() + "/" + kill.getScopeKey() + " forced manual IC Level 1"
+                        + (CreditDecisionOutcome.AUTO_APPROVE.equals(decision) ? " instead of AUTO_APPROVE" : "")
                         + (kill.getReason() == null || kill.getReason().isBlank() ? "" : ": " + kill.getReason());
-                reasonCodes = reasonCodes == null || reasonCodes.isBlank() ? CreditDecisionReasonCodes.KILL_SWITCH
-                        : reasonCodes + "," + CreditDecisionReasonCodes.KILL_SWITCH;
-                event(loanId, CreditDecisionLoanData.EVENT_ROUTED, truncate(killNote, MAX_NOTE), decision, reply.getScore(), null);
+                decision = CreditDecisionOutcome.IC_REVIEW_REQUIRED;
+                reasonCodes = joinCodes(reasonCodes, CreditDecisionReasonCodes.KILL_SWITCH);
             }
-            final String workflowState = liveMode ? "HANDED_OFF" : "SHADOW_ONLY";
+            final String workflowState = !liveMode ? "SHADOW_ONLY"
+                    : (routing.isHeld() && !killForcedIc) ? "HELD_FOR_REVIEW" : "HANDED_OFF";
+            final String stepHint = killForcedIc
+                    ? "Goes to IC Level 1 (kill switch " + kill.getScope() + "/" + kill.getScopeKey() + ")"
+                    : nextStep(decision, liveMode);
+
+            // The reply is recorded first: a reply already recorded is not acted on twice, and a conflicting one is kept
+            // beside the first instead of overwriting it.
+            final LogEntryData logged = entry(loan, profile, "DECIDED", decision, reply.getScore(), reasonCodes, replyMs, stepHint,
+                    requestJson, replyJson);
+            logged.setRiskTier(reply.getRiskTier());
+            logged.setMaxExposure(reply.getMaxExposure());
+            logged.setModelVersion(reply.getModelVersion());
+            logged.setRequestId(requestId);
+            applyReplyContract(logged, reply, workflowState);
+            final Long logId = profiles.recordLog(logged);
+            if (logged.isDuplicateConflict()) {
+                final String note = "The engine sent a different reply for decision " + reply.getDecisionId()
+                        + " from the one already recorded. Both are kept in the log for investigation, and the first reply still stands.";
+                jdbc.update("UPDATE m_loan_credit_decision SET error_message = ?, last_attempt_on = ? WHERE loan_id = ?",
+                        truncate(note, MAX_NOTE), now, loanId);
+                event(loanId, CreditDecisionLoanData.EVENT_ROUTED, truncate(note, MAX_NOTE), null, null, logId);
+                return status(loanId);
+            }
             jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, profile_id = ?, profile_name = ?, version_no = ?, "
                     + "requested_by = ?, requested_on = ?, decision = ?, score = ?, reason_codes = ?, risk_tier = ?, max_exposure = ?, "
                     + "model_version = ?, reply_ms = ?, error_message = NULL, request_json = ?, reply_json = ?, request_id = ?, "
@@ -434,18 +467,24 @@ public class CreditDecisionLoanService {
                     now, decision, reply.getScore(), reasonCodes, reply.getRiskTier(), reply.getMaxExposure(),
                     reply.getModelVersion(), replyMs, requestJson, replyJson, requestId, now,
                     reply.getDecisionId(), reply.getDecisionScenario(), reply.getTrancheNumber(), reply.getRecommendedAction(),
-                    reply.getFailedRulesJson(), reply.getPassedRulesJson(), reply.getNotApplicableRulesJson(), reply.getDeferredRulesJson(),
-                    reply.getFailureReasonsJson(), reply.getMissingFieldsJson(), reply.getPolicyVersion(), reply.getDecisionTimestamp(),
-                    reply.getAssessmentStatus(), workflowState, loan.currencyCode, loan.principalAmount, assessedPreviousLoanAmount,
-                    loanId);
-            final LogEntryData logged = entry(loan, profile, "DECIDED", decision, reply.getScore(), reasonCodes,
-                    replyMs, nextStep(decision, liveMode), requestJson, replyJson);
-            logged.setRiskTier(reply.getRiskTier());
-            logged.setMaxExposure(reply.getMaxExposure());
-            logged.setModelVersion(reply.getModelVersion());
-            logged.setRequestId(requestId);
-            applyReplyContract(logged, reply, workflowState);
-            final Long logId = profiles.recordLog(logged);
+                    reply.getFailedRulesJson(), reply.getPassedRulesJson(), reply.getNotApplicableRulesJson(),
+                    reply.getDeferredRulesJson(), reply.getFailureReasonsJson(), reply.getMissingFieldsJson(), reply.getPolicyVersion(),
+                    reply.getDecisionTimestamp(), reply.getAssessmentStatus(), workflowState, loan.currencyCode, loan.principalAmount,
+                    assessedPreviousLoanAmount, loanId);
+            if (logged.isReplay()) {
+                // the same reply again: the loan shows it, but nothing is announced or acted on a second time
+                event(loanId, CreditDecisionLoanData.EVENT_ROUTED,
+                        "The engine's reply for decision " + reply.getDecisionId() + " was already recorded, so nothing was acted on again",
+                        null, null, logId);
+                return status(loanId);
+            }
+            if (routing.isHeld() && liveMode && !killForcedIc) {
+                event(loanId, CreditDecisionLoanData.EVENT_ROUTED, truncate(CreditDecisionHandoff.holdNote(routing.getHoldReason()), MAX_NOTE),
+                        decision, reply.getScore(), logId);
+            }
+            if (killNote != null) {
+                event(loanId, CreditDecisionLoanData.EVENT_ROUTED, truncate(killNote, MAX_NOTE), decision, reply.getScore(), logId);
+            }
             event(loanId, CreditDecisionLoanData.EVENT_DECIDED, reasonCodes == null ? null : truncate(reasonCodes, MAX_NOTE),
                     decision, reply.getScore(), logId);
             events.publishEvent(new CreditDecisionOutcomeRecorded(loanId, decision, reasonCodes, liveMode));
@@ -454,6 +493,7 @@ public class CreditDecisionLoanService {
             final boolean alertInstead = ON_NO_REPLY_ALERT.equals(connection.getOnNoReply());
             final Timestamp retryOn = alertInstead ? null : nextRetry(now, failures);
             final boolean alert = retryOn == null;
+            // what the engine sent is kept whatever it was, but a reply that did not complete is never acted on
             final String assessmentStatus = reply != null && reply.getAssessmentStatus() != null ? reply.getAssessmentStatus()
                     : CreditDecisionEngineReply.STATUS_FAILED;
             final String workflowState = CreditDecisionEngineReply.STATUS_INCOMPLETE.equalsIgnoreCase(assessmentStatus)
@@ -978,6 +1018,32 @@ public class CreditDecisionLoanService {
         return entry;
     }
 
+    /** Copies the engine's 16-parameter contract and the workflow state onto a log entry. */
+    private static void applyReplyContract(final LogEntryData entry, final CreditDecisionEngineReply reply, final String workflowState) {
+        entry.setDecisionId(reply.getDecisionId());
+        entry.setDecisionScenario(reply.getDecisionScenario());
+        entry.setTrancheNumber(reply.getTrancheNumber());
+        entry.setRecommendedAction(reply.getRecommendedAction());
+        entry.setFailedRulesJson(reply.getFailedRulesJson());
+        entry.setPassedRulesJson(reply.getPassedRulesJson());
+        entry.setNotApplicableRulesJson(reply.getNotApplicableRulesJson());
+        entry.setDeferredRulesJson(reply.getDeferredRulesJson());
+        entry.setFailureReasonsJson(reply.getFailureReasonsJson());
+        entry.setMissingFieldsJson(reply.getMissingFieldsJson());
+        entry.setPolicyVersion(reply.getPolicyVersion());
+        entry.setDecisionTimestamp(reply.getDecisionTimestamp());
+        entry.setDecisionDate(CreditDecisionEngineReply.decisionDateOf(reply.getDecisionTimestamp()));
+        entry.setAssessmentStatus(reply.getAssessmentStatus());
+        entry.setWorkflowState(workflowState);
+    }
+
+    private static String joinCodes(final String codes, final String extra) {
+        if (extra == null) {
+            return codes;
+        }
+        return codes == null || codes.isBlank() ? extra : codes + "," + extra;
+    }
+
     private void requirePendingApproval(final LoanRow loan) {
         if (loan.statusId != SUBMITTED_AND_PENDING_APPROVAL) {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.not.pending",
@@ -1269,9 +1335,23 @@ public class CreditDecisionLoanService {
                 final Timestamp alertedOn, final String decisionId, final String decisionScenario, final Integer trancheNumber,
                 final String recommendedAction, final String failedRulesJson, final String passedRulesJson,
                 final String notApplicableRulesJson, final String deferredRulesJson, final String failureReasonsJson,
-                final String missingFieldsJson, final String policyVersion, final String decisionTimestamp, final String assessmentStatus,
-                final String workflowState, final String assessedCurrencyCode, final BigDecimal assessedRequestedAmount,
-                final BigDecimal assessedPreviousLoanAmount) {
+                final String missingFieldsJson, final String policyVersion, final String decisionTimestamp,
+                final String assessmentStatus, final String workflowState, final String assessedCurrencyCode,
+                final BigDecimal assessedRequestedAmount, final BigDecimal assessedPreviousLoanAmount) {
+            this.decisionId = decisionId;
+            this.decisionScenario = decisionScenario;
+            this.trancheNumber = trancheNumber;
+            this.recommendedAction = recommendedAction;
+            this.failedRulesJson = failedRulesJson;
+            this.passedRulesJson = passedRulesJson;
+            this.notApplicableRulesJson = notApplicableRulesJson;
+            this.deferredRulesJson = deferredRulesJson;
+            this.failureReasonsJson = failureReasonsJson;
+            this.missingFieldsJson = missingFieldsJson;
+            this.policyVersion = policyVersion;
+            this.decisionTimestamp = decisionTimestamp;
+            this.assessmentStatus = assessmentStatus;
+            this.workflowState = workflowState;
             this.assessedCurrencyCode = assessedCurrencyCode;
             this.assessedRequestedAmount = assessedRequestedAmount;
             this.assessedPreviousLoanAmount = assessedPreviousLoanAmount;
@@ -1300,20 +1380,6 @@ public class CreditDecisionLoanService {
             this.versionNo = versionNo;
             this.requestJson = requestJson;
             this.replyJson = replyJson;
-            this.decisionId = decisionId;
-            this.decisionScenario = decisionScenario;
-            this.trancheNumber = trancheNumber;
-            this.recommendedAction = recommendedAction;
-            this.failedRulesJson = failedRulesJson;
-            this.passedRulesJson = passedRulesJson;
-            this.notApplicableRulesJson = notApplicableRulesJson;
-            this.deferredRulesJson = deferredRulesJson;
-            this.failureReasonsJson = failureReasonsJson;
-            this.missingFieldsJson = missingFieldsJson;
-            this.policyVersion = policyVersion;
-            this.decisionTimestamp = decisionTimestamp;
-            this.assessmentStatus = assessmentStatus;
-            this.workflowState = workflowState;
         }
     }
 }
