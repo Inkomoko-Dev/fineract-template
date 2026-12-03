@@ -53,8 +53,8 @@ public class CreditDecisionMakerChecker {
     private final FromJsonHelper fromJsonHelper;
     private final NotificationWritePlatformService notifications;
 
-    /** The notification object type of a credit decision version decision (CGLT-886). */
-    static final String OBJECT_TYPE = "CREDIT_DECISION";
+    /** The notification object type of a credit decision version decision (CGLT-886 / CGLT-846). */
+    public static final String OBJECT_TYPE = "CREDIT_DECISION";
 
     /** Files the task that activates the version, in the name of the signed-in user (the maker). Returns the task id. */
     @Transactional
@@ -98,20 +98,24 @@ public class CreditDecisionMakerChecker {
         return false;
     }
 
-    /** The checker turns the task down, with the reason. */
+    /**
+     * The checker turns the task down, with the reason. Returns true when the platform rejectEntry path ran (and already
+     * wrote the maker's in-app notification — CGLT-846 R3-40); false when only the APPROVE_CREDITDECISION path marked
+     * the task, so the caller must notify.
+     */
     @Transactional
-    public void reject(final Long taskId, final String reason) {
+    public boolean reject(final Long taskId, final String reason) {
         if (hasCheckerPermission()) {
             final JsonObject note = new JsonObject();
             note.addProperty("note", reason == null ? "" : reason.trim());
             commandSourceService.rejectEntry(taskId, note.toString());
-            return;
+            return true;
         }
         final AppUser checker = context.authenticatedUser();
         checker.validateHasPermissionTo("APPROVE_CREDITDECISION");
         final CommandSource task = commandSourceRepository.findById(taskId).orElse(null);
         if (task == null) {
-            return;
+            return false;
         }
         if (!task.isMarkedAsAwaitingApproval()) {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.task.closed",
@@ -119,18 +123,27 @@ public class CreditDecisionMakerChecker {
         }
         task.markAsRejected(checker, ZonedDateTime.now(DateUtils.getDateTimeZoneOfTenant()));
         commandSourceRepository.save(task);
+        return false;
     }
 
     /**
      * Tells the maker of the task that the checker decided it, so the maker does not have to find out from the profile page.
-     * Nobody is told about their own decision, which a checker with self-approval allowed can make.
+     * Nobody is told about their own decision. Uses the task's recorded checker when present (inbox reject settled later
+     * on the maker's page load — CGLT-846 R3-40), otherwise the signed-in user.
      */
     @Transactional
     public void tellMaker(final Long taskId, final Long profileId, final String action, final String message) {
-        final AppUser checker = context.authenticatedUser();
-        commandSourceRepository.findById(taskId).map(CommandSource::getMaker).map(AppUser::getId)
-                .filter(makerId -> !makerId.equals(checker.getId()))
-                .ifPresent(makerId -> notifications.notify(makerId, OBJECT_TYPE, profileId, action, checker.getId(), message, true));
+        final CommandSource task = commandSourceRepository.findById(taskId).orElse(null);
+        if (task == null || task.getMaker() == null) {
+            return;
+        }
+        final Long makerId = task.getMaker().getId();
+        final AppUser recordedChecker = task.getChecker();
+        final AppUser actor = recordedChecker != null ? recordedChecker : context.authenticatedUser();
+        if (makerId.equals(actor.getId())) {
+            return;
+        }
+        notifications.notify(makerId, OBJECT_TYPE, profileId, action, actor.getId(), message, true);
     }
 
     private boolean hasCheckerPermission() {

@@ -40,6 +40,7 @@ public class CreditDecisionLogExcelExporter {
     private static final int MAX_CELL_CHARS = 32760;
     private static final String CUT_MARKER = " [cut: the cell holds more text than Excel allows; see the entry in the log]";
 
+
     private static final String[] HEADERS = { "Log ID", "Decision ID", "Request ID", "Loan ID", "Application Ref", "Customer Ref",
             "Decision Scenario", "Tranche Number", "Decision", "Recommended Action", "Assessment Status", "Workflow State",
             "Duplicate Conflict", "Policy Version", "Model Version", "Score", "Risk Tier", "Profile", "Profile Mode", "Decision Timestamp",
@@ -114,5 +115,6 @@ public class CreditDecisionLogExcelExporter {
         // a cell cannot hold more than Excel's limit; a cut cell says so instead of looking complete
         row.createCell(col).setCellValue(safe.length() > MAX_CELL_CHARS
                 ? safe.substring(0, MAX_CELL_CHARS - CUT_MARKER.length()) + CUT_MARKER : safe);
+
     }
 }
