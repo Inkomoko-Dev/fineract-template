@@ -214,6 +214,24 @@ public class CreditDecisionService {
                 }, profileId);
     }
 
+    /**
+     * Connection settings are shared by every profile, so their audit rows have no profile_id. Newest first (CGLT-846
+     * R3-32).
+     */
+    @Transactional(readOnly = true)
+    public List<AuditData> connectionHistory() {
+        return jdbcTemplate.query(
+                "SELECT id, version_no, action, field_name, old_value, new_value, acted_by, acted_on FROM m_credit_decision_audit "
+                        + "WHERE profile_id IS NULL AND action = 'CONNECTION_CHANGED' ORDER BY acted_on DESC, id DESC",
+                (rs, i) -> {
+                    final int versionNo = rs.getInt("version_no");
+                    final Integer version = rs.wasNull() ? null : versionNo;
+                    return new AuditData(rs.getLong("id"), version, rs.getString("action"), rs.getString("field_name"),
+                            rs.getString("old_value"), rs.getString("new_value"), rs.getString("acted_by"),
+                            iso(rs.getTimestamp("acted_on")));
+                });
+    }
+
     @Transactional(readOnly = true)
     public ConnectionData connection() {
         return jdbcTemplate.queryForObject(
@@ -424,8 +442,9 @@ public class CreditDecisionService {
                 }, profileId, PENDING, CommandProcessingResultType.REJECTED.getValue());
         for (final Object[] row : closed) {
             final int versionNo = (Integer) row[0];
+            final Long taskId = row[1] == null ? null : ((Number) row[1]).longValue();
             final String by = row[2] == null ? "a checker" : (String) row[2];
-            final String reason = row[1] == null ? "Returned: its approval task was deleted from the Checker Inbox"
+            final String reason = taskId == null ? "Returned: its approval task was deleted from the Checker Inbox"
                     : "Returned: rejected by " + by + " in the Checker Inbox";
             final VersionRow version = version(profileId, versionNo);
             jdbcTemplate.update("UPDATE m_credit_decision_profile_version SET status = ?, reason = ?, decided_by = ?, decided_on = ?, "
@@ -571,18 +590,69 @@ public class CreditDecisionService {
             problems.put("status", "Status must be DECIDED, HELD or AWAITING");
         }
         CreditDecisionRules.throwIfAny(problems);
+
+        final String requestHash = CreditDecisionHash.sha256(entry.getRequestJson());
+        final String replyHash = CreditDecisionHash.sha256(entry.getReplyJson());
+        boolean duplicateConflict = entry.isDuplicateConflict();
+        String workflowState = entry.getWorkflowState();
+        entry.setReplay(false);
+
+        // CGLT-883 idempotency: deduplicate identical decisionId payloads; preserve conflicting duplicates for investigation.
+        final String decisionId = entry.getDecisionId() == null || entry.getDecisionId().isBlank() ? null : entry.getDecisionId().trim();
+        if (decisionId != null) {
+            final List<Map<String, Object>> existing = jdbcTemplate.queryForList(
+                    "SELECT id, reply_hash, decision, assessment_status FROM m_credit_decision_log WHERE decision_id = ? "
+                            + "AND duplicate_conflict = FALSE ORDER BY id ASC LIMIT 1",
+                    decisionId);
+            if (!existing.isEmpty()) {
+                final Map<String, Object> first = existing.get(0);
+                final String existingHash = (String) first.get("reply_hash");
+                final String existingDecision = (String) first.get("decision");
+                final String existingAssessmentStatus = (String) first.get("assessment_status");
+                final boolean samePayload = (replyHash != null && replyHash.equals(existingHash))
+                        || (replyHash == null && existingHash == null && java.util.Objects.equals(entry.getDecision(), existingDecision)
+                                && java.util.Objects.equals(entry.getAssessmentStatus(), existingAssessmentStatus));
+                if (samePayload) {
+                    // the same reply again: nothing is recorded or acted on twice
+                    entry.setReplay(true);
+                    return ((Number) first.get("id")).longValue();
+                }
+                duplicateConflict = true;
+                entry.setDuplicateConflict(true);
+                workflowState = "BLOCKED_CONFLICT";
+            }
+        }
+
         final ConnectionData conn = connection();
         return insert(
                 "INSERT INTO m_credit_decision_log (application_ref, loan_id, customer_ref, profile_id, profile_name, version_no, mode, "
                         + "provider, status, decision, score, reason_codes, reply_ms, next_step, request_json, reply_json, created_on, "
-                        + "risk_tier, max_exposure, model_version, request_id, request_hash, reply_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        + "risk_tier, max_exposure, model_version, request_id, request_hash, reply_hash, decision_id, decision_scenario, "
+                        + "tranche_number, recommended_action, failed_rules_json, passed_rules_json, not_applicable_rules_json, "
+                        + "deferred_rules_json, failure_reasons_json, missing_fields_json, policy_version, decision_timestamp, "
+                        + "assessment_status, workflow_state, duplicate_conflict, decision_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 entry.getApplicationRef().trim(), entry.getLoanId(), entry.getCustomerRef(), entry.getProfileId(), entry.getProfileName(),
                 entry.getVersionNo(), entry.getMode(),
                 entry.getProvider() == null || entry.getProvider().isBlank() ? conn.getProvider() : entry.getProvider(), status,
                 entry.getDecision(), entry.getScore(), entry.getReasonCodes(), entry.getReplyMs(), truncateNextStep(entry.getNextStep()),
                 entry.getRequestJson(), entry.getReplyJson(), Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem()), entry.getRiskTier(),
-                entry.getMaxExposure(), entry.getModelVersion(), entry.getRequestId(), CreditDecisionHash.sha256(entry.getRequestJson()),
-                CreditDecisionHash.sha256(entry.getReplyJson()));
+                entry.getMaxExposure(), entry.getModelVersion(), entry.getRequestId(), requestHash, replyHash, decisionId,
+                entry.getDecisionScenario(), entry.getTrancheNumber(), entry.getRecommendedAction(), entry.getFailedRulesJson(),
+                entry.getPassedRulesJson(), entry.getNotApplicableRulesJson(), entry.getDeferredRulesJson(), entry.getFailureReasonsJson(),
+                entry.getMissingFieldsJson(), entry.getPolicyVersion(), entry.getDecisionTimestamp(), entry.getAssessmentStatus(),
+                workflowState, duplicateConflict, sqlDate(entry.getDecisionDate()));
+    }
+
+    /** The engine's decision date as a date, or null when it is missing or not a yyyy-MM-dd day. */
+    private static java.sql.Date sqlDate(final String day) {
+        if (day == null || day.isBlank()) {
+            return null;
+        }
+        try {
+            return java.sql.Date.valueOf(day.trim());
+        } catch (final IllegalArgumentException e) {
+            return null;
+        }
     }
 
     /** Matches m_credit_decision_log.next_step (VARCHAR(500) after CGLT-849 widen). */

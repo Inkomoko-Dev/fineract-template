@@ -33,6 +33,12 @@ public final class CreditDecisionReasonCodes {
     public static final String POLICY_HOLD = "POLICY_HOLD";
     public static final String SEND_STUCK = "SEND_STUCK";
     public static final String KILL_SWITCH = "KILL_SWITCH";
+    /** The engine gave no recommended action, or one that is not proceed, reject or full DD. Held for manual review. */
+    public static final String ENGINE_NO_RECOMMENDATION = "ENGINE_NO_RECOMMENDATION";
+    /** The engine's outcome and recommended action contradict each other. Held for manual review. */
+    public static final String ENGINE_OUTCOME_CONFLICT = "ENGINE_OUTCOME_CONFLICT";
+    /** The engine recommends full due diligence, which is always manual. */
+    public static final String ENGINE_FULL_DD = "ENGINE_FULL_DD";
     public static final String EXCEPTION_OVERRIDE_MANUAL_IC = "EXCEPTION_OVERRIDE_MANUAL_IC";
     /** Post-GO revalidation (CGLT-848 FR-03): another active loan appeared for the borrower. */
     public static final String REVALIDATION_CONCURRENT_LOANS = "REVALIDATION_CONCURRENT_LOANS";

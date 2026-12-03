@@ -107,7 +107,9 @@ public class LoanReschedulePreviewPlatformServiceImpl implements LoanRescheduleP
                 if (loanRescheduleRequestToTermVariationMapping.getLoanTermVariations().getTermType().isDueDateVariation()
                         && rescheduleFromDate != null) {
                     adjustedApplicableDate = loanRescheduleRequestToTermVariationMapping.getLoanTermVariations().fetchDateValue();
-                    loanRescheduleRequestToTermVariationMapping.getLoanTermVariations().setTermApplicableFrom(rescheduleFromDate);
+                    if (!removeLoanTermVariationsData.isEmpty()) {
+                        loanRescheduleRequestToTermVariationMapping.getLoanTermVariations().setTermApplicableFrom(rescheduleFromDate);
+                    }
                 }
                 final LoanTermVariations variation = loanRescheduleRequestToTermVariationMapping.getLoanTermVariations();
                 if (!loanRescheduleRequest.isLegacyPreserveTermExtension(variation)) {

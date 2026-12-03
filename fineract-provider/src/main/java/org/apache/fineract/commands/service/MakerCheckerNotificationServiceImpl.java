@@ -18,6 +18,13 @@
  */
 package org.apache.fineract.commands.service;
 
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import javax.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.commands.domain.CommandProcessingResultType;
 import org.apache.fineract.commands.domain.CommandSource;
@@ -26,6 +33,9 @@ import org.apache.fineract.infrastructure.core.domain.EmailDetail;
 import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant;
 import org.apache.fineract.infrastructure.core.service.PlatformEmailService;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
+import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.apache.fineract.notification.service.NotificationWritePlatformService;
+import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionMakerChecker;
 import org.apache.fineract.useradministration.domain.AppUser;
 import org.apache.fineract.useradministration.domain.AppUserRepository;
 import org.apache.fineract.useradministration.domain.Role;
@@ -33,14 +43,6 @@ import org.apache.fineract.useradministration.domain.RoleRepository;
 import org.jetbrains.annotations.NotNull;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
-
-import javax.annotation.PreDestroy;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 
 @Service
 @Slf4j
@@ -51,17 +53,23 @@ public class MakerCheckerNotificationServiceImpl implements MakerCheckerNotifica
     private final PlatformEmailService emailService;
     private final ExecutorService executor;
     private final ConfigurationDomainService configurationDomainService;
+    private final NotificationWritePlatformService notificationWritePlatformService;
+    private final PlatformSecurityContext context;
 
 
     @Value("${mifos.system.base-url}")
     private String baseUrl;
 
 
-    public MakerCheckerNotificationServiceImpl(AppUserRepository appUserRepository, RoleRepository roleRepository, PlatformEmailService emailService, ConfigurationDomainService configurationDomainService) {
+    public MakerCheckerNotificationServiceImpl(AppUserRepository appUserRepository, RoleRepository roleRepository,
+            PlatformEmailService emailService, ConfigurationDomainService configurationDomainService,
+            NotificationWritePlatformService notificationWritePlatformService, PlatformSecurityContext context) {
         this.appUserRepository = appUserRepository;
         this.roleRepository = roleRepository;
         this.emailService = emailService;
         this.configurationDomainService = configurationDomainService;
+        this.notificationWritePlatformService = notificationWritePlatformService;
+        this.context = context;
         this.executor = Executors.newFixedThreadPool(5);
     }
 
@@ -76,6 +84,9 @@ public class MakerCheckerNotificationServiceImpl implements MakerCheckerNotifica
 
     @Override
     public void notifyMaker(CommandSource commandSource, CommandProcessingResultType processingResult, String note) {
+        // CGLT-846 R3-40: credit-decision inbox decisions must appear in the maker's in-app notifications
+        // (email below stays optional behind the maker-checker notification flag).
+        notifyCreditDecisionMakerInApp(commandSource, processingResult, note);
         if (this.configurationDomainService.isMakerCheckerNotificationEnabled()) {
 
             FineractPlatformTenant tenant = ThreadLocalContextUtil.getTenant(); // capture current tenant
@@ -89,6 +100,31 @@ public class MakerCheckerNotificationServiceImpl implements MakerCheckerNotifica
                     log.error("Failed to send email to maker", e);
                 }
             });
+        }
+    }
+
+    private void notifyCreditDecisionMakerInApp(CommandSource commandSource, CommandProcessingResultType processingResult, String note) {
+        if (commandSource == null || commandSource.getEntityName() == null
+                || !"CREDITDECISION".equalsIgnoreCase(commandSource.getEntityName())) {
+            return;
+        }
+        final AppUser maker = commandSource.getMaker();
+        // approveEntry notifies before markAsChecked, so checker may still be null — use the signed-in actor
+        final AppUser checker = commandSource.getChecker() != null ? commandSource.getChecker() : context.authenticatedUser();
+        if (maker == null || checker == null || maker.getId().equals(checker.getId())) {
+            return;
+        }
+        final boolean approved = processingResult == CommandProcessingResultType.PROCESSED;
+        final String action = approved ? "POLICY_APPROVED" : "POLICY_REJECTED";
+        final String message = approved
+                ? "Credit decision policy change was approved in the Checker Inbox."
+                : "Credit decision policy change was sent back from the Checker Inbox"
+                        + (note == null || note.isBlank() ? "." : ": " + note);
+        try {
+            notificationWritePlatformService.notify(maker.getId(), CreditDecisionMakerChecker.OBJECT_TYPE,
+                    commandSource.resourceId(), action, checker.getId(), message, true);
+        } catch (final RuntimeException e) {
+            log.warn("Could not write in-app credit-decision maker notification: {}", e.getMessage());
         }
     }
 

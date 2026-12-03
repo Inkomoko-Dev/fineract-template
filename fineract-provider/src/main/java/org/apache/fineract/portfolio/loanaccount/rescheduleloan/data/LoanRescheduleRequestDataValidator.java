@@ -239,7 +239,7 @@ public class LoanRescheduleRequestDataValidator {
 
                 if (endInstallment == null) {
                     dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.endDateParamName)
-                            .failWithCode("repayment.schedule.installment.does.not.exist", "Repayment schedule installment does not exist");
+                            .failWithCode("repayment.schedule.installment.does.not.exist", "Select a reschedule date on or before the last installment");
                 }
             }
 
@@ -250,8 +250,15 @@ public class LoanRescheduleRequestDataValidator {
         final LocalDate adjustedDueDate = this.fromJsonHelper.extractLocalDateNamed(RescheduleLoansApiConstants.adjustedDueDateParamName,
                 jsonElement);
 
-        if (adjustedDueDate != null && rescheduleFromDate != null && adjustedDueDate.isBefore(rescheduleFromDate)) {
-            dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.rescheduleFromDateParamName).failWithCode(
+        if (adjustedDueDate != null && loan.getDisbursementDate() != null
+                && !adjustedDueDate.isAfter(loan.getDisbursementDate())) {
+            dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.adjustedDueDateParamName)
+                    .failWithCode("adjustedDueDate.not.after.disbursement", "Adjusted due date must be after disbursement");
+        }
+        if (adjustedDueDate != null && rescheduleFromDate != null && adjustedDueDate.isBefore(rescheduleFromDate)
+                && RescheduleFromInstallmentResolver.resolveInstallmentNumber(loan.getRepaymentScheduleInstallments(), rescheduleFromDate)
+                        .filter(number -> number == 1).isEmpty()) {
+            dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.adjustedDueDateParamName).failWithCode(
                     "adjustedDueDate.before.rescheduleFromDate", "Adjusted due date cannot be before the reschedule from date");
         }
 
@@ -269,7 +276,8 @@ public class LoanRescheduleRequestDataValidator {
                         jsonElement)
                 && !hasRepaymentEvery
                 && !hasRepaymentFrequencyType) {
-            dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.graceOnPrincipalParamName).notNull();
+            dataValidatorBuilder.reset().failWithCodeNoParameterAddedToErrorCode(
+                    "loan.reschedule.no.change.selected", "Select at least one reschedule change");
         }
         if (rescheduleFromDate != null && loan.getDisbursementDate() != null
                 && rescheduleFromDate.isBefore(loan.getDisbursementDate())) {
@@ -291,7 +299,7 @@ public class LoanRescheduleRequestDataValidator {
                 if (resolvedInstallmentNumber.isEmpty()) {
                     dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.rescheduleFromDateParamName)
                             .failWithCode("repayment.schedule.installment.does.not.exist",
-                                    "Repayment schedule installment does not exist");
+                                    "Select a reschedule date on or before the last installment");
                 } else {
                     final LoanRepaymentScheduleInstallment resolvedInstallment = loan
                             .fetchRepaymentScheduleInstallment(resolvedInstallmentNumber.get());
@@ -415,9 +423,11 @@ public class LoanRescheduleRequestDataValidator {
             }
         }
 
-        if (chargeHandlingObject == null) {
-            dataValidatorBuilder.failWithCodeNoParameterAddedToErrorCode(
-                    "not.allowed.due.to.overdue.charges.must.choose.option");
+        if (chargeHandlingObject == null || chargeHandlingObject.isJsonNull()) {
+            if (hasOverdueCharges) {
+                dataValidatorBuilder.failWithCodeNoParameterAddedToErrorCode(
+                        "not.allowed.due.to.overdue.charges.must.choose.option");
+            }
             return;
         }
 
@@ -503,7 +513,7 @@ public class LoanRescheduleRequestDataValidator {
                     if (resolvedInstallmentNumber.isEmpty()) {
                         dataValidatorBuilder.reset().failWithCodeNoParameterAddedToErrorCode(
                                 "repayment.schedule.installment.does.not.exist",
-                                "Repayment schedule installment does not exist");
+                                "Select a reschedule date on or before the last installment");
                     } else {
                         final LoanRepaymentScheduleInstallment resolvedInstallment = loan
                                 .fetchRepaymentScheduleInstallment(resolvedInstallmentNumber.get());

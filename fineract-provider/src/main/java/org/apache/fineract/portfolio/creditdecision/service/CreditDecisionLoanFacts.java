@@ -103,6 +103,7 @@ public class CreditDecisionLoanFacts {
         private Map<String, Object> loan;
         private Delinquency delinquency;
         private Map<String, Object> bureauSummary;
+        private List<Map<String, Object>> bureauAccounts;
         private Long headerId;
         private boolean headerLoaded;
         /** A report exists but none of the candidates is fresh enough. */
@@ -160,6 +161,12 @@ public class CreditDecisionLoanFacts {
                     return bureauEnquiryReference();
                 case "bfraud":
                     return bureauNumber("fc_all_sectors", true);
+                case "bmaxLate":
+                    return bureauMaxLatePayoffDays();
+                case "bextOut":
+                    return bureauExternalSum("balance_amount");
+                case "bextMth":
+                    return bureauExternalSum("scheduled_payment_amount");
                 case "resid":
                     return countryOfResidence();
                 case "bizMonths":
@@ -451,6 +458,95 @@ public class CreditDecisionLoanFacts {
             final List<String> rows = jdbc.queryForList("SELECT request_no FROM m_transunion_crb_header WHERE id = ?", String.class,
                     header());
             return rows.isEmpty() || rows.get(0) == null || rows.get(0).isBlank() ? null : rows.get(0).trim();
+        }
+
+        private List<Map<String, Object>> bureauAccounts() {
+            if (header() == null) {
+                return List.of();
+            }
+            if (bureauAccounts == null) {
+                bureauAccounts = jdbc.queryForList(
+                        "SELECT worst_arrear, arrear_days, balance_amount, scheduled_payment_amount, is_my_account "
+                                + "FROM m_transunion_crb_account WHERE header_id = ?",
+                        header());
+            }
+            return bureauAccounts;
+        }
+
+        private Object bureauMaxLatePayoffDays() {
+            final List<Map<String, Object>> accounts = bureauAccounts();
+            if (accounts.isEmpty()) {
+                return null;
+            }
+            Integer max = null;
+            for (final Map<String, Object> row : accounts) {
+                Integer days = parseWholeNumber(row.get("worst_arrear"));
+                if (days == null) {
+                    days = parseWholeNumber(row.get("arrear_days"));
+                }
+                if (days != null && (max == null || days > max)) {
+                    max = days;
+                }
+            }
+            return max;
+        }
+
+        private Object bureauExternalSum(final String column) {
+            final List<Map<String, Object>> accounts = bureauAccounts();
+            if (accounts.isEmpty()) {
+                return null;
+            }
+            BigDecimal sum = null;
+            for (final Map<String, Object> row : accounts) {
+                if (isMyAccount(row.get("is_my_account"))) {
+                    continue;
+                }
+                final BigDecimal value = parseDecimal(row.get(column));
+                if (value != null) {
+                    sum = sum == null ? value : sum.add(value);
+                }
+            }
+            return sum == null ? null : sum.stripTrailingZeros().toPlainString();
+        }
+
+        private static boolean isMyAccount(final Object raw) {
+            if (raw == null) {
+                return false;
+            }
+            if (raw instanceof Boolean) {
+                return (Boolean) raw;
+            }
+            if (raw instanceof Number) {
+                return ((Number) raw).intValue() != 0;
+            }
+            final String s = raw.toString().trim();
+            return "true".equalsIgnoreCase(s) || "1".equals(s) || "yes".equalsIgnoreCase(s);
+        }
+
+        private static Integer parseWholeNumber(final Object raw) {
+            final BigDecimal d = parseDecimal(raw);
+            return d == null ? null : d.intValue();
+        }
+
+        private static BigDecimal parseDecimal(final Object raw) {
+            if (raw == null) {
+                return null;
+            }
+            if (raw instanceof BigDecimal) {
+                return (BigDecimal) raw;
+            }
+            if (raw instanceof Number) {
+                return BigDecimal.valueOf(((Number) raw).doubleValue());
+            }
+            final String s = raw.toString().trim().replace(",", "");
+            if (s.isEmpty()) {
+                return null;
+            }
+            try {
+                return new BigDecimal(s);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
         }
 
         // ---------------------------------------------------------------- due diligence
