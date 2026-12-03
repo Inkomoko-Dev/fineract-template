@@ -547,12 +547,12 @@ class CreditDecisionLoanServiceDbTest {
         final LogPageData page = logs.page(new LogFilter());
         assertEquals(1, page.getTotal());
         assertEquals(mine, page.getContent().get(0).getLoanId());
-        assertEquals(1, logs.forExport(new LogFilter()).size());
-        assertThrows(CreditDecisionLogNotFoundException.class, () -> logs.entry(theirsLog));
+        assertEquals(1, logs.forExport(new LogFilter(), false).size());
+        assertThrows(CreditDecisionLogNotFoundException.class, () -> logs.entry(theirsLog, false));
 
         when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".")));
         assertEquals(2, logs.page(new LogFilter()).getTotal());
-        assertEquals(theirs, logs.entry(theirsLog).getLoanId());
+        assertEquals(theirs, logs.entry(theirsLog, false).getLoanId());
     }
 
     /** Puts the client of this application in the office with this hierarchy. */
@@ -560,6 +560,7 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.update("INSERT INTO m_office (hierarchy) VALUES (?)", hierarchy);
         final long office = jdbc.queryForObject("SELECT MAX(id) FROM m_office", Long.class);
         jdbc.update("UPDATE m_client SET office_id = ? WHERE id = (SELECT client_id FROM m_loan WHERE id = ?)", office, loanId);
+    }
 
     // ---------------------------------------------------------- engine contract and handoff (CGLT-883 review)
 
