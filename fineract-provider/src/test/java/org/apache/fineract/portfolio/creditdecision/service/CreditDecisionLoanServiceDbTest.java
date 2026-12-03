@@ -119,6 +119,7 @@ class CreditDecisionLoanServiceDbTest {
     private CreditDecisionLoanService service;
     private CreditDecisionLoanFacts facts;
     private CreditDecisionKillSwitch killSwitch;
+    private CreditDecisionAutoStart autoStart;
     private ScriptedEngine engine;
     private List<Object> published;
     private PlatformSecurityContext context;
@@ -207,6 +208,7 @@ class CreditDecisionLoanServiceDbTest {
         new Liquibase("CGLT-849_exception_override.xml", files, database).update("");
         new Liquibase("CGLT-849_log_next_step_widen.xml", files, database).update("");
         new Liquibase("CGLT-883_decision_log_contract.xml", files, database).update("");
+        new Liquibase("CGLT-877_auto_start_outbox.xml", files, database).update("");
         new Liquibase("CGLT-884_assessment_snapshot.xml", files, database).update("");
 
         context = mock(PlatformSecurityContext.class);
@@ -220,6 +222,7 @@ class CreditDecisionLoanServiceDbTest {
         killSwitch = new CreditDecisionKillSwitch(jdbc, context, profiles);
         service = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
                 CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch);
+        autoStart = new CreditDecisionAutoStart(service, jdbc);
     }
 
     @AfterEach
@@ -1144,6 +1147,70 @@ class CreditDecisionLoanServiceDbTest {
         service.autoStart(second);
         assertEquals(CreditDecisionLoanData.NOT_SENT, service.status(second).getRequestStatus());
         assertTrue(service.status(second).isRequired());
+    }
+
+    @Test
+    void aPendingAutoStartOutboxRowIsDrainedAndMarkedDone() {
+        // CGLT-877: enqueue survives until drain/process — simulating a restart that lost the in-memory worker
+        profile("LIVE", "amount", "term", "currency");
+        connectEngine();
+        extendedLifecycle(true);
+        final long loanId = applicant("A-OUTBOX");
+        stage(loanId, 1000);
+        engine.script.add(reply("{\"recommendation\":\"IC_REVIEW_REQUIRED\",\"score\":640}"));
+
+        autoStart.enqueue(loanId);
+        assertEquals(CreditDecisionAutoStart.PENDING,
+                jdbc.queryForObject("SELECT status FROM m_credit_decision_auto_start WHERE loan_id = ?", String.class, loanId));
+
+        assertEquals(1, autoStart.drainPending());
+        assertEquals(CreditDecisionLoanData.DECIDED, service.status(loanId).getRequestStatus());
+        assertEquals(CreditDecisionAutoStart.DONE,
+                jdbc.queryForObject("SELECT status FROM m_credit_decision_auto_start WHERE loan_id = ?", String.class, loanId));
+        assertEquals(1, engine.bodies.size());
+
+        // draining again does not re-send
+        assertEquals(0, autoStart.drainPending());
+        assertEquals(1, engine.bodies.size());
+    }
+
+    @Test
+    void aHeldApplicationIsReevaluatedAutomaticallyOnceMissingBureauDataArrives() {
+        // CGLT-877: HELD for missing bureau → officer pulls CRB → scheduleIfHeld re-sends without REEVALUATE
+        profile("LIVE", "amount", "bscore");
+        connectEngine();
+        extendedLifecycle(true);
+        final long loanId = applicant("A-HELD-REEVAL");
+        stage(loanId, 1000);
+        service.setRequired(loanId, true);
+        service.verify(loanId, null);
+
+        assertThrows(GeneralPlatformDomainRuleException.class, () -> service.send(loanId));
+        assertTrue(service.isHeldForMissingData(loanId));
+        assertEquals(CreditDecisionLoanData.NOT_SENT, service.status(loanId).getRequestStatus());
+
+        // not held → scheduleIfHeld must not enqueue
+        final long ready = applicant("A-READY");
+        stage(ready, 1000);
+        bureau(ready, "700", 0);
+        service.setRequired(ready, true);
+        service.verify(ready, null);
+        service.send(ready);
+        assertFalse(service.isHeldForMissingData(ready));
+        autoStart.scheduleIfHeld(ready);
+        assertEquals(0, jdbc.queryForList("SELECT loan_id FROM m_credit_decision_auto_start WHERE loan_id = ?", ready).size());
+
+        // missing data arrives; gate still open, then durable outbox path (enqueue + drain) re-sends
+        bureau(loanId, "688", 0);
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":688}"));
+        assertTrue(service.isHeldForMissingData(loanId));
+        autoStart.enqueue(loanId);
+        assertEquals(1, autoStart.drainPending());
+        assertEquals(CreditDecisionLoanData.DECIDED, service.status(loanId).getRequestStatus());
+        assertEquals("AUTO_APPROVE", service.status(loanId).getDecision());
+        assertFalse(service.isHeldForMissingData(loanId));
+        assertEquals(CreditDecisionAutoStart.DONE,
+                jdbc.queryForObject("SELECT status FROM m_credit_decision_auto_start WHERE loan_id = ?", String.class, loanId));
     }
 
     // ---------------------------------------------------------------- loan stages
