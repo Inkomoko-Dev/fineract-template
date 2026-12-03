@@ -161,8 +161,10 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.execute("CREATE TABLE m_loan (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), client_id BIGINT, "
                 + "group_id BIGINT, product_id BIGINT, loan_status_id INT, loan_decision_state INT NULL, currency_code VARCHAR(3), "
                 + "principal_amount DECIMAL(19,6), principal_amount_proposed DECIMAL(19,6), disbursedon_date DATE, submittedon_date DATE, "
-                + "approved_principal DECIMAL(19,6) NULL, term_frequency INT, term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, "
-                + "writtenoffon_date DATE, expected_maturedon_date DATE NULL, closedon_date DATE NULL, description VARCHAR(500) NULL)");
+                + "approved_principal DECIMAL(19,6) NULL, fixed_emi_amount DECIMAL(19,6) NULL, "
+                + "term_frequency INT, term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, writtenoffon_date DATE, "
+                + "loan_counter INT NULL, generic_loan_counter INT NULL, office_id BIGINT NULL, "
+                + "expected_maturedon_date DATE NULL, closedon_date DATE NULL, description VARCHAR(500) NULL)");
         jdbc.execute("CREATE TABLE m_image (id BIGINT AUTO_INCREMENT PRIMARY KEY, location VARCHAR(500), storage_type_enum INT NULL)");
         jdbc.execute("CREATE TABLE m_client_identifier (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, document_type_id BIGINT, "
                 + "document_key VARCHAR(100), status INT, active INT NULL, description VARCHAR(1000) NULL)");
@@ -171,6 +173,9 @@ class CreditDecisionLoanServiceDbTest {
                 + "document_type_cv_id BIGINT NULL)");
         jdbc.execute("CREATE TABLE m_business_owners (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, ownership DECIMAL(5,2), "
                 + "image_id BIGINT NULL, is_active TINYINT(1) DEFAULT 1)");
+        jdbc.execute("CREATE TABLE m_client_other_info (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, strata_cv_id INT)");
+        jdbc.execute("CREATE TABLE m_loan_disbursement_detail (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, "
+                + "expected_disbursement_date DATE NULL, actual_disbursement_date DATE NULL, principal DECIMAL(19,6) NULL)");
         jdbc.execute("CREATE TABLE m_loan_repayment_schedule (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, duedate DATE, "
                 + "obligations_met_on_date DATE, completed_derived TINYINT(1))");
         jdbc.execute("CREATE TABLE m_loan_arrears_aging (loan_id BIGINT PRIMARY KEY, total_overdue_derived DECIMAL(19,6))");
@@ -199,7 +204,7 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.execute("CREATE TABLE m_appuser_role (appuser_id BIGINT, role_id BIGINT)");
         jdbc.execute("CREATE TABLE m_loan_decision (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, "
                 + "is_due_diligence_signed TINYINT(1), is_reject_due_diligence TINYINT(1), due_diligence_recommended_amount DECIMAL(19,6), "
-                + "due_diligence_term_frequency INT, due_diligence_term_period_frequency_type INT)");
+                + "due_diligence_term_frequency INT, due_diligence_term_period_frequency_type INT, is_idea_client TINYINT(1) NULL)");
         jdbc.update("INSERT INTO m_role (name) VALUES ('Super user')");
         // the head office: every client in these tests sits in it unless a test moves it
         jdbc.update("INSERT INTO m_office (hierarchy) VALUES ('.')");
@@ -732,8 +737,14 @@ class CreditDecisionLoanServiceDbTest {
 
         assertEquals(1, engine.bodies.size());
         final String body = engine.bodies.get(0);
+        assertTrue(body.contains("\"loanId\":" + loanId), body);
+        assertTrue(body.contains("\"clientId\":"), body);
         assertTrue(body.contains("\"applicationId\":\"A-1\""), body);
         assertTrue(body.contains("\"customerId\":\"C-A-1\""), body);
+        assertTrue(body.contains("\"countryCode\":\"KE\""), body);
+        assertTrue(body.contains("\"entityId\":7"), body);
+        assertTrue(body.contains("\"loanProductId\":" + product), body);
+        assertTrue(body.contains("\"loanProductName\":\"Business loan - individual\""), body);
         assertTrue(body.contains("\"profile\":\"Business loans v1\""), body);
         assertTrue(body.contains("\"requestedAmount\":40000"), body);
         assertTrue(body.contains("\"termMonths\":12"), body);
@@ -1453,8 +1464,12 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.update("INSERT INTO m_business_detail (client_id, business_creation_date) VALUES (?, '2025-11-09'), (?, '2024-05-20')", clientId,
                 clientId);
         jdbc.update("INSERT INTO m_loan_decision (loan_id, is_due_diligence_signed, is_reject_due_diligence, "
-                + "due_diligence_recommended_amount, due_diligence_term_frequency, due_diligence_term_period_frequency_type) "
-                + "VALUES (?, 1, 0, 35000, 10, 2)", current);
+                + "due_diligence_recommended_amount, due_diligence_term_frequency, due_diligence_term_period_frequency_type, "
+                + "is_idea_client) VALUES (?, 1, 0, 35000, 10, 2, 0)", current);
+        jdbc.update("INSERT INTO m_code_value (code_value) VALUES ('Host')");
+        final long host = jdbc.queryForObject("SELECT id FROM m_code_value WHERE code_value = 'Host'", Long.class);
+        jdbc.update("INSERT INTO m_client_other_info (client_id, strata_cv_id) VALUES (?, ?)", clientId, host);
+        jdbc.update("UPDATE m_loan SET loan_counter = 2, approved_principal = 38000, fixed_emi_amount = 3500 WHERE id = ?", current);
 
         final List<String> every = new ArrayList<>(CreditDecisionCatalogue.items().keySet());
         final Map<String, Object> values = facts.resolve(current, every, TODAY);
@@ -1463,6 +1478,13 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(12L, values.get("term"));
         assertEquals("KES", values.get("currency"));
         assertEquals("Stock purchase", values.get("purpose"));
+        assertEquals("Host", values.get("custCat"));
+        assertEquals("Running", values.get("bizStage"));
+        assertEquals(2, values.get("loanCycle"));
+        assertEquals(1L, values.get("doneCycles"));
+        assertFalse(values.containsKey("tranche"), "no disbursement rows means trancheNumber is omitted, not invented as 1");
+        assertEquals(0, new BigDecimal("38000").compareTo((BigDecimal) values.get("selLimit")));
+        assertEquals(0, new BigDecimal("3500").compareTo((BigDecimal) values.get("monthlyRepay")));
         assertEquals(36, values.get("age"));
         assertEquals(24L, values.get("tenure"));
         assertEquals("Retail", values.get("sector"));
@@ -1558,6 +1580,42 @@ class CreditDecisionLoanServiceDbTest {
         for (final String missing : List.of("idType", "idNo", "idFront", "idBack", "face", "bizDesc", "bizPhoto", "ownerPhoto")) {
             assertFalse(values.containsKey(missing), missing + " should be omitted when CBS has no source");
         }
+    }
+
+    @Test
+    void applicationRuleSelectionFieldsFollowCbsSourcesAndDoNotInventImsValues() {
+        assertEquals("applicationChannel", CreditDecisionCatalogue.find("channel").getDefaultField());
+        assertEquals("customerCategory", CreditDecisionCatalogue.find("custCat").getDefaultField());
+        assertEquals("businessStage", CreditDecisionCatalogue.find("bizStage").getDefaultField());
+        assertEquals("loanCycle", CreditDecisionCatalogue.find("loanCycle").getDefaultField());
+        assertEquals("completedLoanCycles", CreditDecisionCatalogue.find("doneCycles").getDefaultField());
+        assertEquals("trancheNumber", CreditDecisionCatalogue.find("tranche").getDefaultField());
+        assertEquals("selectedLoanLimit", CreditDecisionCatalogue.find("selLimit").getDefaultField());
+        assertEquals("monthlyRepaymentAmount", CreditDecisionCatalogue.find("monthlyRepay").getDefaultField());
+
+        final long loanId = applicant("A-APP");
+        final Long clientId = jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, loanId);
+        jdbc.update("INSERT INTO m_code_value (code_value) VALUES ('Refugee')");
+        final long refugee = jdbc.queryForObject("SELECT id FROM m_code_value WHERE code_value = 'Refugee'", Long.class);
+        jdbc.update("INSERT INTO m_client_other_info (client_id, strata_cv_id) VALUES (?, ?)", clientId, refugee);
+        jdbc.update("INSERT INTO m_loan_decision (loan_id, is_idea_client) VALUES (?, 1)", loanId);
+        jdbc.update("UPDATE m_loan SET loan_counter = 3, generic_loan_counter = 9, approved_principal = 25000, "
+                + "fixed_emi_amount = 2100.50 WHERE id = ?", loanId);
+        jdbc.update("INSERT INTO m_loan_disbursement_detail (loan_id, expected_disbursement_date, actual_disbursement_date, principal) "
+                + "VALUES (?, '2026-01-01', '2026-01-02', 10000), (?, '2026-06-01', NULL, 15000)", loanId, loanId);
+        loan("A-APP-OLD", clientId, product, 600, "10000");
+
+        final Map<String, Object> values = facts.resolve(loanId,
+                List.of("custCat", "bizStage", "loanCycle", "doneCycles", "tranche", "selLimit", "monthlyRepay", "channel"), TODAY);
+
+        assertEquals("Refugee", values.get("custCat"));
+        assertEquals("Idea", values.get("bizStage"));
+        assertEquals(3, values.get("loanCycle"));
+        assertEquals(1L, values.get("doneCycles"));
+        assertEquals(2, values.get("tranche"));
+        assertEquals(0, new BigDecimal("25000").compareTo((BigDecimal) values.get("selLimit")));
+        assertEquals(0, new BigDecimal("2100.5").compareTo((BigDecimal) values.get("monthlyRepay")));
+        assertFalse(values.containsKey("channel"), "application channel stays missing until an IMS/CBS source exists");
     }
 
     @Test
