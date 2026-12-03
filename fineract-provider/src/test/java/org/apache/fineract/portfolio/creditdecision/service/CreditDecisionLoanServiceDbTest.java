@@ -155,12 +155,12 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.execute("CREATE TABLE m_group (id BIGINT AUTO_INCREMENT PRIMARY KEY, office_id BIGINT)");
         jdbc.execute("CREATE TABLE m_client (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), office_id BIGINT, "
                 + "date_of_birth DATE, submittedon_date DATE, activation_date DATE, client_classification_cv_id BIGINT, "
-                + "image_id BIGINT NULL");
+                + "image_id BIGINT NULL)");
         jdbc.execute("CREATE TABLE m_loan (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), client_id BIGINT, "
                 + "group_id BIGINT, product_id BIGINT, loan_status_id INT, loan_decision_state INT NULL, currency_code VARCHAR(3), "
                 + "principal_amount DECIMAL(19,6), principal_amount_proposed DECIMAL(19,6), disbursedon_date DATE, submittedon_date DATE, "
                 + "term_frequency INT, term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, writtenoffon_date DATE, "
-                + "description VARCHAR(500) NULL");
+                + "description VARCHAR(500) NULL)");
         jdbc.execute("CREATE TABLE m_image (id BIGINT AUTO_INCREMENT PRIMARY KEY, location VARCHAR(500), storage_type_enum INT NULL)");
         jdbc.execute("CREATE TABLE m_client_identifier (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, document_type_id BIGINT, "
                 + "document_key VARCHAR(100), status INT, active INT NULL, description VARCHAR(1000) NULL)");
@@ -168,7 +168,7 @@ class CreditDecisionLoanServiceDbTest {
                 + "name VARCHAR(250), file_name VARCHAR(250), location VARCHAR(500), is_kiva_profile_image TINYINT(1) NULL, "
                 + "document_type_cv_id BIGINT NULL)");
         jdbc.execute("CREATE TABLE m_business_owners (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, ownership DECIMAL(5,2), "
-                + "image_id BIGINT NULL");
+                + "image_id BIGINT NULL)");
         jdbc.execute("CREATE TABLE m_loan_repayment_schedule (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, duedate DATE, "
                 + "obligations_met_on_date DATE, completed_derived TINYINT(1))");
         jdbc.execute("CREATE TABLE m_loan_arrears_aging (loan_id BIGINT PRIMARY KEY, total_overdue_derived DECIMAL(19,6))");
