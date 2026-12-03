@@ -277,7 +277,7 @@ public class CreditDecisionApiResource {
     @Operation(summary = "Whether a loan application needs an automated credit decision, its verification and the engine outcome")
     public String loanDecision(@PathParam("loanId") final Long loanId) {
         context.authenticatedUser().validateHasReadPermission(LOAN_RESOURCE);
-        return toApiJsonSerializer.serialize(loanService.status(loanId));
+        return toApiJsonSerializer.serialize(loanService.read(loanId));
     }
 
     @GET
@@ -342,17 +342,19 @@ public class CreditDecisionApiResource {
     @Path("exceptions/overrides/{overrideId}")
     @Consumes({ MediaType.APPLICATION_JSON })
     @Produces({ MediaType.APPLICATION_JSON })
-    @Operation(summary = "command=approve or cancel a pending exception override")
+    @Operation(summary = "command=approve, reject or cancel a pending exception override")
     public String decideExceptionOverride(@PathParam("overrideId") final Long overrideId,
             @QueryParam("command") @DefaultValue("") final String command, final String body) {
         switch (command) {
             case "approve":
                 context.authenticatedUser().validateHasPermissionTo("APPROVE_CREDITDECISIONEXCEPTIONOVERRIDE");
                 return toApiJsonSerializer.serialize(exceptionOverride.approve(overrideId, parse(body, DecideBody.class)));
+            case "reject":
+                return toApiJsonSerializer.serialize(exceptionOverride.reject(overrideId, parse(body, DecideBody.class)));
             case "cancel":
                 return toApiJsonSerializer.serialize(exceptionOverride.cancel(overrideId, parse(body, DecideBody.class)));
             default:
-                throw new UnrecognizedQueryParamException("command", command, "approve", "cancel");
+                throw new UnrecognizedQueryParamException("command", command, "approve", "reject", "cancel");
         }
     }
 
@@ -401,6 +403,7 @@ public class CreditDecisionApiResource {
     @Operation(summary = "Say whether a loan application needs an automated credit decision")
     public String flagLoan(@PathParam("loanId") final Long loanId, final String body) {
         context.authenticatedUser().validateHasPermissionTo("UPDATE_CREDITDECISIONLOAN");
+        loanService.assertAccess(loanId);
         return toApiJsonSerializer.serialize(loanService.setRequired(loanId, parse(body, FlagRequest.class).isRequired()));
     }
 
@@ -411,6 +414,8 @@ public class CreditDecisionApiResource {
     @Operation(summary = "command=verify or unverify the application details, or send the request to the decision engine")
     public String loanCommand(@PathParam("loanId") final Long loanId, @QueryParam("command") @DefaultValue("") final String command,
             final String body) {
+        // a command changes the decision, so it is refused for an application outside the user's offices
+        loanService.assertAccess(loanId);
         switch (command) {
             case "verify":
                 context.authenticatedUser().validateHasPermissionTo("VERIFY_CREDITDECISIONLOAN");
@@ -433,6 +438,15 @@ public class CreditDecisionApiResource {
     public String connection() {
         read();
         return toApiJsonSerializer.serialize(service.connection());
+    }
+
+    @GET
+    @Path("connection/history")
+    @Produces({ MediaType.APPLICATION_JSON })
+    @Operation(summary = "Connection setting changes: who changed what, when, with before and after values, newest first")
+    public String connectionHistory() {
+        read();
+        return toApiJsonSerializer.serialize(service.connectionHistory());
     }
 
     @PUT

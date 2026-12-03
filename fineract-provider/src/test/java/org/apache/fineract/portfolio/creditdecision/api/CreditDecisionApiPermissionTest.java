@@ -70,7 +70,8 @@ class CreditDecisionApiPermissionTest {
         service = mock(CreditDecisionService.class);
         workflow = mock(CreditDecisionPolicyWorkflow.class);
         api = new CreditDecisionApiResource(context, service, workflow, mock(CreditDecisionLogReader.class),
-                mock(CreditDecisionLogExcelExporter.class), mock(CreditDecisionLoanService.class), mock(CreditDecisionDelegatedAuthority.class), mock(CreditDecisionKillSwitch.class),
+                mock(CreditDecisionLogExcelExporter.class), mock(CreditDecisionLoanService.class),
+                mock(CreditDecisionDelegatedAuthority.class), mock(CreditDecisionKillSwitch.class),
                 mock(CreditDecisionExceptionOverride.class), mock(CreditDecisionMetrics.class),
                 mock(DefaultToApiJsonSerializer.class), new FromJsonHelper());
     }
