@@ -48,6 +48,7 @@ import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRu
 import org.apache.fineract.infrastructure.security.exception.NoAuthorizationException;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
 import org.apache.fineract.organisation.office.domain.OfficeAccessScope;
+import org.apache.fineract.portfolio.client.domain.ClientIdentifierStatus;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionCatalogue;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.CreateProfileRequest;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogFilter;
@@ -1426,9 +1427,12 @@ class CreditDecisionLoanServiceDbTest {
 
         jdbc.update("INSERT INTO m_image (location) VALUES ('clients/face.jpg'), ('owners/owner.jpg')");
         jdbc.update("UPDATE m_client SET image_id = 1 WHERE id = ?", clientId);
-        // active = 200 matches ClientIdentifierStatus.ACTIVE (not 1); a newer inactive row must not win
+        // Prefer ClientIdentifierStatus.ACTIVE on active; a newer inactive row must not win
+        final int active = ClientIdentifierStatus.ACTIVE.getValue();
+        final int inactive = ClientIdentifierStatus.INACTIVE.getValue();
         jdbc.update("INSERT INTO m_client_identifier (client_id, document_type_id, document_key, status, active) VALUES "
-                + "(?, ?, '12345678', 200, 200), (?, ?, '99999999', 100, NULL)", clientId, nationalId, clientId, nationalId);
+                + "(?, ?, '12345678', ?, ?), (?, ?, '99999999', ?, NULL)", clientId, nationalId, active, active, clientId, nationalId,
+                inactive);
         final long identifierId = jdbc.queryForObject(
                 "SELECT id FROM m_client_identifier WHERE client_id = ? AND document_key = '12345678'", Long.class, clientId);
         jdbc.update("INSERT INTO m_document (parent_entity_type, parent_entity_id, name, file_name, location, document_type_cv_id) "

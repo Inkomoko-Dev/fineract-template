@@ -54,7 +54,7 @@ public final class CreditDecisionCatalogue {
         groups.add(group("Applicant", "CBS client record", item("age", "applicantAge", "Age", "In completed years", MISSING_NULL),
                 item("tenure", "customerTenureMonths", "Months as a customer", "Since the client was first registered", MISSING_NULL),
                 item("sector", "businessSector", "Business sector", "Main activity of the business", MISSING_NULL),
-                item("kyc", "kycStatus", "KYC status", "Verified, pending or rejected — not held in CBS yet", MISSING_BLOCK),
+                item("kyc", "kycStatus", "KYC status", "Verified, pending or rejected; not held in CBS yet", MISSING_BLOCK),
                 item("resid", "countryOfResidence", "Country of residence", "Country on the client's active address", MISSING_NULL),
                 item("bizMonths", "monthsInBusiness", "Months in business", "Since the business was started", MISSING_NULL)));
         // CGLT-879: identity (KYC) and business (KYB) evidence for the Applicant section of data sent

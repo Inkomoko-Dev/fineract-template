@@ -30,8 +30,10 @@ import java.time.temporal.ChronoUnit;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
+import org.apache.fineract.portfolio.client.domain.ClientIdentifierStatus;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -276,9 +278,8 @@ public class CreditDecisionLoanFacts {
         }
 
         /**
-         * Active client identifier when one is marked active ({@code active = 200}, matching
-         * {@code ClientIdentifierStatus.ACTIVE}), otherwise the newest row. Only source-held type/number — never invents
-         * a verification status.
+         * Prefer the identifier marked active ({@link ClientIdentifierStatus#ACTIVE} on {@code m_client_identifier.active}),
+         * otherwise the newest row. Returns only type/number held on the row; never invents a verification status.
          */
         private Map<String, Object> identifier() {
             if (!identifierLoaded) {
@@ -288,8 +289,8 @@ public class CreditDecisionLoanFacts {
                     final List<Map<String, Object>> rows = jdbc.queryForList(
                             "SELECT ci.id, ci.document_key, cv.code_value AS document_type FROM m_client_identifier ci "
                                     + "JOIN m_code_value cv ON cv.id = ci.document_type_id WHERE ci.client_id = ? "
-                                    + "ORDER BY CASE WHEN ci.active = 200 THEN 0 ELSE 1 END, ci.id DESC LIMIT 1",
-                            id);
+                                    + "ORDER BY CASE WHEN ci.active = ? THEN 0 ELSE 1 END, ci.id DESC LIMIT 1",
+                            id, ClientIdentifierStatus.ACTIVE.getValue());
                     identifier = rows.isEmpty() ? null : rows.get(0);
                 }
             }
@@ -318,7 +319,7 @@ public class CreditDecisionLoanFacts {
                 return null;
             }
             final long identifierId = ((Number) row.get("id")).longValue();
-            final String needle = side.toLowerCase();
+            final String needle = side.toLowerCase(Locale.ROOT);
             final List<Map<String, Object>> docs = jdbc.queryForList(
                     "SELECT d.id, d.name, d.file_name, d.location FROM m_document d "
                             + "LEFT JOIN m_code_value cv ON cv.id = d.document_type_cv_id "
