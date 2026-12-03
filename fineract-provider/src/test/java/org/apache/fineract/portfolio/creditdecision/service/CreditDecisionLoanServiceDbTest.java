@@ -1494,6 +1494,25 @@ class CreditDecisionLoanServiceDbTest {
         assertFalse(unset.containsKey("cfSales"));
         assertFalse(unset.containsKey("cfNet"));
 
+        // flag still null, but projection rows already stored → Projected (pre-DD idea path)
+        final long preDdIdea = applicant("A-CF-PRE");
+        jdbc.update("INSERT INTO loan_cashflow_information (loan_id, `CashFlowType_cd_CashFlowType`, `ParticularType_cd_ParticularType`, "
+                + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES (?, ?, ?, 'Sales', 0, 0, 1000), (?, ?, ?, 'Buy', 0, 0, 200)",
+                preDdIdea, income, sales, preDdIdea, expense, purchases);
+        final long preSalesInfo = jdbc.queryForObject(
+                "SELECT id FROM loan_cashflow_information WHERE loan_id = ? AND `ParticularType_cd_ParticularType` = ?", Long.class,
+                preDdIdea, sales);
+        final long preBuyInfo = jdbc.queryForObject(
+                "SELECT id FROM loan_cashflow_information WHERE loan_id = ? AND `ParticularType_cd_ParticularType` = ?", Long.class,
+                preDdIdea, purchases);
+        jdbc.update("INSERT INTO m_loan_cashflow_projection (schedule_id, cashflow_info_id, projection_rate, amount) VALUES "
+                + "(1, ?, 10, 15000), (1, ?, 10, 9000)", preSalesInfo, preBuyInfo);
+        final Map<String, Object> preDd = facts.resolve(preDdIdea, List.of("cfSales", "cfExp", "cfNet", "cfType"), TODAY);
+        assertEquals("Projected", preDd.get("cfType"), "null is_idea_client with projection rows uses Projected");
+        assertEquals(0, new BigDecimal("15000").compareTo((BigDecimal) preDd.get("cfSales")));
+        assertEquals(0, new BigDecimal("9000").compareTo((BigDecimal) preDd.get("cfExp")));
+        assertEquals(0, new BigDecimal("6000").compareTo((BigDecimal) preDd.get("cfNet")));
+
         // one-sided cashflow: present side is kept, net is omitted (missing side is not zero)
         final long oneSide = applicant("A-CF-ONE");
         jdbc.update("INSERT INTO m_loan_decision (loan_id, is_idea_client) VALUES (?, 0)", oneSide);
