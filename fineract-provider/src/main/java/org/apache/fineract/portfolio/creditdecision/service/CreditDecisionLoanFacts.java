@@ -52,6 +52,8 @@ public class CreditDecisionLoanFacts {
     // loan_status_id values: 300 active, 600 closed (obligations met), 601 written off, 602 closed (rescheduled), 700 overpaid
     private static final String HISTORY_STATUSES = "300, 600, 601, 700";
     private static final String CLOSED_STATUSES = "600, 601, 602, 700";
+    /** Paid-off for Loan History: obligations met or overpaid — not written off or rescheduled. */
+    private static final String PAID_OFF_STATUSES = "600, 700";
 
     private final JdbcTemplate jdbc;
 
@@ -112,6 +114,8 @@ public class CreditDecisionLoanFacts {
         private Integer bureauAgeDays;
         private Map<String, Object> diligence;
         private boolean diligenceLoaded;
+        private Map<String, Object> paidOffLoan;
+        private boolean paidOffLoaded;
 
         Session(final long loanId, final LocalDate today) {
             this.loanId = loanId;
@@ -162,6 +166,24 @@ public class CreditDecisionLoanFacts {
                     return previousLoanStatus();
                 case "wo":
                     return clientId() == null ? null : writtenOffRecently();
+                case "prevId":
+                    return paidOffField("id");
+                case "prevAmt":
+                    return plain(paidOffAmount());
+                case "prevTerm":
+                    return paidOffTermMonths();
+                case "prevDisb":
+                    return paidOffDate("disbursedon_date");
+                case "prevMat":
+                    return paidOffDate("expected_maturedon_date");
+                case "prevPay":
+                    return paidOffDate("closedon_date");
+                case "prevLate":
+                    return paidOffMonthsLate();
+                case "prevOnTime":
+                    return paidOffOnTime();
+                case "prevCur":
+                    return paidOffField("currency_code");
                 case "bscore":
                     return bureauScore();
                 case "blist":
@@ -189,7 +211,7 @@ public class CreditDecisionLoanFacts {
                 case "ddRes":
                     return dueDiligenceResult();
                 default:
-                    // application channel, kyc and bankruptcy: not held anywhere yet
+                    // channel, kyc, bankruptcy and requestedAmountMultiplier: not held / not confirmed yet
                     return null;
             }
         }
@@ -359,6 +381,92 @@ public class CreditDecisionLoanFacts {
                 return "NONE";
             }
             return rows.get(0) == 601 ? "WRITTEN_OFF" : "CLOSED";
+        }
+
+        /**
+         * Most recent paid-off loan for this client (status 600/700), excluding the application under review — latest
+         * closedon_date, then highest id when dates tie or are missing.
+         */
+        private Map<String, Object> paidOffLoan() {
+            if (paidOffLoaded) {
+                return paidOffLoan;
+            }
+            paidOffLoaded = true;
+            if (clientId() == null) {
+                return null;
+            }
+            final List<Map<String, Object>> rows = jdbc.queryForList(
+                    "SELECT id, approved_principal, principal_amount_proposed, term_frequency, term_period_frequency_enum, "
+                            + "currency_code, disbursedon_date, expected_maturedon_date, closedon_date FROM m_loan "
+                            + "WHERE client_id = ? AND id <> ? AND loan_status_id IN (" + PAID_OFF_STATUSES + ") "
+                            + "ORDER BY (closedon_date IS NULL), closedon_date DESC, id DESC LIMIT 1",
+                    clientId(), loanId);
+            paidOffLoan = rows.isEmpty() ? null : rows.get(0);
+            return paidOffLoan;
+        }
+
+        private Object paidOffField(final String column) {
+            final Map<String, Object> row = paidOffLoan();
+            if (row == null) {
+                return null;
+            }
+            final Object value = row.get(column);
+            if (value instanceof Number && "id".equals(column)) {
+                return ((Number) value).longValue();
+            }
+            return value;
+        }
+
+        private Object paidOffAmount() {
+            final Map<String, Object> row = paidOffLoan();
+            if (row == null) {
+                return null;
+            }
+            final Object approved = row.get("approved_principal");
+            return approved != null ? approved : row.get("principal_amount_proposed");
+        }
+
+        private Object paidOffTermMonths() {
+            final Map<String, Object> row = paidOffLoan();
+            return row == null ? null : months(row.get("term_frequency"), row.get("term_period_frequency_enum"));
+        }
+
+        private Object paidOffDate(final String column) {
+            final Map<String, Object> row = paidOffLoan();
+            if (row == null) {
+                return null;
+            }
+            final LocalDate value = date(row.get(column));
+            return value == null ? null : value.toString();
+        }
+
+        private Object paidOffMonthsLate() {
+            final Map<String, Object> row = paidOffLoan();
+            if (row == null) {
+                return null;
+            }
+            final LocalDate maturity = date(row.get("expected_maturedon_date"));
+            final LocalDate payoff = date(row.get("closedon_date"));
+            if (maturity == null || payoff == null) {
+                return null;
+            }
+            if (!payoff.isAfter(maturity)) {
+                return 0L;
+            }
+            return ChronoUnit.MONTHS.between(maturity, payoff);
+        }
+
+        private Object paidOffOnTime() {
+            final Map<String, Object> row = paidOffLoan();
+            if (row == null) {
+                return null;
+            }
+            final LocalDate maturity = date(row.get("expected_maturedon_date"));
+            final LocalDate payoff = date(row.get("closedon_date"));
+            if (maturity == null || payoff == null) {
+                return null;
+            }
+            return payoff.isAfter(maturity) ? NO : YES;
         }
 
         private Object writtenOffRecently() {

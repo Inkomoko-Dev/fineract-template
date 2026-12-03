@@ -83,9 +83,6 @@ import org.apache.fineract.portfolio.client.domain.ClientRepositoryWrapper;
 import org.apache.fineract.portfolio.client.domain.FailedClientCreationOnDataMigration;
 import org.apache.fineract.portfolio.client.domain.FailedClientCreationOnDataMigrationRepository;
 import org.apache.fineract.portfolio.client.domain.LegalForm;
-import org.apache.fineract.portfolio.businessevent.BusinessEventListener;
-import org.apache.fineract.portfolio.businessevent.domain.loan.transaction.LoanJournalEntryCreatedBusinessEvent;
-import org.apache.fineract.portfolio.businessevent.service.BusinessEventNotifierService;
 import org.apache.fineract.portfolio.loanaccount.data.LoanTransactionNotPostedToOdooInstanceData;
 import org.apache.fineract.portfolio.loanaccount.domain.FailedLoanCreationOnDataMigration;
 import org.apache.fineract.portfolio.loanaccount.domain.FailedLoanCreationOnDataMigrationRepository;
@@ -171,7 +168,6 @@ public class OdooServiceImpl implements OdooService {
     private final EntityDisbursementDefaultsService entityDisbursementDefaultsService;
     private final LoanHistoricalPenaltyWaiverRepository loanHistoricalPenaltyWaiverRepository;
     private final AfterCommitExecutor afterCommitExecutor;
-    private final BusinessEventNotifierService businessEventNotifierService;
     private ExecutorService genericExecutorService;
     private FailedClientCreationOnDataMigrationRepository failedClientCreationOnDataMigrationRepository;
     private FailedLoanCreationOnDataMigrationRepository failedLoanCreationOnDataMigrationRepository;
@@ -190,7 +186,6 @@ public class OdooServiceImpl implements OdooService {
             LoanTransactionRepository loanTransactionRepository, LoanRepositoryWrapper loanRepositoryWrapper,
             EntityDisbursementDefaultsService entityDisbursementDefaultsService,
             LoanHistoricalPenaltyWaiverRepository loanHistoricalPenaltyWaiverRepository, AfterCommitExecutor afterCommitExecutor,
-            BusinessEventNotifierService businessEventNotifierService,
             FailedClientCreationOnDataMigrationRepository failedClientCreationOnDataMigrationRepository,
             FailedLoanCreationOnDataMigrationRepository failedLoanCreationOnDataMigrationRepository,
             FailedLoanRepaymentOnDataMigrationRepository failedLoanRepaymentOnDataMigrationRepository,
@@ -204,7 +199,6 @@ public class OdooServiceImpl implements OdooService {
         this.entityDisbursementDefaultsService = entityDisbursementDefaultsService;
         this.loanHistoricalPenaltyWaiverRepository = loanHistoricalPenaltyWaiverRepository;
         this.afterCommitExecutor = afterCommitExecutor;
-        this.businessEventNotifierService = businessEventNotifierService;
         this.failedClientCreationOnDataMigrationRepository = failedClientCreationOnDataMigrationRepository;
         this.failedLoanCreationOnDataMigrationRepository = failedLoanCreationOnDataMigrationRepository;
         this.failedLoanRepaymentOnDataMigrationRepository = failedLoanRepaymentOnDataMigrationRepository;
@@ -218,14 +212,6 @@ public class OdooServiceImpl implements OdooService {
         this.celeryHttpClient = new OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build();
         this.integrationLayerHttpClient = new OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).connectTimeout(10, TimeUnit.SECONDS)
                 .build();
-    }
-
-    // listens on the central createJournalEntriesForLoan choke point instead of a per-transaction-type event,
-    // so every transaction type it journals gets real-time posting, not just disbursement
-    @PostConstruct
-    public void registerBusinessEventListeners() {
-        businessEventNotifierService.addPostBusinessEventListener(LoanJournalEntryCreatedBusinessEvent.class,
-                new OnLoanJournalEntryCreatedListener());
     }
 
     @Override
@@ -1357,15 +1343,6 @@ public class OdooServiceImpl implements OdooService {
         public void onApplicationEvent(ContextClosedEvent event) {
             genericExecutorService.shutdown();
             LOG.info("Shutting down the ExecutorService");
-        }
-    }
-
-    // fires pre-commit — postJournalEntryToOddoTask still owns the after-commit deferral
-    private class OnLoanJournalEntryCreatedListener implements BusinessEventListener<LoanJournalEntryCreatedBusinessEvent> {
-
-        @Override
-        public void onBusinessEvent(LoanJournalEntryCreatedBusinessEvent event) {
-            postJournalEntryToOddoTask(event.get());
         }
     }
 
