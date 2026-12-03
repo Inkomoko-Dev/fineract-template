@@ -33,7 +33,10 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
+import org.apache.fineract.infrastructure.security.exception.NoAuthorizationException;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.apache.fineract.organisation.office.domain.OfficeAccessPredicate;
+import org.apache.fineract.organisation.office.domain.OfficeAccessScope;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionCatalogue;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.ActiveProfileData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.CatalogueItem;
@@ -44,6 +47,7 @@ import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.EventData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.ExceptionData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.LoanDecisionData;
+import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.PriorAssessmentData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.ProductProfileData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome;
 import org.apache.fineract.portfolio.loanaccount.exception.LoanNotFoundException;
@@ -99,14 +103,35 @@ public class CreditDecisionLoanService {
 
     // ------------------------------------------------------------------ read
 
+    /**
+     * The decision of an application, for a user who may see it. Refused when the application's office is outside the
+     * user's offices, or when it has no office at all.
+     */
+    @Transactional(readOnly = true)
+    public LoanDecisionData read(final Long loanId) {
+        assertAccess(loanId);
+        return status(loanId);
+    }
+
+    /** Refuses a user whose offices do not cover this application. Fails closed: no office on the loan means no access. */
+    @Transactional(readOnly = true)
+    public void assertAccess(final Long loanId) {
+        enforceBranchAccess(loan(loanId));
+    }
+
     @Transactional(readOnly = true)
     public LoanDecisionData status(final Long loanId) {
         final LoanRow loan = loan(loanId);
         final ProductProfileData profile = profiles.profileForProduct(loan.productId);
         final DecisionRow row = decision(loanId);
         final boolean required = row != null && row.required;
-        final boolean decided = row != null && CreditDecisionLoanData.DECIDED.equals(row.requestStatus);
+        final String attemptState = attemptState(row);
         final List<String> blockers = required ? blockers(loan, profile, row) : List.of(CreditDecisionLoanData.BLOCKER_NOT_REQUIRED);
+        // the amounts come from the snapshot taken when the request was sent, never from the loan as it is now
+        final PriorAssessmentData priorCompleted = (row != null && required && !CreditDecisionLoanData.ATTEMPT_CURRENT.equals(attemptState))
+                ? latestCompletedAssessment(loanId)
+                : null;
+        final boolean decided = row != null && CreditDecisionLoanData.DECIDED.equals(row.requestStatus);
         return LoanDecisionData.builder().loanId(loanId).productId(loan.productId).productName(loan.productName).eligible(profile != null)
                 .profileName(profile == null ? null : profile.getProfileName()).profileMode(profile == null ? null : profile.getMode())
                 .activeVersionNo(profile == null ? null : profile.getActiveVersionNo()).required(required)
@@ -127,16 +152,45 @@ public class CreditDecisionLoanService {
                 .blocksApproval(required && !decided && live(profile))
                 .blocksContract(required && live(profile) && !(decided && contractOpen(row.decision, loan.decisionState)))
                 .blocksIcReview(required && live(profile) && !(decided && CreditDecisionOutcome.IC_REVIEW_REQUIRED.equals(row.decision)))
-                .decisionId(row == null ? null : row.decisionId).decisionScenario(row == null ? null : row.decisionScenario)
-                .trancheNumber(row == null ? null : row.trancheNumber).recommendedAction(row == null ? null : row.recommendedAction)
-                .failedRulesJson(row == null ? null : row.failedRulesJson).passedRulesJson(row == null ? null : row.passedRulesJson)
+                .decisionId(row == null ? null : row.decisionId)
+                .decisionScenario(row == null ? null : row.decisionScenario)
+                .trancheNumber(row == null ? null : row.trancheNumber)
+                .recommendedAction(row == null ? null : row.recommendedAction)
+                .failedRulesJson(row == null ? null : row.failedRulesJson)
+                .passedRulesJson(row == null ? null : row.passedRulesJson)
                 .notApplicableRulesJson(row == null ? null : row.notApplicableRulesJson)
                 .deferredRulesJson(row == null ? null : row.deferredRulesJson)
                 .failureReasonsJson(row == null ? null : row.failureReasonsJson)
-                .missingFieldsJson(row == null ? null : row.missingFieldsJson).policyVersion(row == null ? null : row.policyVersion)
-                .decisionTimestamp(row == null ? null : row.decisionTimestamp).assessmentStatus(row == null ? null : row.assessmentStatus)
+                .missingFieldsJson(row == null ? null : row.missingFieldsJson)
+                .policyVersion(row == null ? null : row.policyVersion)
+                .decisionTimestamp(row == null ? null : row.decisionTimestamp)
+                .assessmentStatus(row == null ? null : row.assessmentStatus)
                 .workflowState(row == null ? null : row.workflowState)
+                .currencyCode(row == null ? null : row.assessedCurrencyCode)
+                .requestedAmount(row == null ? null : row.assessedRequestedAmount)
+                .previousLoanAmount(row == null ? null : row.assessedPreviousLoanAmount)
+                .attemptState(attemptState)
+                .priorCompleted(priorCompleted)
                 .build();
+    }
+
+    /**
+     * Which assessment the tab is showing. The stored outcome is current only when the last send completed and no held
+     * send came after it; otherwise the reason is named, so a superseded outcome is never presented as current.
+     */
+    private static String attemptState(final DecisionRow row) {
+        if (row == null || !row.required) {
+            return CreditDecisionLoanData.ATTEMPT_NONE;
+        }
+        if (CreditDecisionLoanData.DECIDED.equals(row.requestStatus)) {
+            return row.errorMessage == null ? CreditDecisionLoanData.ATTEMPT_CURRENT
+                    : CreditDecisionLoanData.ATTEMPT_HELD_AFTER_DECISION;
+        }
+        if (CreditDecisionLoanData.FAILED.equals(row.requestStatus)) {
+            return CreditDecisionLoanData.ATTEMPT_FAILED;
+        }
+        // NOT_SENT: a held send leaves its missing-details note; a send never made, or one reopened, does not
+        return row.errorMessage == null ? CreditDecisionLoanData.ATTEMPT_NOT_SENT : CreditDecisionLoanData.ATTEMPT_HELD;
     }
 
     // ------------------------------------------------------------------ flag and verify
@@ -187,8 +241,9 @@ public class CreditDecisionLoanService {
     }
 
     /**
-     * Puts the application back to pending verification, for when its details need correcting again. An outcome the
-     * engine gave for the earlier details no longer applies, so it is cleared.
+     * Puts the application back to pending verification, for when its details need correcting again. The assessment made
+     * on the earlier details no longer applies: its outcome, rules, reasons, workflow state and amounts are all cleared, so
+     * the tab cannot show it as current. It stays in the decision log, and the tab shows it as superseded.
      */
     @Transactional
     public LoanDecisionData unverify(final Long loanId) {
@@ -199,10 +254,12 @@ public class CreditDecisionLoanService {
         jdbc.update("UPDATE m_loan_credit_decision SET verification_status = ?, verified_by = NULL, verified_on = NULL, "
                 + "verification_note = NULL, request_status = ?, decision = NULL, score = NULL, reason_codes = NULL, risk_tier = NULL, max_exposure = NULL, model_version = NULL, "
                 + "reply_ms = NULL, error_message = NULL, request_json = NULL, reply_json = NULL, request_id = NULL, last_attempt_on = NULL, "
-                + "failure_count = 0, next_retry_on = NULL, alerted_on = NULL, decision_id = NULL, decision_scenario = NULL, "
-                + "tranche_number = NULL, recommended_action = NULL, failed_rules_json = NULL, passed_rules_json = NULL, "
-                + "not_applicable_rules_json = NULL, deferred_rules_json = NULL, failure_reasons_json = NULL, missing_fields_json = NULL, "
-                + "policy_version = NULL, decision_timestamp = NULL, assessment_status = NULL, workflow_state = NULL WHERE loan_id = ?",
+                + "failure_count = 0, next_retry_on = NULL, alerted_on = NULL, "
+                + "decision_id = NULL, decision_scenario = NULL, tranche_number = NULL, recommended_action = NULL, "
+                + "failed_rules_json = NULL, passed_rules_json = NULL, not_applicable_rules_json = NULL, deferred_rules_json = NULL, "
+                + "failure_reasons_json = NULL, missing_fields_json = NULL, policy_version = NULL, decision_timestamp = NULL, "
+                + "assessment_status = NULL, workflow_state = NULL, assessed_currency_code = NULL, assessed_requested_amount = NULL, "
+                + "assessed_previous_loan_amount = NULL WHERE loan_id = ?",
                 CreditDecisionLoanData.PENDING_VERIFICATION, CreditDecisionLoanData.NOT_SENT, loanId);
         final boolean cleared = before != null && CreditDecisionLoanData.DECIDED.equals(before.requestStatus);
         event(loanId, CreditDecisionLoanData.EVENT_REOPENED, cleared ? "Cleared the earlier outcome: " + before.decision : null, null, null,
@@ -304,6 +361,9 @@ public class CreditDecisionLoanService {
                             + ". Complete them on the application, then send again.");
         }
 
+        // what the assessment is made on: kept with the assessment, so it does not move when the loan changes afterwards
+        final BigDecimal assessedPreviousLoanAmount = previousLoanAmount(loan.clientId, loanId);
+
         final long started = System.currentTimeMillis();
         String replyJson = null;
         String failure = null;
@@ -357,21 +417,29 @@ public class CreditDecisionLoanService {
             final CreditDecisionHandoff.Routing routing = CreditDecisionHandoff.route(reply.getDecision(), reply.getRecommendedAction());
             String decision = routing.getDirective();
             String reasonCodes = joinCodes(reply.getReasonCodes(), routing.getHoldReason());
-            // Kill only rewrites LIVE auto-approval; SHADOW stays observational.
+            // Kill stops LIVE auto-approval and routes to manual IC Level 1 (CGLT-849 TC-05/06). SHADOW stays observational.
+            // Held/conflict GO replies are also forced to a clear IC path so the application is not left looking blocked.
             final CreditDecisionKillSwitch.KillHit kill = killSwitch.evaluate(loan.currencyCode, loan.productId);
             String killNote = null;
-            if (liveMode && kill.isKilled() && CreditDecisionOutcome.AUTO_APPROVE.equals(decision)) {
-                decision = CreditDecisionOutcome.IC_REVIEW_REQUIRED;
-                killNote = "Kill switch " + kill.getScope() + "/" + kill.getScopeKey() + " forced manual IC Level 1 instead of AUTO_APPROVE"
+            boolean killForcedIc = false;
+            if (liveMode && kill.isKilled() && !CreditDecisionOutcome.INELIGIBLE.equals(decision)) {
+                killForcedIc = true;
+                killNote = "Kill switch " + kill.getScope() + "/" + kill.getScopeKey() + " forced manual IC Level 1"
+                        + (CreditDecisionOutcome.AUTO_APPROVE.equals(decision) ? " instead of AUTO_APPROVE" : "")
                         + (kill.getReason() == null || kill.getReason().isBlank() ? "" : ": " + kill.getReason());
+                decision = CreditDecisionOutcome.IC_REVIEW_REQUIRED;
                 reasonCodes = joinCodes(reasonCodes, CreditDecisionReasonCodes.KILL_SWITCH);
             }
-            final String workflowState = !liveMode ? "SHADOW_ONLY" : routing.isHeld() ? "HELD_FOR_REVIEW" : "HANDED_OFF";
+            final String workflowState = !liveMode ? "SHADOW_ONLY"
+                    : (routing.isHeld() && !killForcedIc) ? "HELD_FOR_REVIEW" : "HANDED_OFF";
+            final String stepHint = killForcedIc
+                    ? "Goes to IC Level 1 (kill switch " + kill.getScope() + "/" + kill.getScopeKey() + ")"
+                    : nextStep(decision, liveMode);
 
             // The reply is recorded first: a reply already recorded is not acted on twice, and a conflicting one is kept
             // beside the first instead of overwriting it.
-            final LogEntryData logged = entry(loan, profile, "DECIDED", decision, reply.getScore(), reasonCodes, replyMs,
-                    nextStep(decision, liveMode), requestJson, replyJson);
+            final LogEntryData logged = entry(loan, profile, "DECIDED", decision, reply.getScore(), reasonCodes, replyMs, stepHint,
+                    requestJson, replyJson);
             logged.setRiskTier(reply.getRiskTier());
             logged.setMaxExposure(reply.getMaxExposure());
             logged.setModelVersion(reply.getModelVersion());
@@ -393,14 +461,16 @@ public class CreditDecisionLoanService {
                     + "decision_id = ?, decision_scenario = ?, tranche_number = ?, recommended_action = ?, "
                     + "failed_rules_json = ?, passed_rules_json = ?, not_applicable_rules_json = ?, deferred_rules_json = ?, "
                     + "failure_reasons_json = ?, missing_fields_json = ?, policy_version = ?, decision_timestamp = ?, "
-                    + "assessment_status = ?, workflow_state = ? WHERE loan_id = ?",
+                    + "assessment_status = ?, workflow_state = ?, assessed_currency_code = ?, assessed_requested_amount = ?, "
+                    + "assessed_previous_loan_amount = ? WHERE loan_id = ?",
                     CreditDecisionLoanData.DECIDED, profile.getProfileId(), profile.getProfileName(), profile.getVersionNo(), username(),
                     now, decision, reply.getScore(), reasonCodes, reply.getRiskTier(), reply.getMaxExposure(),
                     reply.getModelVersion(), replyMs, requestJson, replyJson, requestId, now,
                     reply.getDecisionId(), reply.getDecisionScenario(), reply.getTrancheNumber(), reply.getRecommendedAction(),
                     reply.getFailedRulesJson(), reply.getPassedRulesJson(), reply.getNotApplicableRulesJson(),
                     reply.getDeferredRulesJson(), reply.getFailureReasonsJson(), reply.getMissingFieldsJson(), reply.getPolicyVersion(),
-                    reply.getDecisionTimestamp(), reply.getAssessmentStatus(), workflowState, loanId);
+                    reply.getDecisionTimestamp(), reply.getAssessmentStatus(), workflowState, loan.currencyCode, loan.principalAmount,
+                    assessedPreviousLoanAmount, loanId);
             if (logged.isReplay()) {
                 // the same reply again: the loan shows it, but nothing is announced or acted on a second time
                 event(loanId, CreditDecisionLoanData.EVENT_ROUTED,
@@ -408,7 +478,7 @@ public class CreditDecisionLoanService {
                         null, null, logId);
                 return status(loanId);
             }
-            if (routing.isHeld() && liveMode) {
+            if (routing.isHeld() && liveMode && !killForcedIc) {
                 event(loanId, CreditDecisionLoanData.EVENT_ROUTED, truncate(CreditDecisionHandoff.holdNote(routing.getHoldReason()), MAX_NOTE),
                         decision, reply.getScore(), logId);
             }
@@ -436,7 +506,8 @@ public class CreditDecisionLoanService {
                     + "decision_id = ?, decision_scenario = ?, tranche_number = ?, recommended_action = ?, "
                     + "failed_rules_json = ?, passed_rules_json = ?, not_applicable_rules_json = ?, deferred_rules_json = ?, "
                     + "failure_reasons_json = ?, missing_fields_json = ?, policy_version = ?, decision_timestamp = ?, "
-                    + "assessment_status = ?, workflow_state = ? WHERE loan_id = ?", CreditDecisionLoanData.FAILED,
+                    + "assessment_status = ?, workflow_state = ?, assessed_currency_code = ?, assessed_requested_amount = ?, "
+                    + "assessed_previous_loan_amount = ? WHERE loan_id = ?", CreditDecisionLoanData.FAILED,
                     profile.getProfileId(), profile.getProfileName(), profile.getVersionNo(), username(), now,
                     reply == null ? null : reply.getReasonCodes(), reply == null ? null : reply.getRiskTier(),
                     reply == null ? null : reply.getMaxExposure(), reply == null ? null : reply.getModelVersion(), replyMs,
@@ -447,9 +518,10 @@ public class CreditDecisionLoanService {
                     reply == null ? null : reply.getNotApplicableRulesJson(), reply == null ? null : reply.getDeferredRulesJson(),
                     reply == null ? null : reply.getFailureReasonsJson(), reply == null ? null : reply.getMissingFieldsJson(),
                     reply == null ? null : reply.getPolicyVersion(), reply == null ? null : reply.getDecisionTimestamp(),
-                    assessmentStatus, workflowState, loanId);
-            final LogEntryData failedEntry = entry(loan, profile, "AWAITING", null, null, reply == null ? null : reply.getReasonCodes(),
-                    replyMs, retryOn == null ? "Send the request again" : "Retried automatically at " + retryOn.toLocalDateTime().withNano(0),
+                    assessmentStatus, workflowState, loan.currencyCode, loan.principalAmount, assessedPreviousLoanAmount, loanId);
+            final LogEntryData failedEntry = entry(loan, profile, "AWAITING", null, null,
+                    reply == null ? null : reply.getReasonCodes(), replyMs,
+                    retryOn == null ? "Send the request again" : "Retried automatically at " + retryOn.toLocalDateTime().withNano(0),
                     requestJson, replyJson);
             failedEntry.setRequestId(requestId);
             if (reply != null) {
@@ -646,15 +718,34 @@ public class CreditDecisionLoanService {
     public List<ExceptionData> exceptions() {
         final Timestamp now = now();
         final Timestamp stale = staleBefore(profiles.connection(), now);
-        return jdbc.query("SELECT d.loan_id, l.account_no, c.account_no AS client_account_no, p.name AS product_name, d.request_status, "
-                + "d.error_message, d.failure_count, d.last_attempt_on, d.next_retry_on, d.alerted_on, d.request_id, d.send_started_on, "
-                + "o.id AS override_id, o.action AS override_action, o.requested_by AS override_by "
-                + "FROM m_loan_credit_decision d JOIN m_loan l ON l.id = d.loan_id JOIN m_product_loan p ON p.id = l.product_id "
-                + "LEFT JOIN m_client c ON c.id = l.client_id "
-                + "LEFT JOIN m_credit_decision_exception_override o ON o.loan_id = d.loan_id AND o.status = 'PENDING' "
-                + "WHERE d.required = TRUE AND l.loan_status_id = ? AND (d.request_status = ? "
-                + "OR (d.request_status = ? AND d.error_message IS NOT NULL) OR d.send_started_on < ?) "
-                + "ORDER BY COALESCE(d.last_attempt_on, d.send_started_on) ASC, d.loan_id ASC LIMIT " + MAX_EXCEPTIONS,
+        final OfficeAccessScope scope = context.officeAccessScope();
+        final StringBuilder sql = new StringBuilder(
+                "SELECT d.loan_id, l.account_no, c.account_no AS client_account_no, p.name AS product_name, d.request_status, "
+                        + "d.error_message, d.failure_count, d.last_attempt_on, d.next_retry_on, d.alerted_on, d.request_id, d.send_started_on, "
+                        + "o.id AS override_id, o.action AS override_action, o.requested_by AS override_by "
+                        + "FROM m_loan_credit_decision d JOIN m_loan l ON l.id = d.loan_id JOIN m_product_loan p ON p.id = l.product_id "
+                        + "LEFT JOIN m_client c ON c.id = l.client_id "
+                        + "LEFT JOIN m_credit_decision_exception_override o ON o.loan_id = d.loan_id AND o.status = 'PENDING' ");
+        final List<Object> args = new ArrayList<>();
+        args.add(SUBMITTED_AND_PENDING_APPROVAL);
+        args.add(CreditDecisionLoanData.FAILED);
+        args.add(CreditDecisionLoanData.NOT_SENT);
+        args.add(stale);
+        final StringBuilder where = new StringBuilder(
+                "WHERE d.required = TRUE AND l.loan_status_id = ? AND (d.request_status = ? "
+                        + "OR (d.request_status = ? AND d.error_message IS NOT NULL) OR d.send_started_on < ?) ");
+        if (!scope.covers(".")) {
+            final OfficeAccessPredicate access = scope.predicate("co.hierarchy", "go.hierarchy");
+            sql.append("LEFT JOIN m_office co ON co.id = c.office_id LEFT JOIN m_group g ON g.id = l.group_id "
+                    + "LEFT JOIN m_office go ON go.id = g.office_id ");
+            where.append("AND (").append(access.getSql()).append(") ");
+            for (final Object arg : access.getArguments()) {
+                args.add(arg);
+            }
+        }
+        sql.append(where).append("ORDER BY COALESCE(d.last_attempt_on, d.send_started_on) ASC, d.loan_id ASC LIMIT ")
+                .append(MAX_EXCEPTIONS);
+        return jdbc.query(sql.toString(),
                 (rs, i) -> {
                     final Timestamp claimed = rs.getTimestamp("send_started_on");
                     final String status = rs.getString("request_status");
@@ -671,7 +762,7 @@ public class CreditDecisionLoanService {
                             .pendingOverrideId((Long) rs.getObject("override_id")).pendingOverrideAction(rs.getString("override_action"))
                             .pendingOverrideBy(rs.getString("override_by")).build();
                 },
-                SUBMITTED_AND_PENDING_APPROVAL, CreditDecisionLoanData.FAILED, CreditDecisionLoanData.NOT_SENT, stale);
+                args.toArray());
     }
 
     /**
@@ -721,7 +812,7 @@ public class CreditDecisionLoanService {
     /** What was done to this application's decision, newest first. */
     @Transactional(readOnly = true)
     public List<EventData> history(final Long loanId) {
-        loan(loanId); // not found for an unknown loan
+        assertAccess(loanId); // not found for an unknown loan, refused outside the user's offices
         return jdbc.query("SELECT id, event_type, actor, occurred_on, detail, decision, score, log_id FROM m_loan_credit_decision_event "
                 + "WHERE loan_id = ? ORDER BY occurred_on DESC, id DESC",
                 (rs, i) -> EventData.builder().id(rs.getLong("id")).eventType(rs.getString("event_type")).actor(rs.getString("actor"))
@@ -1044,15 +1135,61 @@ public class CreditDecisionLoanService {
         return ts == null ? null : ts.toLocalDateTime().toString();
     }
 
+    /**
+     * Uses the offices the user is allowed to act in (the same scope the rest of the platform applies, which includes
+     * multi-office users). Fails closed: a loan with no office, or a user with no office scope, is refused.
+     */
+    private void enforceBranchAccess(final LoanRow loan) {
+        if (!context.officeAccessScope().covers(loan.officeHierarchy)) {
+            throw new NoAuthorizationException("User has no authority over the credit decision for loan " + loan.id);
+        }
+    }
+
+    private BigDecimal previousLoanAmount(final Long clientId, final Long currentLoanId) {
+        if (clientId == null) {
+            return null;
+        }
+        final List<BigDecimal> rows = jdbc.query(
+                "SELECT principal_amount FROM m_loan WHERE client_id = ? AND id <> ? AND loan_status_id IN (300, 600, 601, 602, 700) "
+                        + "ORDER BY COALESCE(disbursedon_date, submittedon_date) DESC, id DESC LIMIT 1",
+                (rs, i) -> rs.getBigDecimal("principal_amount"), clientId, currentLoanId);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private PriorAssessmentData latestCompletedAssessment(final Long loanId) {
+        final List<PriorAssessmentData> rows = jdbc.query(
+                "SELECT id, decision_id, request_id, decision, recommended_action, assessment_status, policy_version, "
+                        + "decision_timestamp, created_on, failed_rules_json, passed_rules_json, not_applicable_rules_json, "
+                        + "deferred_rules_json, failure_reasons_json, missing_fields_json FROM m_credit_decision_log WHERE loan_id = ? "
+                        + "AND status = 'DECIDED' AND (assessment_status IS NULL OR assessment_status = 'COMPLETED') "
+                        + "ORDER BY created_on DESC, id DESC LIMIT 1",
+                (rs, i) -> PriorAssessmentData.builder().logId(rs.getLong("id")).decisionId(rs.getString("decision_id"))
+                        .requestId(rs.getString("request_id")).decision(rs.getString("decision"))
+                        .recommendedAction(rs.getString("recommended_action")).assessmentStatus(rs.getString("assessment_status"))
+                        .policyVersion(rs.getString("policy_version")).decisionTimestamp(rs.getString("decision_timestamp"))
+                        .createdOn(iso(rs.getTimestamp("created_on"))).failedRulesJson(rs.getString("failed_rules_json"))
+                        .passedRulesJson(rs.getString("passed_rules_json"))
+                        .notApplicableRulesJson(rs.getString("not_applicable_rules_json"))
+                        .deferredRulesJson(rs.getString("deferred_rules_json"))
+                        .failureReasonsJson(rs.getString("failure_reasons_json"))
+                        .missingFieldsJson(rs.getString("missing_fields_json")).build(),
+                loanId);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
     private LoanRow loan(final Long loanId) {
         final List<LoanRow> rows = jdbc.query(
-                "SELECT l.id, l.account_no, l.product_id, l.loan_status_id, l.loan_decision_state, l.currency_code, p.name AS product_name, "
-                        + "c.account_no AS client_account_no "
-                        + "FROM m_loan l JOIN m_product_loan p ON p.id = l.product_id LEFT JOIN m_client c ON c.id = l.client_id "
+                "SELECT l.id, l.account_no, l.product_id, l.loan_status_id, l.loan_decision_state, l.currency_code, "
+                        + "l.principal_amount, l.client_id, p.name AS product_name, c.account_no AS client_account_no, "
+                        + "COALESCE(co.hierarchy, go.hierarchy) AS office_hierarchy "
+                        + "FROM m_loan l JOIN m_product_loan p ON p.id = l.product_id "
+                        + "LEFT JOIN m_client c ON c.id = l.client_id LEFT JOIN m_office co ON co.id = c.office_id "
+                        + "LEFT JOIN m_group g ON g.id = l.group_id LEFT JOIN m_office go ON go.id = g.office_id "
                         + "WHERE l.id = ?",
                 (rs, i) -> new LoanRow(rs.getLong("id"), rs.getString("account_no"), rs.getLong("product_id"), rs.getInt("loan_status_id"),
                         (Integer) rs.getObject("loan_decision_state"), rs.getString("product_name"), rs.getString("client_account_no"),
-                        rs.getString("currency_code")),
+                        rs.getString("currency_code"), rs.getBigDecimal("principal_amount"), (Long) rs.getObject("client_id"),
+                        rs.getString("office_hierarchy")),
                 loanId);
         if (rows.isEmpty()) {
             throw new LoanNotFoundException(loanId);
@@ -1104,7 +1241,9 @@ public class CreditDecisionLoanService {
                         rs.getString("recommended_action"), rs.getString("failed_rules_json"), rs.getString("passed_rules_json"),
                         rs.getString("not_applicable_rules_json"), rs.getString("deferred_rules_json"),
                         rs.getString("failure_reasons_json"), rs.getString("missing_fields_json"), rs.getString("policy_version"),
-                        rs.getString("decision_timestamp"), rs.getString("assessment_status"), rs.getString("workflow_state")),
+                        rs.getString("decision_timestamp"), rs.getString("assessment_status"), rs.getString("workflow_state"),
+                        rs.getString("assessed_currency_code"), rs.getBigDecimal("assessed_requested_amount"),
+                        rs.getBigDecimal("assessed_previous_loan_amount")),
                 loanId);
         return rows.isEmpty() ? null : rows.get(0);
     }
@@ -1119,9 +1258,13 @@ public class CreditDecisionLoanService {
         final String productName;
         final String clientAccountNo;
         final String currencyCode;
+        final BigDecimal principalAmount;
+        final Long clientId;
+        final String officeHierarchy;
 
         LoanRow(final long id, final String accountNo, final long productId, final int statusId, final Integer decisionState,
-                final String productName, final String clientAccountNo, final String currencyCode) {
+                final String productName, final String clientAccountNo, final String currencyCode, final BigDecimal principalAmount,
+                final Long clientId, final String officeHierarchy) {
             this.id = id;
             this.accountNo = accountNo;
             this.productId = productId;
@@ -1130,6 +1273,9 @@ public class CreditDecisionLoanService {
             this.productName = productName;
             this.clientAccountNo = clientAccountNo;
             this.currencyCode = currencyCode;
+            this.principalAmount = principalAmount;
+            this.clientId = clientId;
+            this.officeHierarchy = officeHierarchy;
         }
     }
 
@@ -1174,6 +1320,9 @@ public class CreditDecisionLoanService {
         final String decisionTimestamp;
         final String assessmentStatus;
         final String workflowState;
+        final String assessedCurrencyCode;
+        final BigDecimal assessedRequestedAmount;
+        final BigDecimal assessedPreviousLoanAmount;
 
         DecisionRow(final boolean required, final String verificationStatus, final String verifiedBy, final String verifiedOn,
                 final String verificationNote, final String requestStatus, final String requestedBy, final String requestedOn,
@@ -1185,7 +1334,8 @@ public class CreditDecisionLoanService {
                 final String recommendedAction, final String failedRulesJson, final String passedRulesJson,
                 final String notApplicableRulesJson, final String deferredRulesJson, final String failureReasonsJson,
                 final String missingFieldsJson, final String policyVersion, final String decisionTimestamp,
-                final String assessmentStatus, final String workflowState) {
+                final String assessmentStatus, final String workflowState, final String assessedCurrencyCode,
+                final BigDecimal assessedRequestedAmount, final BigDecimal assessedPreviousLoanAmount) {
             this.decisionId = decisionId;
             this.decisionScenario = decisionScenario;
             this.trancheNumber = trancheNumber;
@@ -1200,6 +1350,9 @@ public class CreditDecisionLoanService {
             this.decisionTimestamp = decisionTimestamp;
             this.assessmentStatus = assessmentStatus;
             this.workflowState = workflowState;
+            this.assessedCurrencyCode = assessedCurrencyCode;
+            this.assessedRequestedAmount = assessedRequestedAmount;
+            this.assessedPreviousLoanAmount = assessedPreviousLoanAmount;
             this.requestId = requestId;
             this.failureCount = failureCount;
             this.sendStartedOn = sendStartedOn;
