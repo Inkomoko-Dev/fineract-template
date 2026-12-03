@@ -50,7 +50,11 @@ public class CreditDecisionRejectionListener {
     private final FromJsonHelper fromJsonHelper;
     private final PlatformTransactionManager transactionManager;
 
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    /**
+     * AFTER_COMMIT so the DECIDED row is visible if reject fails; {@code fallbackExecution = true} so the listener still
+     * runs when {@code send} published the outcome outside a Spring transaction (otherwise AFTER_COMMIT is skipped).
+     */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onOutcome(final CreditDecisionOutcomeRecorded event) {
         if (!event.isLive() || !CreditDecisionOutcome.INELIGIBLE.equals(event.getDecision())) {
             return;

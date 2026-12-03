@@ -66,12 +66,10 @@ public final class CreditDecisionReasonCodes {
         if (text.contains("bureau") || text.contains("crb") || text.contains("credit report")) {
             return BUREAU_MISSING;
         }
-        if (text.contains("missing") || text.contains("held") || text.contains("verify") || text.contains("not sent")) {
-            return POLICY_HOLD;
-        }
         if (text.contains("kill switch")) {
             return KILL_SWITCH;
         }
+        // revalidation tags before POLICY_HOLD — "held"/"not sent" must not mask concurrent/arrears/status messages
         if (text.contains("concurrent") || text.contains("open loan")) {
             return REVALIDATION_CONCURRENT_LOANS;
         }
@@ -80,6 +78,9 @@ public final class CreditDecisionReasonCodes {
         }
         if (text.contains("no longer waiting for approval") || text.contains("status changed")) {
             return REVALIDATION_STATUS_CHANGED;
+        }
+        if (text.contains("missing") || text.contains("held") || text.contains("verify") || text.contains("not sent")) {
+            return POLICY_HOLD;
         }
         return UNKNOWN;
     }

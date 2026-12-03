@@ -722,8 +722,8 @@ class CreditDecisionLoanServiceDbTest {
         assertFalse(service.bypassesIcReview(loanId));
         assertTrue(jdbc.queryForObject("SELECT reason_codes FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId)
                 .contains(CreditDecisionReasonCodes.REVALIDATION_STATUS_CHANGED));
-        // withdrawn/rejected loans are not listed on the pending-approval exception queue
-        assertFalse(service.isOnExceptionQueue(loanId));
+        // FR-03: status-change holds stay on the exception queue even when the loan has left pending approval
+        assertTrue(service.isOnExceptionQueue(loanId));
     }
 
     @Test
