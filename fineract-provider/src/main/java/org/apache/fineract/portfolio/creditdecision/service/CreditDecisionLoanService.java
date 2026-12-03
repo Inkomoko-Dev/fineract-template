@@ -564,12 +564,47 @@ public class CreditDecisionLoanService {
             final CreditDecisionRequestBuilder.Built built) {
         final Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("requestId", requestId);
+        // CGLT-878: CBS identifiers so Application data sent associates loan, client, country, entity and product
+        payload.put("loanId", loan.id);
+        if (loan.clientId != null) {
+            payload.put("clientId", loan.clientId);
+        }
         payload.put("applicationId", loan.accountNo);
         payload.put("customerId", loan.clientAccountNo);
+        final String countryCode = countryCode(loan.currencyCode);
+        if (countryCode != null) {
+            payload.put("countryCode", countryCode);
+        }
+        if (loan.officeId != null) {
+            payload.put("entityId", loan.officeId);
+        }
+        payload.put("loanProductId", loan.productId);
+        payload.put("loanProductName", loan.productName);
         payload.put("product", loan.productName);
         payload.put("profile", profileLabel);
         payload.put("parameters", built.getParameters());
         return GSON.toJson(payload);
+    }
+
+    /** ISO-style country for the loan currency; null when the currency is not one of the decision countries. */
+    static String countryCode(final String currencyCode) {
+        if (currencyCode == null) {
+            return null;
+        }
+        switch (currencyCode) {
+            case "RWF":
+                return "RW";
+            case "KES":
+                return "KE";
+            case "ETB":
+                return "ET";
+            case "SSP":
+                return "SS";
+            case "XAF":
+                return "TD";
+            default:
+                return null;
+        }
     }
 
     /** When the send that has just failed for the {@code failures}-th time in a row is tried again, or null when it is not. */
@@ -1247,6 +1282,7 @@ public class CreditDecisionLoanService {
                 "SELECT l.id, l.account_no, l.product_id, l.loan_status_id, l.loan_decision_state, l.currency_code, "
                         + "COALESCE(l.principal_amount, l.principal_amount_proposed) AS principal_amount, l.client_id, "
                         + "p.name AS product_name, c.account_no AS client_account_no, "
+                        + "COALESCE(l.office_id, c.office_id) AS office_id, "
                         + "COALESCE(co.hierarchy, go.hierarchy) AS office_hierarchy "
                         + "FROM m_loan l JOIN m_product_loan p ON p.id = l.product_id "
                         + "LEFT JOIN m_client c ON c.id = l.client_id LEFT JOIN m_office co ON co.id = c.office_id "
@@ -1255,7 +1291,7 @@ public class CreditDecisionLoanService {
                 (rs, i) -> new LoanRow(rs.getLong("id"), rs.getString("account_no"), rs.getLong("product_id"), rs.getInt("loan_status_id"),
                         (Integer) rs.getObject("loan_decision_state"), rs.getString("product_name"), rs.getString("client_account_no"),
                         rs.getString("currency_code"), rs.getBigDecimal("principal_amount"), (Long) rs.getObject("client_id"),
-                        rs.getString("office_hierarchy")),
+                        (Long) rs.getObject("office_id"), rs.getString("office_hierarchy")),
                 loanId);
         if (rows.isEmpty()) {
             throw new LoanNotFoundException(loanId);
@@ -1424,11 +1460,12 @@ public class CreditDecisionLoanService {
         final String clientAccountNo;
         final String currencyCode;
         final BigDecimal principalAmount;
+        final Long officeId;
         final String officeHierarchy;
 
         LoanRow(final long id, final String accountNo, final long productId, final int statusId, final Integer decisionState,
                 final String productName, final String clientAccountNo, final String currencyCode, final BigDecimal principalAmount,
-                final Long clientId, final String officeHierarchy) {
+                final Long clientId, final Long officeId, final String officeHierarchy) {
             this.id = id;
             this.accountNo = accountNo;
             this.clientId = clientId;
@@ -1439,6 +1476,7 @@ public class CreditDecisionLoanService {
             this.clientAccountNo = clientAccountNo;
             this.currencyCode = currencyCode;
             this.principalAmount = principalAmount;
+            this.officeId = officeId;
             this.officeHierarchy = officeHierarchy;
         }
     }
