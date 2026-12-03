@@ -1334,6 +1334,26 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(0, new BigDecimal("12000").compareTo((BigDecimal) projected.get("cfSales")));
         assertEquals(0, new BigDecimal("7000").compareTo((BigDecimal) projected.get("cfExp")));
         assertEquals(0, new BigDecimal("5000").compareTo((BigDecimal) projected.get("cfNet")));
+
+        // flag unset at Review Application: Month0 alone must not invent Actual
+        final long unknown = applicant("A-CF-NULL");
+        jdbc.update("INSERT INTO loan_cashflow_information (loan_id, `CashFlowType_cd_CashFlowType`, `ParticularType_cd_ParticularType`, "
+                + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES (?, ?, ?, 'Sales', 0, 0, 9000)", unknown, income, sales);
+        final Map<String, Object> unset = facts.resolve(unknown, List.of("cfSales", "cfExp", "cfNet", "cfType"), TODAY);
+        assertFalse(unset.containsKey("cfType"), "null is_idea_client must not invent Actual from Month0");
+        assertFalse(unset.containsKey("cfSales"));
+        assertFalse(unset.containsKey("cfNet"));
+
+        // one-sided cashflow: present side is kept, net is omitted (missing side is not zero)
+        final long oneSide = applicant("A-CF-ONE");
+        jdbc.update("INSERT INTO m_loan_decision (loan_id, is_idea_client) VALUES (?, 0)", oneSide);
+        jdbc.update("INSERT INTO loan_cashflow_information (loan_id, `CashFlowType_cd_CashFlowType`, `ParticularType_cd_ParticularType`, "
+                + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES (?, ?, ?, 'Sales', 0, 0, 8000)", oneSide, income, sales);
+        final Map<String, Object> partial = facts.resolve(oneSide, List.of("cfSales", "cfExp", "cfNet", "cfType"), TODAY);
+        assertEquals("Actual", partial.get("cfType"));
+        assertEquals(0, new BigDecimal("8000").compareTo((BigDecimal) partial.get("cfSales")));
+        assertFalse(partial.containsKey("cfExp"));
+        assertFalse(partial.containsKey("cfNet"), "net requires both sales and expenses");
     }
 
     private long code(final String value) {

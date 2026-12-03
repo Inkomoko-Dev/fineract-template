@@ -116,6 +116,8 @@ public class CreditDecisionLoanFacts {
         private boolean ideaClientLoaded;
         private BigDecimal cachedSales;
         private BigDecimal cachedExpenses;
+        /** Actual / Projected when known; null when the Idea/Running flag is unset and no projection rows exist. */
+        private String cachedAssessmentType;
         private boolean cashflowLoaded;
 
         Session(final long loanId, final LocalDate today) {
@@ -589,23 +591,26 @@ public class CreditDecisionLoanFacts {
 
         // ---------------------------------------------------------------- cashflow (CGLT-880)
 
-        private boolean isIdeaClient() {
+        /**
+         * Explicit Idea flag from due diligence when set. Null means the flag is not on the decision row yet (scoring
+         * often runs at Review Application before due diligence writes it).
+         */
+        private Boolean ideaClientFlag() {
             if (!ideaClientLoaded) {
                 ideaClientLoaded = true;
                 final Map<String, Object> d = diligence();
-                ideaClient = d != null && d.get("is_idea_client") != null && isTrue(d.get("is_idea_client"));
+                if (d == null || d.get("is_idea_client") == null) {
+                    ideaClient = null;
+                } else {
+                    ideaClient = isTrue(d.get("is_idea_client"));
+                }
             }
-            return Boolean.TRUE.equals(ideaClient);
+            return ideaClient;
         }
 
         private Object financialAssessmentType() {
-            final Map<String, Object> d = diligence();
-            if (d == null || d.get("is_idea_client") == null) {
-                // still identify Actual when cashflow Month0 exists without a decision row
-                loadCashflow();
-                return cachedSales != null || cachedExpenses != null ? "Actual" : null;
-            }
-            return isIdeaClient() ? "Projected" : "Actual";
+            loadCashflow();
+            return cachedAssessmentType;
         }
 
         private Object cashflowAmount(final String which) {
@@ -616,24 +621,41 @@ public class CreditDecisionLoanFacts {
             if ("expenses".equals(which)) {
                 return plain(cachedExpenses);
             }
-            if (cachedSales == null && cachedExpenses == null) {
+            // a missing side is not a zero — only return net when both sides were sourced
+            if (cachedSales == null || cachedExpenses == null) {
                 return null;
             }
-            final BigDecimal sales = cachedSales == null ? BigDecimal.ZERO : cachedSales;
-            final BigDecimal expenses = cachedExpenses == null ? BigDecimal.ZERO : cachedExpenses;
-            return plain(sales.subtract(expenses));
+            return plain(cachedSales.subtract(cachedExpenses));
         }
 
         /**
-         * Idea-stage uses first projected month amounts; otherwise Month0 actuals from loan_cashflow_information —
-         * same income/expense particular types as the financial-ratio report.
+         * Idea-stage uses first projected month amounts; Running uses Month0 actuals from loan_cashflow_information —
+         * same income/expense particular types as the financial-ratio report. When {@code is_idea_client} is not set
+         * yet, projections are used only if projection rows already exist; Month0 is never assumed to mean Actual.
          */
         private void loadCashflow() {
             if (cashflowLoaded) {
                 return;
             }
             cashflowLoaded = true;
-            if (isIdeaClient()) {
+            final Boolean flag = ideaClientFlag();
+            final boolean useProjected;
+            if (Boolean.TRUE.equals(flag)) {
+                useProjected = true;
+                cachedAssessmentType = "Projected";
+            } else if (Boolean.FALSE.equals(flag)) {
+                useProjected = false;
+                cachedAssessmentType = "Actual";
+            } else if (hasProjectionRows()) {
+                // flag not written yet (pre-due-diligence send): only Projected when projection rows already exist
+                useProjected = true;
+                cachedAssessmentType = "Projected";
+            } else {
+                // do not invent Actual from Month0 while the Idea/Running flag is unknown
+                cachedAssessmentType = null;
+                return;
+            }
+            if (useProjected) {
                 cachedSales = projectedSum(
                         "cashFlowT.code_value = 'INCOME' AND particularT.code_value IN ('Sales Income', 'Other Income')");
                 cachedExpenses = projectedSum(
@@ -644,6 +666,14 @@ public class CreditDecisionLoanFacts {
                     "cashFlowT.code_value = 'INCOME' AND particularT.code_value IN ('Sales Income', 'Other Income')");
             cachedExpenses = actualMonth0Sum(
                     "cashFlowT.code_value = 'EXPENSE' AND particularT.code_value IN ('Purchases', 'Business Expenses', 'Household Expenses')");
+        }
+
+        private boolean hasProjectionRows() {
+            final Long count = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM m_loan_cashflow_projection proj "
+                            + "JOIN loan_cashflow_information info ON info.id = proj.cashflow_info_id WHERE info.loan_id = ?",
+                    Long.class, loanId);
+            return count != null && count > 0L;
         }
 
         private BigDecimal actualMonth0Sum(final String typeClause) {
