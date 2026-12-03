@@ -60,10 +60,11 @@ public class CreditDecisionRejectionListener {
             return;
         }
         final Long loanId = event.getLoanId();
+        final String reasonSuffix = event.getReasonCodes() == null || event.getReasonCodes().isBlank() ? ""
+                : " (" + event.getReasonCodes() + ")";
         final JsonObject body = new JsonObject();
         body.addProperty("rejectedOnDate", DateUtils.getBusinessLocalDate().toString());
-        body.addProperty("note", "Rejected automatically: the decision engine found the application INELIGIBLE"
-                + (event.getReasonCodes() == null || event.getReasonCodes().isBlank() ? "" : " (" + event.getReasonCodes() + ")"));
+        body.addProperty("note", "Rejected automatically: the decision engine found the application INELIGIBLE" + reasonSuffix);
         body.addProperty("locale", "en");
         body.addProperty("dateFormat", DATE_FORMAT);
         try {
@@ -71,10 +72,7 @@ public class CreditDecisionRejectionListener {
             final JsonCommand command = JsonCommand.from(json, fromJsonHelper.parse(json), fromJsonHelper, "LOAN", loanId, null, null,
                     null, loanId, null, null, null, null, null, null);
             new TransactionTemplate(transactionManager).executeWithoutResult(status -> loans.rejectApplication(loanId, command));
-            creditDecisionLoanService.recordRejection(loanId, true,
-                    "The application was rejected automatically"
-                            + (event.getReasonCodes() == null || event.getReasonCodes().isBlank() ? ""
-                                    : " (" + event.getReasonCodes() + ")"));
+            creditDecisionLoanService.recordRejection(loanId, true, "The application was rejected automatically" + reasonSuffix);
         } catch (final RuntimeException e) {
             // the application stays where it is, and the person is told why it could not be rejected
             log.warn("Could not reject loan {} after an INELIGIBLE outcome: {}", loanId, e.getMessage());

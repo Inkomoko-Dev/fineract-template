@@ -89,6 +89,14 @@ public class CreditDecisionLoanService {
     private static final String SEND_IN_PROGRESS_CODE = "error.msg.creditdecision.loan.send.in.progress";
     private static final int MAX_NOTE = 500;
     private static final Gson GSON = new GsonBuilder().serializeNulls().create();
+    /**
+     * Exception-queue match for a revalidation hold: AUTO_APPROVE was withdrawn to NOT_SENT with a REVALIDATION_* reason.
+     * Kept as one fragment so {@link #isOnExceptionQueue} and {@link #exceptions} stay aligned.
+     */
+    private static final String REVALIDATION_HOLD_SQL = "d.request_status = ? AND d.error_message IS NOT NULL AND ("
+            + "d.reason_codes LIKE '%" + CreditDecisionReasonCodes.REVALIDATION_CONCURRENT_LOANS + "%' OR "
+            + "d.reason_codes LIKE '%" + CreditDecisionReasonCodes.REVALIDATION_ARREARS + "%' OR "
+            + "d.reason_codes LIKE '%" + CreditDecisionReasonCodes.REVALIDATION_STATUS_CHANGED + "%')";
 
     private final JdbcTemplate jdbc;
     private final PlatformSecurityContext context;
@@ -652,10 +660,7 @@ public class CreditDecisionLoanService {
                 "SELECT COUNT(*) FROM m_loan_credit_decision d JOIN m_loan l ON l.id = d.loan_id "
                         + "WHERE d.loan_id = ? AND d.required = TRUE AND ("
                         + "(l.loan_status_id = ? AND (d.request_status = ? OR (d.request_status = ? AND d.error_message IS NOT NULL) "
-                        + "OR d.send_started_on < ?)) OR "
-                        + "(d.request_status = ? AND d.error_message IS NOT NULL AND ("
-                        + "d.reason_codes LIKE '%REVALIDATION_CONCURRENT_LOANS%' OR d.reason_codes LIKE '%REVALIDATION_ARREARS%' "
-                        + "OR d.reason_codes LIKE '%REVALIDATION_STATUS_CHANGED%')))",
+                        + "OR d.send_started_on < ?)) OR (" + REVALIDATION_HOLD_SQL + "))",
                 Integer.class, loanId, LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue(), CreditDecisionLoanData.FAILED,
                 CreditDecisionLoanData.NOT_SENT, stale, CreditDecisionLoanData.NOT_SENT);
         return count != null && count > 0;
@@ -727,10 +732,7 @@ public class CreditDecisionLoanService {
         final StringBuilder where = new StringBuilder(
                 "WHERE d.required = TRUE AND ("
                         + "(l.loan_status_id = ? AND (d.request_status = ? OR (d.request_status = ? AND d.error_message IS NOT NULL) "
-                        + "OR d.send_started_on < ?)) OR "
-                        + "(d.request_status = ? AND d.error_message IS NOT NULL AND ("
-                        + "d.reason_codes LIKE '%REVALIDATION_CONCURRENT_LOANS%' OR d.reason_codes LIKE '%REVALIDATION_ARREARS%' "
-                        + "OR d.reason_codes LIKE '%REVALIDATION_STATUS_CHANGED%'))) ");
+                        + "OR d.send_started_on < ?)) OR (" + REVALIDATION_HOLD_SQL + ")) ");
         if (!scope.covers(".")) {
             final OfficeAccessPredicate access = scope.predicate("co.hierarchy", "go.hierarchy");
             sql.append("LEFT JOIN m_office co ON co.id = c.office_id LEFT JOIN m_group g ON g.id = l.group_id "
@@ -874,9 +876,9 @@ public class CreditDecisionLoanService {
     }
 
     /**
-     * FR-03: before an AUTO_APPROVE outcome is used to skip IC or move to the contract, re-check that the application is
-     * still waiting for approval, that other open loans stay within the policy concurrent limit, and that arrears on those
-     * loans stay within the policy tolerance. On failure the AUTO_APPROVE is withdrawn onto the exception queue so automation
+     * Before an AUTO_APPROVE outcome is used to skip IC or move to the contract, re-check that the application is still
+     * waiting for approval, that other open loans stay within the policy concurrent limit, and that arrears on those loans
+     * stay within the policy tolerance. On failure the AUTO_APPROVE is withdrawn onto the exception queue so automation
      * stops.
      *
      * @return true when automation may continue (or there is nothing to revalidate); false when the outcome was held
@@ -1321,7 +1323,7 @@ public class CreditDecisionLoanService {
 
     private void holdForRevalidation(final Long loanId, final LoanRow loan, final DecisionRow earlier, final String code,
             final String message) {
-        final Timestamp now = Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem());
+        final Timestamp now = now();
         final ActiveProfileData profile = profiles.activeForProduct(loan.productId);
         final String reasons = appendReason(earlier.reasonCodes, code);
         // NOT_SENT + error_message matches the exception-queue HELD criteria used for missing-data holds.

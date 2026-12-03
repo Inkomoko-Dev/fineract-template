@@ -40,11 +40,11 @@ public final class CreditDecisionReasonCodes {
     /** The engine recommends full due diligence, which is always manual. */
     public static final String ENGINE_FULL_DD = "ENGINE_FULL_DD";
     public static final String EXCEPTION_OVERRIDE_MANUAL_IC = "EXCEPTION_OVERRIDE_MANUAL_IC";
-    /** Post-GO revalidation (CGLT-848 FR-03): another active loan appeared for the borrower. */
+    /** Pre-approval revalidation: another active loan appeared for the borrower. */
     public static final String REVALIDATION_CONCURRENT_LOANS = "REVALIDATION_CONCURRENT_LOANS";
-    /** Post-GO revalidation (CGLT-848 FR-03): arrears on other loans exceeded the policy tolerance. */
+    /** Pre-approval revalidation: arrears on other open loans exceeded the policy tolerance. */
     public static final String REVALIDATION_ARREARS = "REVALIDATION_ARREARS";
-    /** Post-GO revalidation (CGLT-848 FR-03): the application is no longer waiting for approval. */
+    /** Pre-approval revalidation: the application is no longer waiting for approval. */
     public static final String REVALIDATION_STATUS_CHANGED = "REVALIDATION_STATUS_CHANGED";
     public static final String UNKNOWN = "UNKNOWN";
 

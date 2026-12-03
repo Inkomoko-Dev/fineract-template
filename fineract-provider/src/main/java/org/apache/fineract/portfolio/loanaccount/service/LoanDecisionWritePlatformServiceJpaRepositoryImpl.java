@@ -968,9 +968,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
 
         LoanDecision loanDecisionObj = loanDecisionAssembler.assembleDueDiligenceFrom(command, currentUser, loanDecision);
 
-        // FR-03: withdraw AUTO_APPROVE onto the exception queue when concurrent loans, arrears or status changed after GO
-        this.creditDecisionLoanService.revalidateAutomation(loanId);
-        // An application the decision engine approved skips IC review. One that needs it, or has no automated decision, goes to IC
+        // bypassesIcReview revalidates first (FR-03): concurrent loans, arrears or status change withdraw AUTO_APPROVE
         final boolean skipsIcReview = this.creditDecisionLoanService.bypassesIcReview(loanId);
         loanDecisionObj.setNextLoanIcReviewDecisionState(
                 (skipsIcReview ? LoanDecisionState.PREPARE_AND_SIGN_CONTRACT : LoanDecisionState.IC_REVIEW_LEVEL_ONE).getValue());
