@@ -1200,10 +1200,55 @@ public class LoanDecisionStateUtilService {
                     "Loan Account current status is invalid. Expected" + loan.status().getCode() + " but found " + loan.status().getCode());
         }
 
+        reconcilePrepareAndSignLoanState(loan, loanDecision);
         if (!loan.getLoanDecisionState().equals(loanDecision.getLoanDecisionState())) {
             throw new GeneralPlatformDomainRuleException("error.msg.loan.decision.state.does.not.reconcile",
                     "Loan Account Decision state Does not reconcile . Operation is terminated");
         }
+    }
+
+    /**
+     * Prepare and Sign is offered from the decision record. After undo approval the copy on the loan can still say
+     * Prepare and Sign while the decision record has moved back, or the other way around. Use the decision record,
+     * which is the stage the screen is acting on, when one of the two copies is already that stage.
+     */
+    private void reconcilePrepareAndSignLoanState(Loan loan, LoanDecision loanDecision) {
+        final Integer loanState = loan.getLoanDecisionState();
+        final Integer decisionState = loanDecision.getLoanDecisionState();
+        if (loanState == null || decisionState == null || loanState.equals(decisionState)) {
+            return;
+        }
+        final Integer prepareAndSign = LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue();
+        if (!prepareAndSign.equals(loanDecision.getNextLoanIcReviewDecisionState())) {
+            return;
+        }
+        if (!prepareAndSign.equals(loanState) && !prepareAndSign.equals(decisionState)) {
+            return;
+        }
+        loan.setLoanDecisionState(decisionState);
+    }
+
+    /**
+     * Undo approval returns a signed contract to Submitted and pending approval. Both stage copies have to stay on
+     * Prepare and Sign, otherwise the loan is offered for contract signing again and that submit is rejected.
+     */
+    public void restoreSignedContractStageAfterUndoApproval(Loan loan) {
+        if (loan == null || loan.getId() == null || !isExtendLoanLifeCycleConfig()) {
+            return;
+        }
+        final LoanDecision loanDecision = this.loanDecisionRepository.findLoanDecisionByLoanId(loan.getId());
+        if (loanDecision == null || !Boolean.TRUE.equals(loanDecision.getPrepareAndSignContractSigned())) {
+            return;
+        }
+        final Integer prepareAndSign = LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue();
+        if (prepareAndSign.equals(loan.getLoanDecisionState()) && prepareAndSign.equals(loanDecision.getLoanDecisionState())
+                && prepareAndSign.equals(loanDecision.getNextLoanIcReviewDecisionState())) {
+            return;
+        }
+        loan.setLoanDecisionState(prepareAndSign);
+        loanDecision.setLoanDecisionState(prepareAndSign);
+        loanDecision.setNextLoanIcReviewDecisionState(prepareAndSign);
+        this.loanDecisionRepository.save(loanDecision);
     }
 
     private void generateTheNextIcReviewStageFive(BigDecimal dueDiligenceRecommendedAmount, BigDecimal nextStageMatrixMaxAmount,
