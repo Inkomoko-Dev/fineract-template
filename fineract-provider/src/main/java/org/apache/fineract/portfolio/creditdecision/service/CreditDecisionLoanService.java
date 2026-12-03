@@ -59,7 +59,10 @@ import org.apache.fineract.portfolio.loanaccount.exception.LoanNotFoundException
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Per loan application: whether it needs an automated credit decision, whether someone checked its details, sending the
@@ -108,6 +111,8 @@ public class CreditDecisionLoanService {
     private final CreditDecisionBackoff backoff;
     private final CreditDecisionKillSwitch killSwitch;
     private final CreditDecisionDelegatedAuthority delegatedAuthority;
+    /** Used so a revalidation hold commits even when the calling command transaction rolls back on the refusal. */
+    private final PlatformTransactionManager transactionManager;
 
     // ------------------------------------------------------------------ read
 
@@ -860,7 +865,12 @@ public class CreditDecisionLoanService {
      */
     @Transactional
     public void assertContractAllowed(final Long loanId, final String action) {
-        revalidateAutomation(loanId);
+        if (!revalidateAutomation(loanId)) {
+            // holdForRevalidation already committed in REQUIRES_NEW; refuse without relying on assertOutcomeReceived
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.revalidation.held",
+                    "Pre-approval revalidation failed for this application, so it cannot be " + action
+                            + ". The automated decision was withdrawn onto the exception queue.");
+        }
         final DecisionRow row = decision(loanId);
         if (row == null || !row.required || !live(loanId)) {
             return;
@@ -1323,6 +1333,14 @@ public class CreditDecisionLoanService {
 
     private void holdForRevalidation(final Long loanId, final LoanRow loan, final DecisionRow earlier, final String code,
             final String message) {
+        // REQUIRES_NEW so Prepare-and-sign-contract's outer @Transactional rollback cannot undo the exception-queue hold.
+        final TransactionTemplate independent = new TransactionTemplate(transactionManager);
+        independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        independent.executeWithoutResult(status -> persistRevalidationHold(loanId, loan, earlier, code, message));
+    }
+
+    private void persistRevalidationHold(final Long loanId, final LoanRow loan, final DecisionRow earlier, final String code,
+            final String message) {
         final Timestamp now = now();
         final ActiveProfileData profile = profiles.activeForProduct(loan.productId);
         final String reasons = appendReason(earlier.reasonCodes, code);
@@ -1331,7 +1349,7 @@ public class CreditDecisionLoanService {
                 + "error_message = ?, last_attempt_on = ?, next_retry_on = NULL, alerted_on = ?, send_started_on = NULL "
                 + "WHERE loan_id = ?", CreditDecisionLoanData.NOT_SENT, reasons, truncate(message, MAX_NOTE), now, now, loanId);
         final LogEntryData held = entry(loan, profile, "HELD", null, null, reasons, null,
-                "Revalidation failed — fix the issue and send again", earlier.requestJson, earlier.replyJson);
+                "Revalidation failed - fix the issue and send again", earlier.requestJson, earlier.replyJson);
         held.setRequestId(earlier.requestId);
         final Long logId = profiles.recordLog(held);
         event(loanId, CreditDecisionLoanData.EVENT_HELD, truncate(message, MAX_NOTE), null, null, logId);

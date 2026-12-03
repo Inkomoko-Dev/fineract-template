@@ -64,7 +64,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
+import org.springframework.transaction.PlatformTransactionManager;
 
 /**
  * Runs the real migrations and the real SQL for the per-loan credit decision against a throw-away MySQL schema, with a
@@ -115,6 +117,7 @@ class CreditDecisionLoanServiceDbTest {
 
     private Connection connection;
     private JdbcTemplate jdbc;
+    private PlatformTransactionManager transactions;
     private CreditDecisionService profiles;
     private CreditDecisionLoanService service;
     private CreditDecisionLoanFacts facts;
@@ -214,9 +217,10 @@ class CreditDecisionLoanServiceDbTest {
         engine = new ScriptedEngine();
         published = new ArrayList<>();
         killSwitch = new CreditDecisionKillSwitch(jdbc, context, profiles);
+        transactions = new DataSourceTransactionManager(jdbc.getDataSource());
         final CreditDecisionDelegatedAuthority delegatedAuthority = mock(CreditDecisionDelegatedAuthority.class);
         service = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch, delegatedAuthority);
+                CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch, delegatedAuthority, transactions);
     }
 
     @AfterEach
@@ -877,7 +881,7 @@ class CreditDecisionLoanServiceDbTest {
         final long[] clock = { 1_000_000L };
         final CreditDecisionCircuitBreaker breaker = new CreditDecisionCircuitBreaker(2, 60_000, () -> clock[0]);
         final CreditDecisionLoanService guarded = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                breaker, CreditDecisionBackoff.none(), killSwitch, mock(CreditDecisionDelegatedAuthority.class));
+                breaker, CreditDecisionBackoff.none(), killSwitch, mock(CreditDecisionDelegatedAuthority.class), transactions);
         final long first = readyApplication();
         final long second = readyApplication("A-2");
         final long third = readyApplication("A-3");
@@ -909,7 +913,7 @@ class CreditDecisionLoanServiceDbTest {
     void aRefusalFromTheEngineDoesNotCountAsAFailureOfTheEngine() {
         final CreditDecisionCircuitBreaker breaker = new CreditDecisionCircuitBreaker(2, 60_000, () -> 0L);
         final CreditDecisionLoanService guarded = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                breaker, CreditDecisionBackoff.none(), killSwitch, mock(CreditDecisionDelegatedAuthority.class));
+                breaker, CreditDecisionBackoff.none(), killSwitch, mock(CreditDecisionDelegatedAuthority.class), transactions);
         final long loanId = readyApplication();
         for (int i = 0; i < 4; i++) {
             engine.script.add(new CreditDecisionEngineTransport.Response(400, "bad request"));
@@ -989,12 +993,16 @@ class CreditDecisionLoanServiceDbTest {
         final long other = loan("ARREARS-OTHER", clientId, product, 300, "10000");
         jdbc.update("INSERT INTO m_loan_arrears_aging (loan_id, total_overdue_derived) VALUES (?, 250.00)", other);
 
-        assertFalse(service.revalidateAutomation(loanId));
+        // assertContractAllowed must hold then refuse (hold commits even if the outer command TX rolls back)
+        final GeneralPlatformDomainRuleException refused = assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> service.assertContractAllowed(loanId, "moved to Prepare and sign contract"));
+        assertEquals("error.msg.creditdecision.loan.revalidation.held", refused.getGlobalisationMessageCode());
         assertTrue(service.isOnExceptionQueue(loanId));
         assertTrue(jdbc.queryForObject("SELECT reason_codes FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId)
                 .contains(CreditDecisionReasonCodes.REVALIDATION_ARREARS));
-        assertThrows(GeneralPlatformDomainRuleException.class,
-                () -> service.assertContractAllowed(loanId, "moved to Prepare and sign contract"));
+        assertEquals(CreditDecisionReasonCodes.REVALIDATION_ARREARS, CreditDecisionReasonCodes.forException(
+                CreditDecisionLoanData.EXCEPTION_HELD, jdbc.queryForObject(
+                        "SELECT error_message FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId)));
     }
 
     @Test
@@ -1129,9 +1137,9 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(CreditDecisionLoanData.VERIFIED, status.getVerificationStatus());
         assertEquals(CreditDecisionLoanData.DECIDED, status.getRequestStatus());
         assertEquals("IC_REVIEW_REQUIRED", status.getDecision());
-        assertEquals(List.of("DECIDED", "VERIFIED", "FLAGGED"), service.history(loanId).stream()
+        assertEquals(List.of("ROUTED", "DECIDED", "VERIFIED", "FLAGGED"), service.history(loanId).stream()
                 .map(CreditDecisionLoanData.EventData::getEventType).collect(java.util.stream.Collectors.toList()));
-        assertTrue(service.history(loanId).get(2).getDetail().startsWith("Automatically"));
+        assertTrue(service.history(loanId).get(3).getDetail().startsWith("Automatically"));
         assertEquals(1, engine.bodies.size());
 
         // nothing is sent again once there is an outcome
@@ -1357,13 +1365,13 @@ class CreditDecisionLoanServiceDbTest {
         service.setRequired(loanId, false);
 
         final List<CreditDecisionLoanData.EventData> history = service.history(loanId);
-        assertEquals(List.of("UNFLAGGED", "REOPENED", "DECIDED", "VERIFIED", "FLAGGED"),
+        assertEquals(List.of("UNFLAGGED", "REOPENED", "ROUTED", "DECIDED", "VERIFIED", "FLAGGED"),
                 history.stream().map(CreditDecisionLoanData.EventData::getEventType).collect(java.util.stream.Collectors.toList()));
-        assertEquals("loan.officer", history.get(4).getActor());
-        assertEquals("credit.analyst", history.get(3).getActor());
-        assertEquals("Checked with the customer", history.get(3).getDetail());
+        assertEquals("loan.officer", history.get(5).getActor());
+        assertEquals("credit.analyst", history.get(4).getActor());
+        assertEquals("Checked with the customer", history.get(4).getDetail());
 
-        final CreditDecisionLoanData.EventData decided = history.get(2);
+        final CreditDecisionLoanData.EventData decided = history.get(3);
         assertEquals("IC_REVIEW_REQUIRED", decided.getDecision());
         assertEquals(0, new BigDecimal("640").compareTo(decided.getScore()));
         assertEquals("R1, R2", decided.getDetail());
@@ -1590,7 +1598,7 @@ class CreditDecisionLoanServiceDbTest {
                     }
                     return reply(complete("{\"recommendation\":\"AUTO_APPROVE\"}", body));
                 }, published::add, CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch,
-                mock(CreditDecisionDelegatedAuthority.class));
+                mock(CreditDecisionDelegatedAuthority.class), transactions);
 
         final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
         try {

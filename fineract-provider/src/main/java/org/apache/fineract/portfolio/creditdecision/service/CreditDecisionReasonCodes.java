@@ -75,12 +75,12 @@ public final class CreditDecisionReasonCodes {
         if (text.contains("kill switch")) {
             return KILL_SWITCH;
         }
-        // revalidation tags before POLICY_HOLD — "held"/"not sent" must not mask concurrent/arrears/status messages
-        if (text.contains("concurrent") || text.contains("open loan")) {
-            return REVALIDATION_CONCURRENT_LOANS;
-        }
+        // revalidation tags before POLICY_HOLD — arrears before "open loan" (arrears messages also say "open loans")
         if (text.contains("arrears") || text.contains("overdue")) {
             return REVALIDATION_ARREARS;
+        }
+        if (text.contains("concurrent") || text.contains("open loan")) {
+            return REVALIDATION_CONCURRENT_LOANS;
         }
         if (text.contains("no longer waiting for approval") || text.contains("status changed")) {
             return REVALIDATION_STATUS_CHANGED;
