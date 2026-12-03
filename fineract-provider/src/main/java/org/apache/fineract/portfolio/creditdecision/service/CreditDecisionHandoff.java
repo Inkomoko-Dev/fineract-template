@@ -24,9 +24,9 @@ import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome;
 
 /**
  * Decides what CBS may do with an engine reply, from its outcome (GO / NO-GO) and its recommended action (proceed, reject,
- * full DD). Only two combinations are automated: GO with proceed, which skips IC review, and NO-GO with reject, which
- * rejects the application. Everything else is routed to manual review and says why. A GO is never taken as approval on
- * its own, and full DD is never treated as a rejection.
+ * full DD). Only two combinations are automated: GO with proceed (AUTO_APPROVE — routes to the last IC review after Due
+ * Diligence, CGLT-876) and NO-GO with reject (rejects the application). Everything else is routed to manual review and
+ * says why. A GO is never final approval on its own, and full DD is never treated as a rejection.
  */
 public final class CreditDecisionHandoff {
 
