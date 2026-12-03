@@ -37,6 +37,7 @@ import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionDelega
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionExceptionOverride;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionKillSwitch;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLoanService;
+import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLogExcelExporter;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLogReader;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionMetrics;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionPolicyWorkflow;
@@ -69,7 +70,8 @@ class CreditDecisionApiPermissionTest {
         service = mock(CreditDecisionService.class);
         workflow = mock(CreditDecisionPolicyWorkflow.class);
         api = new CreditDecisionApiResource(context, service, workflow, mock(CreditDecisionLogReader.class),
-                mock(CreditDecisionLoanService.class), mock(CreditDecisionDelegatedAuthority.class), mock(CreditDecisionKillSwitch.class),
+                mock(CreditDecisionLogExcelExporter.class), mock(CreditDecisionLoanService.class),
+                mock(CreditDecisionDelegatedAuthority.class), mock(CreditDecisionKillSwitch.class),
                 mock(CreditDecisionExceptionOverride.class), mock(CreditDecisionMetrics.class),
                 mock(DefaultToApiJsonSerializer.class), new FromJsonHelper());
     }

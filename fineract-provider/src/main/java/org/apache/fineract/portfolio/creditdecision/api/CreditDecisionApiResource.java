@@ -440,6 +440,15 @@ public class CreditDecisionApiResource {
         return toApiJsonSerializer.serialize(service.connection());
     }
 
+    @GET
+    @Path("connection/history")
+    @Produces({ MediaType.APPLICATION_JSON })
+    @Operation(summary = "Connection setting changes: who changed what, when, with before and after values, newest first")
+    public String connectionHistory() {
+        read();
+        return toApiJsonSerializer.serialize(service.connectionHistory());
+    }
+
     @PUT
     @Path("connection")
     @Consumes({ MediaType.APPLICATION_JSON })
