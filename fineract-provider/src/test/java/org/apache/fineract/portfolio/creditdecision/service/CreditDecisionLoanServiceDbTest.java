@@ -1276,9 +1276,11 @@ class CreditDecisionLoanServiceDbTest {
 
         jdbc.update("INSERT INTO m_image (location) VALUES ('clients/face.jpg'), ('owners/owner.jpg')");
         jdbc.update("UPDATE m_client SET image_id = 1 WHERE id = ?", clientId);
-        jdbc.update("INSERT INTO m_client_identifier (client_id, document_type_id, document_key, status, active) VALUES (?, ?, '12345678', 100, 1)",
-                clientId, nationalId);
-        final long identifierId = jdbc.queryForObject("SELECT id FROM m_client_identifier WHERE client_id = ?", Long.class, clientId);
+        // active = 200 matches ClientIdentifierStatus.ACTIVE (not 1); a newer inactive row must not win
+        jdbc.update("INSERT INTO m_client_identifier (client_id, document_type_id, document_key, status, active) VALUES "
+                + "(?, ?, '12345678', 200, 200), (?, ?, '99999999', 100, NULL)", clientId, nationalId, clientId, nationalId);
+        final long identifierId = jdbc.queryForObject(
+                "SELECT id FROM m_client_identifier WHERE client_id = ? AND document_key = '12345678'", Long.class, clientId);
         jdbc.update("INSERT INTO m_document (parent_entity_type, parent_entity_id, name, file_name, location, document_type_cv_id) "
                 + "VALUES ('client_identifiers', ?, 'National ID front', 'id-front.jpg', 'ids/front.jpg', "
                 + "(SELECT id FROM m_code_value WHERE code_value = 'ID Front'))", identifierId);

@@ -276,8 +276,9 @@ public class CreditDecisionLoanFacts {
         }
 
         /**
-         * Active client identifier when one is marked active, otherwise the newest row. Only source-held type/number —
-         * never invents a verification status.
+         * Active client identifier when one is marked active ({@code active = 200}, matching
+         * {@code ClientIdentifierStatus.ACTIVE}), otherwise the newest row. Only source-held type/number — never invents
+         * a verification status.
          */
         private Map<String, Object> identifier() {
             if (!identifierLoaded) {
@@ -287,7 +288,7 @@ public class CreditDecisionLoanFacts {
                     final List<Map<String, Object>> rows = jdbc.queryForList(
                             "SELECT ci.id, ci.document_key, cv.code_value AS document_type FROM m_client_identifier ci "
                                     + "JOIN m_code_value cv ON cv.id = ci.document_type_id WHERE ci.client_id = ? "
-                                    + "ORDER BY CASE WHEN ci.active = 1 THEN 0 ELSE 1 END, ci.id DESC LIMIT 1",
+                                    + "ORDER BY CASE WHEN ci.active = 200 THEN 0 ELSE 1 END, ci.id DESC LIMIT 1",
                             id);
                     identifier = rows.isEmpty() ? null : rows.get(0);
                 }
