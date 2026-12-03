@@ -23,8 +23,9 @@ import java.util.Locale;
 
 /**
  * What the decision engine can direct the core banking system to do with an application. These are the directives in
- * the Credit Scoring Process Flow (Option A): AUTO_APPROVE bypasses IC review and goes to the contract, IC_REVIEW_REQUIRED
- * goes through the IC levels, INELIGIBLE is rejected.
+ * the Credit Scoring Process Flow: AUTO_APPROVE (GO) completes Due Diligence and enters at the last applicable IC review
+ * level; IC_REVIEW_REQUIRED (REVIEW) completes Due Diligence and enters at IC Level 1; INELIGIBLE is rejected. Final IC
+ * review is still required for GO — the outcome does not itself approve the loan (CGLT-876).
  */
 public final class CreditDecisionOutcome {
 

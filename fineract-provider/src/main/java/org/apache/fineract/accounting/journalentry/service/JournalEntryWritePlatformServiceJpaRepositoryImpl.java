@@ -79,8 +79,6 @@ import org.apache.fineract.organisation.office.domain.Office;
 import org.apache.fineract.organisation.office.domain.OfficeRepositoryWrapper;
 import org.apache.fineract.organisation.office.domain.OrganisationCurrencyRepositoryWrapper;
 import org.apache.fineract.portfolio.address.service.ClientAddressLocationValidator;
-import org.apache.fineract.portfolio.businessevent.domain.loan.transaction.LoanJournalEntryCreatedBusinessEvent;
-import org.apache.fineract.portfolio.businessevent.service.BusinessEventNotifierService;
 import org.apache.fineract.portfolio.client.domain.Client;
 import org.apache.fineract.portfolio.client.domain.ClientAddressRepositoryWrapper;
 import org.apache.fineract.portfolio.client.domain.ClientTransaction;
@@ -139,7 +137,6 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
     private final ApplicationEventPublisher eventPublisher;
     private final AfterCommitExecutor afterCommitExecutor;
     private final ClientAddressRepositoryWrapper clientAddressRepositoryWrapper;
-    private final BusinessEventNotifierService businessEventNotifierService;
     private final LoanTransactionRepository loanTransactionRepository;
     private final EntityDisbursementDefaultsService entityDisbursementDefaultsService;
     private final ClientAddressLocationValidator clientAddressLocationValidator;
@@ -529,25 +526,6 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
             accountingProcessorForLoan.createJournalEntriesForLoan(loanDTO);
             // ensure to post only after the commit
             afterCommitExecutor.execute(() -> postHookForLoanJournalEntries(loanDTO));
-            // captures every transaction type this call journals, not just disbursement — independent of the webhook above
-            // afterCommitExecutor.execute(() -> notifyOdooOfNewLoanTransactions(loanDTO));
-        }
-    }
-
-    // fires one event per postable transaction so OdooServiceImpl's real-time listener covers every transaction
-    // type that reaches this method, not only disbursement; own try/catch per transaction so one bad id can't
-    // block the rest, same resilience pattern as OdooServiceImpl's own afterCommit tasks
-    // Call site is commented out. Kept so it can be turned back on; ErrorProne otherwise fails the build.
-    @SuppressWarnings("UnusedMethod")
-    private void notifyOdooOfNewLoanTransactions(LoanDTO loanDTO) {
-        for (final LoanTransactionDTO loanTransactionDTO : loanDTO.getNewLoanTransactions()) {
-            if (!ODOO_POSTABLE_TRANSACTION_TYPES.contains(loanTransactionDTO.getTransactionType().id())) continue; // not a transaction to post
-            try {
-                businessEventNotifierService
-                        .notifyPostBusinessEvent(new LoanJournalEntryCreatedBusinessEvent(Long.valueOf(loanTransactionDTO.getTransactionId())));
-            } catch (Exception e) {
-                log.error("Failed to notify Odoo listeners for loan transaction " + loanTransactionDTO.getTransactionId(), e);
-            }
         }
     }
 
