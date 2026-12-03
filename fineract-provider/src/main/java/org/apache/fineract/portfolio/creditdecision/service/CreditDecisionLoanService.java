@@ -1120,23 +1120,6 @@ public class CreditDecisionLoanService {
         return ts == null ? null : ts.toLocalDateTime().toString();
     }
 
-    private static void applyReplyContract(final LogEntryData entry, final CreditDecisionEngineReply reply, final String workflowState) {
-        entry.setDecisionId(reply.getDecisionId());
-        entry.setDecisionScenario(reply.getDecisionScenario());
-        entry.setTrancheNumber(reply.getTrancheNumber());
-        entry.setRecommendedAction(reply.getRecommendedAction());
-        entry.setFailedRulesJson(reply.getFailedRulesJson());
-        entry.setPassedRulesJson(reply.getPassedRulesJson());
-        entry.setNotApplicableRulesJson(reply.getNotApplicableRulesJson());
-        entry.setDeferredRulesJson(reply.getDeferredRulesJson());
-        entry.setFailureReasonsJson(reply.getFailureReasonsJson());
-        entry.setMissingFieldsJson(reply.getMissingFieldsJson());
-        entry.setPolicyVersion(reply.getPolicyVersion());
-        entry.setDecisionTimestamp(reply.getDecisionTimestamp());
-        entry.setAssessmentStatus(reply.getAssessmentStatus());
-        entry.setWorkflowState(workflowState);
-    }
-
     /**
      * Uses the offices the user is allowed to act in (the same scope the rest of the platform applies, which includes
      * multi-office users). Fails closed: a loan with no office, or a user with no office scope, is refused.
