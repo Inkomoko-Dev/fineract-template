@@ -29,6 +29,9 @@ import java.util.Map;
 import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
+import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.apache.fineract.organisation.office.domain.OfficeAccessPredicate;
+import org.apache.fineract.organisation.office.domain.OfficeAccessScope;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogCounts;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogEntryData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogFilter;
@@ -50,6 +53,8 @@ public class CreditDecisionLogReader {
     public static final int DEFAULT_PAGE_SIZE = 25;
     public static final int MAX_PAGE_SIZE = 100;
     public static final int MAX_EXPORT_ROWS = 5000;
+    /** The root office: every office hierarchy starts with it. */
+    private static final String ROOT_OFFICE = ".";
 
     private static final Set<String> DECISIONS = Set.of(CreditDecisionOutcome.AUTO_APPROVE, CreditDecisionOutcome.IC_REVIEW_REQUIRED,
             CreditDecisionOutcome.INELIGIBLE, "NONE");
@@ -65,6 +70,7 @@ public class CreditDecisionLogReader {
             + "decision_timestamp, assessment_status, workflow_state, duplicate_conflict";
 
     private final JdbcTemplate jdbcTemplate;
+    private final PlatformSecurityContext context;
 
     /** The conditions of a query and the values that go with them. */
     static final class Where {
@@ -120,10 +126,15 @@ public class CreditDecisionLogReader {
                 (rs, i) -> entry(rs, true, withPayloads), narrowed.args.toArray());
     }
 
-    /** What a column holds, for the filters to offer. Capped, since a model version is free text from the engine. */
+    /**
+     * What a column holds, for the filters to offer. Capped, since a model version is free text from the engine. Only the
+     * entries the user may see count, so values from other offices do not show up.
+     */
     private List<String> distinct(final String column) {
-        return jdbcTemplate.queryForList("SELECT DISTINCT " + column + " FROM m_credit_decision_log WHERE " + column
-                + " IS NOT NULL AND " + column + " <> '' ORDER BY " + column + " LIMIT 50", String.class);
+        final Where scope = new Where();
+        officeScope(scope);
+        return jdbcTemplate.queryForList("SELECT DISTINCT " + column + " FROM m_credit_decision_log" + scope.sql + " AND " + column
+                + " IS NOT NULL AND " + column + " <> '' ORDER BY " + column + " LIMIT 50", String.class, scope.args.toArray());
     }
 
     /**
@@ -132,8 +143,11 @@ public class CreditDecisionLogReader {
      */
     @Transactional(readOnly = true)
     public LogEntryData entry(final Long id, final boolean withPayloads) {
-        final List<LogEntryData> rows = jdbcTemplate.query("SELECT * FROM m_credit_decision_log WHERE id = ?",
-                (rs, i) -> entry(rs, true, withPayloads), id);
+        final Where where = new Where();
+        where.and("id = ?", id);
+        officeScope(where);
+        final List<LogEntryData> rows = jdbcTemplate.query("SELECT * FROM m_credit_decision_log" + where.sql,
+                (rs, i) -> entry(rs, true, withPayloads), where.args.toArray());
         if (rows.isEmpty()) {
             throw new CreditDecisionLogNotFoundException(id);
         }
@@ -223,7 +237,23 @@ public class CreditDecisionLogReader {
             where.and("(decision_date <= ? OR (decision_date IS NULL AND created_on < ?))", java.sql.Date.valueOf(to),
                     Timestamp.valueOf(to.plusDays(1).atStartOfDay()));
         }
+        officeScope(where);
         return where;
+    }
+
+    /**
+     * Only entries whose loan is in one of the user's offices. A user whose scope is the root office sees every entry, as
+     * everywhere else on the platform. Anyone else fails closed: an entry with no loan, or a loan with no office, is not shown.
+     */
+    private void officeScope(final Where where) {
+        final OfficeAccessScope scope = context.officeAccessScope();
+        if (scope.covers(ROOT_OFFICE)) {
+            return;
+        }
+        final OfficeAccessPredicate access = scope.predicate("co.hierarchy", "go.hierarchy");
+        where.and("loan_id IN (SELECT l.id FROM m_loan l LEFT JOIN m_client c ON c.id = l.client_id "
+                + "LEFT JOIN m_office co ON co.id = c.office_id LEFT JOIN m_group g ON g.id = l.group_id "
+                + "LEFT JOIN m_office go ON go.id = g.office_id WHERE " + access.getSql() + ")", access.getArguments());
     }
 
     private LogCounts counts(final Where base) {

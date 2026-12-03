@@ -214,6 +214,24 @@ public class CreditDecisionService {
                 }, profileId);
     }
 
+    /**
+     * Connection settings are shared by every profile, so their audit rows have no profile_id. Newest first (CGLT-846
+     * R3-32).
+     */
+    @Transactional(readOnly = true)
+    public List<AuditData> connectionHistory() {
+        return jdbcTemplate.query(
+                "SELECT id, version_no, action, field_name, old_value, new_value, acted_by, acted_on FROM m_credit_decision_audit "
+                        + "WHERE profile_id IS NULL AND action = 'CONNECTION_CHANGED' ORDER BY acted_on DESC, id DESC",
+                (rs, i) -> {
+                    final int versionNo = rs.getInt("version_no");
+                    final Integer version = rs.wasNull() ? null : versionNo;
+                    return new AuditData(rs.getLong("id"), version, rs.getString("action"), rs.getString("field_name"),
+                            rs.getString("old_value"), rs.getString("new_value"), rs.getString("acted_by"),
+                            iso(rs.getTimestamp("acted_on")));
+                });
+    }
+
     @Transactional(readOnly = true)
     public ConnectionData connection() {
         return jdbcTemplate.queryForObject(
@@ -424,8 +442,9 @@ public class CreditDecisionService {
                 }, profileId, PENDING, CommandProcessingResultType.REJECTED.getValue());
         for (final Object[] row : closed) {
             final int versionNo = (Integer) row[0];
+            final Long taskId = row[1] == null ? null : ((Number) row[1]).longValue();
             final String by = row[2] == null ? "a checker" : (String) row[2];
-            final String reason = row[1] == null ? "Returned: its approval task was deleted from the Checker Inbox"
+            final String reason = taskId == null ? "Returned: its approval task was deleted from the Checker Inbox"
                     : "Returned: rejected by " + by + " in the Checker Inbox";
             final VersionRow version = version(profileId, versionNo);
             jdbcTemplate.update("UPDATE m_credit_decision_profile_version SET status = ?, reason = ?, decided_by = ?, decided_on = ?, "
