@@ -38,6 +38,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
+import org.springframework.transaction.PlatformTransactionManager;
 
 class CreditDecisionExceptionOfficeScopeTest {
 
@@ -55,7 +56,8 @@ class CreditDecisionExceptionOfficeScopeTest {
 
         final CreditDecisionLoanService service = new CreditDecisionLoanService(jdbc, context, profiles,
                 mock(CreditDecisionLoanFacts.class), mock(CreditDecisionEngineTransport.class), e -> {},
-                CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), mock(CreditDecisionKillSwitch.class));
+                CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), mock(CreditDecisionKillSwitch.class),
+                mock(CreditDecisionDelegatedAuthority.class), mock(PlatformTransactionManager.class));
         service.exceptions();
 
         final ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
