@@ -277,7 +277,7 @@ public class CreditDecisionApiResource {
     @Operation(summary = "Whether a loan application needs an automated credit decision, its verification and the engine outcome")
     public String loanDecision(@PathParam("loanId") final Long loanId) {
         context.authenticatedUser().validateHasReadPermission(LOAN_RESOURCE);
-        return toApiJsonSerializer.serialize(loanService.status(loanId));
+        return toApiJsonSerializer.serialize(loanService.read(loanId));
     }
 
     @GET
@@ -403,6 +403,7 @@ public class CreditDecisionApiResource {
     @Operation(summary = "Say whether a loan application needs an automated credit decision")
     public String flagLoan(@PathParam("loanId") final Long loanId, final String body) {
         context.authenticatedUser().validateHasPermissionTo("UPDATE_CREDITDECISIONLOAN");
+        loanService.assertAccess(loanId);
         return toApiJsonSerializer.serialize(loanService.setRequired(loanId, parse(body, FlagRequest.class).isRequired()));
     }
 
@@ -413,6 +414,8 @@ public class CreditDecisionApiResource {
     @Operation(summary = "command=verify or unverify the application details, or send the request to the decision engine")
     public String loanCommand(@PathParam("loanId") final Long loanId, @QueryParam("command") @DefaultValue("") final String command,
             final String body) {
+        // a command changes the decision, so it is refused for an application outside the user's offices
+        loanService.assertAccess(loanId);
         switch (command) {
             case "verify":
                 context.authenticatedUser().validateHasPermissionTo("VERIFY_CREDITDECISIONLOAN");

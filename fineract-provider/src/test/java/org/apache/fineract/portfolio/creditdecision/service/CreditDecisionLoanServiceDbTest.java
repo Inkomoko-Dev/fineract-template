@@ -18,6 +18,7 @@
  */
 package org.apache.fineract.portfolio.creditdecision.service;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -44,13 +45,18 @@ import liquibase.database.DatabaseFactory;
 import liquibase.database.jvm.JdbcConnection;
 import liquibase.resource.FileSystemResourceAccessor;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
+import org.apache.fineract.infrastructure.security.exception.NoAuthorizationException;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.apache.fineract.organisation.office.domain.OfficeAccessScope;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionCatalogue;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.CreateProfileRequest;
+import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogFilter;
+import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogPageData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.ProfileData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.SaveDraftRequest;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.LoanDecisionData;
+import org.apache.fineract.portfolio.creditdecision.exception.CreditDecisionLogNotFoundException;
 import org.apache.fineract.portfolio.loanaccount.exception.LoanNotFoundException;
 import org.apache.fineract.useradministration.domain.AppUser;
 import org.junit.jupiter.api.AfterEach;
@@ -145,10 +151,13 @@ class CreditDecisionLoanServiceDbTest {
                 + "date_value DATE NULL, string_value VARCHAR(100) NULL, enabled TINYINT(1), is_trap_door TINYINT(1), "
                 + "description VARCHAR(500))");
         jdbc.execute("CREATE TABLE m_code_value (id BIGINT AUTO_INCREMENT PRIMARY KEY, code_value VARCHAR(100))");
-        jdbc.execute("CREATE TABLE m_client (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), date_of_birth DATE, "
-                + "submittedon_date DATE, activation_date DATE, client_classification_cv_id BIGINT)");
+        jdbc.execute("CREATE TABLE m_office (id BIGINT AUTO_INCREMENT PRIMARY KEY, hierarchy VARCHAR(100))");
+        jdbc.execute("CREATE TABLE m_group (id BIGINT AUTO_INCREMENT PRIMARY KEY, office_id BIGINT)");
+        jdbc.execute("CREATE TABLE m_client (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), office_id BIGINT, "
+                + "date_of_birth DATE, submittedon_date DATE, activation_date DATE, client_classification_cv_id BIGINT)");
         jdbc.execute("CREATE TABLE m_loan (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), client_id BIGINT, "
-                + "product_id BIGINT, loan_status_id INT, loan_decision_state INT NULL, currency_code VARCHAR(3), principal_amount_proposed DECIMAL(19,6), "
+                + "group_id BIGINT, product_id BIGINT, loan_status_id INT, loan_decision_state INT NULL, currency_code VARCHAR(3), "
+                + "principal_amount DECIMAL(19,6), principal_amount_proposed DECIMAL(19,6), disbursedon_date DATE, submittedon_date DATE, "
                 + "term_frequency INT, term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, writtenoffon_date DATE)");
         jdbc.execute("CREATE TABLE m_loan_repayment_schedule (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, duedate DATE, "
                 + "obligations_met_on_date DATE, completed_derived TINYINT(1))");
@@ -177,6 +186,8 @@ class CreditDecisionLoanServiceDbTest {
                 + "is_due_diligence_signed TINYINT(1), is_reject_due_diligence TINYINT(1), due_diligence_recommended_amount DECIMAL(19,6), "
                 + "due_diligence_term_frequency INT, due_diligence_term_period_frequency_type INT)");
         jdbc.update("INSERT INTO m_role (name) VALUES ('Super user')");
+        // the head office: every client in these tests sits in it unless a test moves it
+        jdbc.update("INSERT INTO m_office (hierarchy) VALUES ('.')");
         jdbc.update("INSERT INTO m_product_loan (name, currency_code) VALUES ('Business loan - individual', 'KES'), "
                 + "('Digital micro-loan', 'RWF')");
         product = jdbc.queryForObject("SELECT id FROM m_product_loan WHERE currency_code = 'KES'", Long.class);
@@ -192,8 +203,11 @@ class CreditDecisionLoanServiceDbTest {
         new Liquibase("CGLT-849_exception_override.xml", files, database).update("");
         new Liquibase("CGLT-849_log_next_step_widen.xml", files, database).update("");
         new Liquibase("CGLT-883_decision_log_contract.xml", files, database).update("");
+        new Liquibase("CGLT-884_assessment_snapshot.xml", files, database).update("");
 
         context = mock(PlatformSecurityContext.class);
+        // the default user sees every office; the tests that need a narrower user say so
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".")));
         actAs("credit.analyst");
         profiles = new CreditDecisionService(jdbc, context);
         facts = new CreditDecisionLoanFacts(jdbc);
@@ -258,7 +272,8 @@ class CreditDecisionLoanServiceDbTest {
     }
 
     private long client(final String accountNo) {
-        jdbc.update("INSERT INTO m_client (account_no, date_of_birth, submittedon_date) VALUES (?, '1990-05-01', '2024-11-01')", accountNo);
+        jdbc.update("INSERT INTO m_client (account_no, date_of_birth, submittedon_date, office_id) "
+                + "VALUES (?, '1990-05-01', '2024-11-01', (SELECT id FROM m_office WHERE hierarchy = '.'))", accountNo);
         return jdbc.queryForObject("SELECT id FROM m_client WHERE account_no = ?", Long.class, accountNo);
     }
 
@@ -410,6 +425,140 @@ class CreditDecisionLoanServiceDbTest {
         assertNull(reopened.getDecision());
         assertTrue(reopened.isBlocksApproval());
     }
+
+    // ---------------------------------------------------------------- what the tab shows
+
+    @Test
+    void reopeningTheDetailsClearsTheAssessmentAndItIsShownAsSupersededNotAsCurrent() {
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720,\"decisionId\":\"DEC-1\","
+                + "\"passedRules\":[{\"key\":\"amount\"}]}"));
+        service.send(loanId);
+        assertEquals(CreditDecisionLoanData.ATTEMPT_CURRENT, service.status(loanId).getAttemptState());
+        assertNull(service.status(loanId).getPriorCompleted());
+
+        final LoanDecisionData reopened = service.unverify(loanId);
+        assertEquals(CreditDecisionLoanData.ATTEMPT_NOT_SENT, reopened.getAttemptState());
+        // nothing of the old assessment is left as if it were current
+        assertNull(reopened.getDecision());
+        assertNull(reopened.getDecisionId());
+        assertNull(reopened.getPassedRulesJson());
+        assertNull(reopened.getWorkflowState());
+        assertNull(reopened.getRequestedAmount());
+        assertNull(reopened.getCurrencyCode());
+        // the completed one is kept in the log and offered as superseded, with its rules
+        assertNotNull(reopened.getPriorCompleted());
+        assertEquals("DEC-1", reopened.getPriorCompleted().getDecisionId());
+        assertEquals("AUTO_APPROVE", reopened.getPriorCompleted().getDecision());
+        assertTrue(reopened.getPriorCompleted().getPassedRulesJson().contains("amount"));
+    }
+
+    @Test
+    void theAmountsAreWhatWasAssessedNotWhatTheLoanSaysNow() {
+        final long loanId = readyApplication();
+        final long clientId = jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, loanId);
+        final long earlier = loan("A-0", clientId, product, 300, "25000");
+        jdbc.update("UPDATE m_loan SET principal_amount = 25000 WHERE id = ?", earlier);
+        jdbc.update("UPDATE m_loan SET principal_amount = 40000 WHERE id = ?", loanId);
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720}"));
+        service.send(loanId);
+
+        // the loan changes after the assessment: the tab keeps showing what was assessed
+        jdbc.update("UPDATE m_loan SET principal_amount = 99999 WHERE id = ?", loanId);
+        jdbc.update("UPDATE m_loan SET principal_amount = 1 WHERE id = ?", earlier);
+        final LoanDecisionData shown = service.status(loanId);
+        assertEquals(0, new BigDecimal("40000").compareTo(shown.getRequestedAmount()));
+        assertEquals(0, new BigDecimal("25000").compareTo(shown.getPreviousLoanAmount()));
+        assertEquals("KES", shown.getCurrencyCode());
+    }
+
+    @Test
+    void aHeldResendAfterADecisionLeavesTheCompletedOneOnRecordAndIsNotPresentedAsANewOne() {
+        final long loanId = readyApplication();
+        extendedLifecycle(true);
+        stage(loanId, 1000);
+        engine.script.add(reply("{\"recommendation\":\"IC_REVIEW_REQUIRED\",\"score\":640,\"decisionId\":\"DEC-1\"}"));
+        service.send(loanId);
+        assertEquals(CreditDecisionLoanData.ATTEMPT_CURRENT, service.status(loanId).getAttemptState());
+
+        // the bureau report is taken away, so the next send is held back for missing details
+        jdbc.update("DELETE FROM m_transunion_crb_header WHERE loan_id = ?", loanId);
+        assertThrows(GeneralPlatformDomainRuleException.class, () -> service.send(loanId));
+
+        final LoanDecisionData held = service.status(loanId);
+        assertEquals(CreditDecisionLoanData.ATTEMPT_HELD_AFTER_DECISION, held.getAttemptState());
+        assertTrue(held.getErrorMessage().startsWith("Missing details"), held.getErrorMessage());
+        assertEquals(CreditDecisionLoanData.DECIDED, held.getRequestStatus());
+        assertEquals("DEC-1", held.getPriorCompleted().getDecisionId());
+    }
+
+    @Test
+    void aHoldBeforeAnyAssessmentSaysWhatIsMissingInsteadOfShowingNothing() {
+        final long loanId = applicant("A-1");
+        profile("LIVE", "amount", "bscore");
+        connectEngine();
+        service.setRequired(loanId, true);
+        service.verify(loanId, null);
+        assertThrows(GeneralPlatformDomainRuleException.class, () -> service.send(loanId));
+
+        final LoanDecisionData held = service.status(loanId);
+        assertEquals(CreditDecisionLoanData.ATTEMPT_HELD, held.getAttemptState());
+        assertTrue(held.getErrorMessage().contains("Missing details"), held.getErrorMessage());
+        assertNull(held.getPriorCompleted());
+    }
+
+    @Test
+    void theDecisionIsRefusedOutsideTheUsersOfficesAndForAnApplicationWithNoOffice() {
+        final long loanId = readyApplication();
+        // no office on the application: refused even for a user who may see every office
+        jdbc.update("UPDATE m_client SET office_id = NULL WHERE id = (SELECT client_id FROM m_loan WHERE id = ?)", loanId);
+        assertThrows(NoAuthorizationException.class, () -> service.read(loanId));
+        assertThrows(NoAuthorizationException.class, () -> service.history(loanId));
+
+        inOffice(loanId, ".2.");
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".1.")));
+        assertThrows(NoAuthorizationException.class, () -> service.read(loanId));
+        assertThrows(NoAuthorizationException.class, () -> service.history(loanId));
+        assertThrows(NoAuthorizationException.class, () -> service.assertAccess(loanId));
+
+        // a user who works in both .1. and .2. (a multi-office user) can see it, and so can the root office
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".1.", ".2.")));
+        assertEquals(loanId, service.read(loanId).getLoanId());
+        assertDoesNotThrow(() -> service.history(loanId));
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".")));
+        assertEquals(loanId, service.read(loanId).getLoanId());
+    }
+
+    @Test
+    void theLogShowsOnlyTheEntriesOfTheUsersOffices() {
+        final long mine = readyApplication();
+        inOffice(mine, ".1.");
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720}"));
+        service.send(mine);
+        final long theirs = readyApplication("A-2");
+        inOffice(theirs, ".2.");
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720}"));
+        service.send(theirs);
+        final long theirsLog = jdbc.queryForObject("SELECT id FROM m_credit_decision_log WHERE loan_id = ?", Long.class, theirs);
+
+        final CreditDecisionLogReader logs = new CreditDecisionLogReader(jdbc, context);
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".1.")));
+        final LogPageData page = logs.page(new LogFilter());
+        assertEquals(1, page.getTotal());
+        assertEquals(mine, page.getContent().get(0).getLoanId());
+        assertEquals(1, logs.forExport(new LogFilter()).size());
+        assertThrows(CreditDecisionLogNotFoundException.class, () -> logs.entry(theirsLog));
+
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".")));
+        assertEquals(2, logs.page(new LogFilter()).getTotal());
+        assertEquals(theirs, logs.entry(theirsLog).getLoanId());
+    }
+
+    /** Puts the client of this application in the office with this hierarchy. */
+    private void inOffice(final long loanId, final String hierarchy) {
+        jdbc.update("INSERT INTO m_office (hierarchy) VALUES (?)", hierarchy);
+        final long office = jdbc.queryForObject("SELECT MAX(id) FROM m_office", Long.class);
+        jdbc.update("UPDATE m_client SET office_id = ? WHERE id = (SELECT client_id FROM m_loan WHERE id = ?)", office, loanId);
 
     // ---------------------------------------------------------- engine contract and handoff (CGLT-883 review)
 
