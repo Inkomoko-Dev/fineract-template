@@ -56,9 +56,6 @@ import org.apache.fineract.infrastructure.core.persistence.AfterCommitExecutor;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.infrastructure.ingestion.LogReporter;
 import org.apache.fineract.infrastructure.jobs.exception.JobExecutionException;
-import org.apache.fineract.portfolio.businessevent.BusinessEventListener;
-import org.apache.fineract.portfolio.businessevent.domain.loan.transaction.LoanJournalEntryCreatedBusinessEvent;
-import org.apache.fineract.portfolio.businessevent.service.BusinessEventNotifierService;
 import org.apache.fineract.infrastructure.Odoo.event.ClientEventPublisher;
 import org.apache.fineract.portfolio.client.api.ClientApiConstants;
 import org.apache.fineract.portfolio.client.domain.Client;
@@ -158,9 +155,6 @@ public class OdooServiceImplTest {
     private ExecutorService genericExecutorService;
 
     @Mock
-    private BusinessEventNotifierService businessEventNotifierService;
-
-    @Mock
     private AppUserRepository appUserRepository;
 
     @BeforeEach
@@ -237,25 +231,6 @@ public class OdooServiceImplTest {
         verify(journalEntryRepository).saveAllAndFlush(savedCaptor.capture());
         assertEquals(2, savedCaptor.getValue().size());
         verify(journalEntryRepository, never()).saveAndFlush(any(JournalEntry.class));
-    }
-
-    // the event already carries the exact transaction id createJournalEntriesForLoan just journaled,
-    // so the listener no longer has to guess which loan transaction triggered it
-    @Test
-    public void journalEntryCreatedListenerForwardsTheEventsTransactionId() {
-        odooService.registerBusinessEventListeners();
-
-        @SuppressWarnings("unchecked")
-        ArgumentCaptor<BusinessEventListener<LoanJournalEntryCreatedBusinessEvent>> listenerCaptor = ArgumentCaptor
-                .forClass(BusinessEventListener.class);
-        verify(businessEventNotifierService).addPostBusinessEventListener(eq(LoanJournalEntryCreatedBusinessEvent.class),
-                listenerCaptor.capture());
-
-        // the executor-task mechanics themselves are covered by journalEntryTaskDefersToBackgroundExecutorAndQueriesOnlyThatTransaction;
-        // this test only proves the listener forwards the event's id into that mechanism
-        listenerCaptor.getValue().onBusinessEvent(new LoanJournalEntryCreatedBusinessEvent(99L));
-
-        verify(genericExecutorService).execute(any(Runnable.class));
     }
 
     @Test

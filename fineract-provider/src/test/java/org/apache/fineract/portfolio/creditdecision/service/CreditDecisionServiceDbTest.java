@@ -42,6 +42,7 @@ import liquibase.resource.FileSystemResourceAccessor;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.apache.fineract.organisation.office.domain.OfficeAccessScope;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.ActiveProfileData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.AuditData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.EffectiveRuleData;
@@ -136,8 +137,9 @@ class CreditDecisionServiceDbTest {
         new Liquibase("CGLT-883_decision_log_contract.xml", parts, database).update("");
 
         context = mock(PlatformSecurityContext.class);
+        when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(List.of(".")));
         service = new CreditDecisionService(jdbc, context);
-        logs = new CreditDecisionLogReader(jdbc);
+        logs = new CreditDecisionLogReader(jdbc, context);
         actAs("credit.analyst");
     }
 
@@ -965,5 +967,12 @@ class CreditDecisionServiceDbTest {
                 "SELECT COUNT(*) FROM m_credit_decision_audit WHERE action = 'CONNECTION_CHANGED' AND field_name = 'endpointUrl' "
                         + "AND new_value = 'https://engine.example/decisions' AND acted_by = 'credit.analyst' AND profile_id IS NULL",
                 Integer.class));
+
+        final List<AuditData> connectionHistory = service.connectionHistory();
+        assertFalse(connectionHistory.isEmpty());
+        assertEquals("CONNECTION_CHANGED", connectionHistory.get(0).getAction());
+        assertEquals("endpointUrl", connectionHistory.get(0).getField());
+        assertEquals("https://engine.example/decisions", connectionHistory.get(0).getNewValue());
+        assertEquals("credit.analyst", connectionHistory.get(0).getActedBy());
     }
 }
