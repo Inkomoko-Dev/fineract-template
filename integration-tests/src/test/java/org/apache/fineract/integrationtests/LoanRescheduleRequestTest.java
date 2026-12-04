@@ -18,6 +18,7 @@
  */
 package org.apache.fineract.integrationtests;
 
+import static io.restassured.RestAssured.given;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,6 +28,7 @@ import io.restassured.builder.RequestSpecBuilder;
 import io.restassured.builder.ResponseSpecBuilder;
 import io.restassured.http.ContentType;
 import io.restassured.path.json.JsonPath;
+import io.restassured.response.Response;
 import io.restassured.specification.RequestSpecification;
 import io.restassured.specification.ResponseSpecification;
 import java.math.BigDecimal;
@@ -36,6 +38,11 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.apache.fineract.integrationtests.common.ClientHelper;
 import org.apache.fineract.integrationtests.common.CollateralManagementHelper;
 import org.apache.fineract.integrationtests.common.LoanRescheduleRequestHelper;
@@ -403,6 +410,86 @@ public class LoanRescheduleRequestTest {
                 "/fineract-provider/api/v1/rescheduleloans?" + Utils.TENANT_IDENTIFIER, body,
                 "errors.userMessageGlobalisationCode");
         assertTrue(errors.stream().anyMatch(code -> code.contains("incompatible.with.preserve.loan.term.duration")));
+    }
+
+    @Test
+    void simultaneousCreatesAndApprovalsApplyOnlyOneReschedule() throws Exception {
+        final LoanRescheduleRequestTestBuilder builder = new LoanRescheduleRequestTestBuilder().updateGraceOnPrincipal(null)
+                .updateGraceOnInterest(null).updateExtraTerms("2");
+        final String createUrl = "/fineract-provider/api/v1/rescheduleloans?command=reschedule&" + Utils.TENANT_IDENTIFIER;
+        final String body = withIgnoreCharges(builder.build(this.loanId.toString()));
+        final List<Response> creations = submitConcurrently(() -> given().spec(requestSpec).body(body).post(createUrl));
+        final Response created = assertSingleSuccess(creations, "loan.already.has.pending.reschedule.request");
+        final int requestId = created.jsonPath().getInt("resourceId");
+
+        final String approveUrl = "/fineract-provider/api/v1/rescheduleloans/" + requestId + "?command=approve&" + Utils.TENANT_IDENTIFIER;
+        final String approval = builder.getApproveLoanRescheduleRequestJSON();
+        final List<Response> approvals = submitConcurrently(() -> given().spec(requestSpec).body(approval).post(approveUrl));
+        assertSingleSuccess(approvals, "request.is.not.in.submitted.and.pending.state");
+        assertEquals(14, repaymentDueDates().size() - 1);
+    }
+
+    @Test
+    void successiveExtensionsUseTheCurrentApprovedSchedule() {
+        final int originalCount = repaymentDueDates().size() - 1;
+        final LoanRescheduleRequestTestBuilder builder = new LoanRescheduleRequestTestBuilder().updateGraceOnPrincipal(null)
+                .updateGraceOnInterest(null).updateExtraTerms("2");
+        final String body = withIgnoreCharges(builder.build(this.loanId.toString()));
+        for (int expectedCount : List.of(originalCount + 2, originalCount + 4)) {
+            final Integer requestId = this.loanRescheduleRequestHelper.createLoanRescheduleRequest(body);
+            final List<?> preview = Utils.performServerGet(requestSpec, responseSpec,
+                    "/fineract-provider/api/v1/rescheduleloans/" + requestId + "?command=previewLoanReschedule&" + Utils.TENANT_IDENTIFIER,
+                    "periods.dueDate");
+            assertEquals(expectedCount, preview.size() - 1);
+            this.loanRescheduleRequestHelper.approveLoanRescheduleRequest(requestId, builder.getApproveLoanRescheduleRequestJSON());
+            final List<?> approved = repaymentDueDates();
+            assertEquals(preview.subList(1, preview.size()), approved.subList(1, approved.size()));
+            assertEquals(expectedCount, this.loanTransactionHelper.getLoanDetail(requestSpec, generalResponseSpec, loanId,
+                    "numberOfRepayments"));
+        }
+    }
+
+    @Test
+    void approvalRefreshesOverdueSummaryImmediately() {
+        final LoanRescheduleRequestTestBuilder builder = new LoanRescheduleRequestTestBuilder().updateGraceOnPrincipal(null)
+                .updateGraceOnInterest(null).updateExtraTerms("2");
+        final Integer requestId = this.loanRescheduleRequestHelper.createLoanRescheduleRequest(
+                withIgnoreCharges(builder.build(this.loanId.toString())));
+        this.loanRescheduleRequestHelper.approveLoanRescheduleRequest(requestId, builder.getApproveLoanRescheduleRequestJSON());
+
+        final Number overdue = (Number) this.loanTransactionHelper.getLoanSummary(requestSpec, generalResponseSpec, loanId)
+                .get("totalOverdue");
+        assertTrue(overdue != null && overdue.doubleValue() > 0, "Approval must refresh arrears for unpaid past-due installments");
+        final List<?> outstanding = (List<?>) this.loanTransactionHelper.getLoanDetail(requestSpec, generalResponseSpec, loanId,
+                "repaymentSchedule.periods.totalOutstandingForPeriod");
+        final BigDecimal installmentOutstanding = outstanding.stream().skip(1).filter(Number.class::isInstance)
+                .map(amount -> new BigDecimal(amount.toString())).reduce(BigDecimal.ZERO, BigDecimal::add);
+        assertEquals(0, installmentOutstanding.compareTo(new BigDecimal(overdue.toString())));
+        assertEquals(Boolean.TRUE, this.loanTransactionHelper.getLoanDetail(requestSpec, generalResponseSpec, loanId, "inArrears"));
+    }
+
+    private static List<Response> submitConcurrently(final Callable<Response> request) throws Exception {
+        final CyclicBarrier start = new CyclicBarrier(2);
+        final ExecutorService workers = Executors.newFixedThreadPool(2);
+        final Callable<Response> synchronizedRequest = () -> {
+            start.await(10, TimeUnit.SECONDS);
+            return request.call();
+        };
+        try {
+            final var first = workers.submit(synchronizedRequest);
+            final var second = workers.submit(synchronizedRequest);
+            return List.of(first.get(60, TimeUnit.SECONDS), second.get(60, TimeUnit.SECONDS));
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    private static Response assertSingleSuccess(final List<Response> responses, final String errorCode) {
+        assertEquals(List.of(200, 400), responses.stream().map(Response::statusCode).sorted().toList());
+        final Response rejected = responses.stream().filter(response -> response.statusCode() == 400).findFirst().orElseThrow();
+        final List<String> errors = rejected.jsonPath().getList("errors.userMessageGlobalisationCode");
+        assertTrue(errors.stream().anyMatch(code -> code.endsWith(errorCode)), rejected.asString());
+        return responses.stream().filter(response -> response.statusCode() == 200).findFirst().orElseThrow();
     }
 
     private void createPreserveTermFixture(int count, int every, int frequency, String disbursement) {

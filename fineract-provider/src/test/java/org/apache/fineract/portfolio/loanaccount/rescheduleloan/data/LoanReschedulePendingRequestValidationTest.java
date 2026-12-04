@@ -18,6 +18,7 @@
  */
 package org.apache.fineract.portfolio.loanaccount.rescheduleloan.data;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -50,7 +51,7 @@ class LoanReschedulePendingRequestValidationTest {
 
     @Test
     void rejectsSecondCreateWhilePendingRequestExists() {
-        when(loanRescheduleRequestRepository.findByLoanIdAndStatusEnum(eq(438152L), eq(LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue())))
+        when(loanRescheduleRequestRepository.findPendingForUpdate(eq(438152L), eq(LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue())))
                 .thenReturn(List.of(mock(LoanRescheduleRequest.class)));
 
         final PlatformApiDataValidationException thrown = assertThrows(PlatformApiDataValidationException.class, this::validateCreate);
@@ -58,11 +59,48 @@ class LoanReschedulePendingRequestValidationTest {
                 .collect(Collectors.toList());
         assertTrue(codes.stream().anyMatch(code -> code != null && code.contains("pending.reschedule.request")),
                 "expected pending-request error but got " + codes);
+        assertEquals("This loan already has a reschedule request waiting for approval",
+                thrown.getErrors().stream().filter(error -> error.getUserMessageGlobalisationCode().contains("pending.reschedule.request"))
+                        .findFirst().orElseThrow().getDefaultUserMessage());
+    }
+
+    @Test
+    void rejectsNoChangeWithReadableMessage() {
+        final PlatformApiDataValidationException thrown = assertThrows(PlatformApiDataValidationException.class, () -> validateCreate(""));
+        assertTrue(thrown.getErrors().stream().anyMatch(error -> error.getUserMessageGlobalisationCode()
+                .endsWith("loan.reschedule.no.change.selected") && "Select at least one change to reschedule".equals(error.getDefaultUserMessage())));
+    }
+
+    @Test
+    void rejectsNullChangeWithReadableMessage() {
+        final PlatformApiDataValidationException thrown = assertThrows(PlatformApiDataValidationException.class,
+                () -> validateCreate("\"newInterestRate\":null,"));
+        assertTrue(thrown.getErrors().stream().anyMatch(error -> error.getUserMessageGlobalisationCode()
+                .endsWith("loan.reschedule.no.change.selected")));
+    }
+
+    @Test
+    void rejectsAlreadyApprovedRequestWithReadableMessage() {
+        final LoanRescheduleRequest request = mock(LoanRescheduleRequest.class);
+        when(request.getStatusEnum()).thenReturn(LoanStatus.APPROVED.getValue());
+        when(request.getSubmittedOnDate()).thenReturn(LocalDate.of(2026, 11, 19));
+        final String json = "{\"approvedOnDate\":\"19 November 2026\",\"dateFormat\":\"dd MMMM yyyy\",\"locale\":\"en\"}";
+        final JsonCommand command = JsonCommand.from(json, JsonParser.parseString(json), new FromJsonHelper(), null, null, null, null, null,
+                null, null, null, null, null, null, null);
+        final PlatformApiDataValidationException thrown = assertThrows(PlatformApiDataValidationException.class,
+                () -> validator.validateForApproveAction(command, request));
+        assertTrue(thrown.getErrors().stream().anyMatch(error -> error.getUserMessageGlobalisationCode()
+                .endsWith("request.is.not.in.submitted.and.pending.state")
+                && "This reschedule request has already been approved".equals(error.getDefaultUserMessage())));
     }
 
     private void validateCreate() {
+        validateCreate("\"newInterestRate\":\"10\",");
+    }
+
+    private void validateCreate(final String changes) {
         final String json = "{\"submittedOnDate\":\"19 November 2026\",\"rescheduleFromDate\":\"01 July 2026\",\"rescheduleReasonId\":693,"
-                + "\"overdueChargeHandling\":{\"id\":1326,\"name\":\"Ignore Charges\"},\"newInterestRate\":\"10\","
+                + "\"overdueChargeHandling\":{\"id\":1326,\"name\":\"Ignore Charges\"}," + changes
                 + "\"loanId\":\"438152\",\"dateFormat\":\"dd MMMM yyyy\",\"locale\":\"en\"}";
         final JsonCommand command = JsonCommand.from(json, JsonParser.parseString(json), new FromJsonHelper(), null, null, null, null, null,
                 null, null, null, null, null, null, null);
