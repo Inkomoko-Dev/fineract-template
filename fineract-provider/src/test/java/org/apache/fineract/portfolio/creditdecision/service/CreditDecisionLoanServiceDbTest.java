@@ -180,7 +180,7 @@ class CreditDecisionLoanServiceDbTest {
                 + "image_id BIGINT NULL, is_active TINYINT(1) DEFAULT 1)");
         jdbc.execute("CREATE TABLE m_client_other_info (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, strata_cv_id INT)");
         jdbc.execute("CREATE TABLE m_loan_disbursement_detail (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, "
-                + "expected_disbursement_date DATE NULL, actual_disbursement_date DATE NULL, principal DECIMAL(19,6) NULL)");
+                + "expected_disburse_date DATE NULL, disbursedon_date DATE NULL, principal DECIMAL(19,6) NULL)");
         jdbc.execute("CREATE TABLE m_loan_repayment_schedule (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, duedate DATE, "
                 + "obligations_met_on_date DATE, completed_derived TINYINT(1))");
         jdbc.execute("CREATE TABLE m_loan_arrears_aging (loan_id BIGINT PRIMARY KEY, total_overdue_derived DECIMAL(19,6))");
@@ -1715,7 +1715,7 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.update("INSERT INTO m_loan_decision (loan_id, is_idea_client) VALUES (?, 1)", loanId);
         jdbc.update("UPDATE m_loan SET loan_counter = 3, generic_loan_counter = 9, approved_principal = 25000, "
                 + "fixed_emi_amount = 2100.50 WHERE id = ?", loanId);
-        jdbc.update("INSERT INTO m_loan_disbursement_detail (loan_id, expected_disbursement_date, actual_disbursement_date, principal) "
+        jdbc.update("INSERT INTO m_loan_disbursement_detail (loan_id, expected_disburse_date, disbursedon_date, principal) "
                 + "VALUES (?, '2026-01-01', '2026-01-02', 10000), (?, '2026-06-01', NULL, 15000)", loanId, loanId);
         loan("A-APP-OLD", clientId, product, 600, "10000");
 
