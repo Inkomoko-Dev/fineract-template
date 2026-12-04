@@ -602,6 +602,15 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             BigDecimal annualNominalInterestRate = null;
             List<LoanTermVariationsData> loanTermVariations = new ArrayList<>();
             loan.constructLoanTermVariations(scheduleGeneratorDTO.getFloatingRateDTO(), annualNominalInterestRate, loanTermVariations);
+            final Set<Long> requestVariationIds = new HashSet<>();
+            for (LoanRescheduleRequestToTermVariationMapping mapping : loanRescheduleRequest
+                    .getLoanRescheduleRequestToTermVariationMappings()) {
+                requestVariationIds.add(mapping.getLoanTermVariations().getId());
+            }
+            if (loanTermVariations.removeIf(variation -> variation.getTermVariationType() == LoanTermVariationType.EXTEND_REPAYMENT_PERIOD
+                    && !requestVariationIds.contains(variation.getId()))) {
+                loanApplicationTerms.updateNumberOfRepayments(loan.getRepaymentScheduleInstallments().size());
+            }
             loanApplicationTerms.getLoanTermVariations().setExceptionData(loanTermVariations);
 
             /*

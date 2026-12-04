@@ -430,6 +430,26 @@ public class LoanRescheduleRequestTest {
     }
 
     @Test
+    void successiveExtensionsUseTheCurrentApprovedSchedule() {
+        final int originalCount = repaymentDueDates().size() - 1;
+        final LoanRescheduleRequestTestBuilder builder = new LoanRescheduleRequestTestBuilder().updateGraceOnPrincipal(null)
+                .updateGraceOnInterest(null).updateExtraTerms("2");
+        final String body = withIgnoreCharges(builder.build(this.loanId.toString()));
+        for (int expectedCount : List.of(originalCount + 2, originalCount + 4)) {
+            final Integer requestId = this.loanRescheduleRequestHelper.createLoanRescheduleRequest(body);
+            final List<?> preview = Utils.performServerGet(requestSpec, responseSpec,
+                    "/fineract-provider/api/v1/rescheduleloans/" + requestId + "?command=previewLoanReschedule&" + Utils.TENANT_IDENTIFIER,
+                    "periods.dueDate");
+            assertEquals(expectedCount, preview.size() - 1);
+            this.loanRescheduleRequestHelper.approveLoanRescheduleRequest(requestId, builder.getApproveLoanRescheduleRequestJSON());
+            final List<?> approved = repaymentDueDates();
+            assertEquals(preview.subList(1, preview.size()), approved.subList(1, approved.size()));
+            assertEquals(expectedCount, this.loanTransactionHelper.getLoanDetail(requestSpec, generalResponseSpec, loanId,
+                    "numberOfRepayments"));
+        }
+    }
+
+    @Test
     void approvalRefreshesOverdueSummaryImmediately() {
         final LoanRescheduleRequestTestBuilder builder = new LoanRescheduleRequestTestBuilder().updateGraceOnPrincipal(null)
                 .updateGraceOnInterest(null).updateExtraTerms("2");
