@@ -51,6 +51,7 @@ import org.apache.fineract.infrastructure.core.data.DataValidatorBuilder;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
 import org.apache.fineract.infrastructure.core.exception.PlatformDataIntegrityException;
+import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
 import org.apache.fineract.infrastructure.documentmanagement.data.DocumentData;
 import org.apache.fineract.infrastructure.documentmanagement.service.DocumentReadPlatformService;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
@@ -132,6 +133,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
     private final LoanDecisionLevelRepository loanDecisionLevelRepository;
     private final LoanApprovalMatrixLevelRepository loanApprovalMatrixLevelRepository;
     private final PermissionRepository permissionRepository;
+    private final FromJsonHelper fromJsonHelper;
 
     @Override
     public CommandProcessingResult createLoanApprovalMatrix(JsonCommand command) {
@@ -859,6 +861,47 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
     }
 
     @Override
+    @Override
+    public CommandProcessingResult completeDueDiligenceFromCreditDecision(final Long loanId) {
+        final Loan loan = this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId, true);
+        if (!loan.status().isSubmittedAndPendingApproval()) {
+            return new CommandProcessingResultBuilder().withLoanId(loanId).build();
+        }
+        if (loan.getLoanDecisionState() == null
+                || !LoanDecisionState.fromInt(loan.getLoanDecisionState()).isReviewApplication()) {
+            // Already past Review Application (idempotent for duplicate scoring replies).
+            return new CommandProcessingResultBuilder().withLoanId(loanId).build();
+        }
+        final LoanDecision loanDecision = this.loanDecisionRepository.findLoanDecisionByLoanId(loan.getId());
+        if (loanDecision == null) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.account.should.not.found.in.decision.engine",
+                    "Loan Account not found in decision engine. Operation [Due Diligence] is not allowed");
+        }
+        final PeriodFrequencyType termType = loan.repaymentScheduleDetail().getRepaymentPeriodFrequencyType();
+        final Integer termFrequency = loan.getNumberOfRepayments();
+        final Integer termPeriodFrequencyEnum = termType == null ? PeriodFrequencyType.MONTHS.getValue() : termType.getValue();
+        BigDecimal recommendedAmount = loan.getProposedPrincipal();
+        if (recommendedAmount == null && loan.getPrincpal() != null) {
+            recommendedAmount = loan.getPrincpal().getAmount();
+        }
+        final boolean ideaClient = Boolean.TRUE.equals(loanDecision.getIdeaClient());
+        final com.google.gson.JsonObject body = new com.google.gson.JsonObject();
+        body.addProperty(LoanApiConstants.dueDiligenceOnDateParameterName, DateUtils.getBusinessLocalDate().toString());
+        body.addProperty(LoanApiConstants.dueDiligenceRecommendedAmountParameterName, recommendedAmount);
+        body.addProperty(LoanApiConstants.recommendedLoanTermFrequencyParameterName, termFrequency);
+        body.addProperty(LoanApiConstants.recommendedLoanTermFrequencyTypeParameterName, termPeriodFrequencyEnum);
+        body.addProperty(LoanApiConstants.isIdeaClientParamName, ideaClient);
+        body.addProperty(LoanApiConstants.isCrbVerificationRequiredParamName, false);
+        body.addProperty("note", "Due Diligence completed automatically from the credit decision outcome (CGLT-876)");
+        body.addProperty("autoFromCreditDecision", true);
+        body.addProperty("locale", "en");
+        body.addProperty("dateFormat", "yyyy-MM-dd");
+        final String json = body.toString();
+        final JsonCommand command = JsonCommand.from(json, this.fromJsonHelper.parse(json), this.fromJsonHelper, "LOAN", loanId, null,
+                null, null, loanId, null, null, null, null, null, null);
+        return applyDueDiligence(loanId, command);
+    }
+
     public CommandProcessingResult applyDueDiligence(Long loanId, JsonCommand command) {
 
         this.creditDecisionLoanService.assertOutcomeReceived(loanId, "moved to Due Diligence");
@@ -867,6 +910,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         final AppUser currentUser = getAppUserIfPresent();
 
         this.loanDecisionTransitionApiJsonValidator.validateDueDiligence(command.json());
+        final boolean autoFromCreditDecision = Boolean.TRUE
+                .equals(command.booleanObjectValueOfParameterNamed("autoFromCreditDecision"));
         final Loan loan = this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId, true);
         Boolean isIdeaClient = command.booleanObjectValueOfParameterNamed(LoanApiConstants.isIdeaClientParamName);
         if (isIdeaClient == null) {
@@ -877,29 +922,31 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
             isCrbVerificationRequired = Boolean.FALSE;
         }
 
-        // CRB Verification is required for Strata other than Refugee
-        final GlobalConfigurationPropertyData otherInfoConfig = this.configurationReadPlatformService
-                .retrieveGlobalConfiguration("Enable-other-client-info");
-        final Boolean isClientOtherInfoEnable = otherInfoConfig.isEnabled();
-        if (isClientOtherInfoEnable) {
-            final Long clientId = loan.getClientId();
-            final ClientOtherInfoData clientOtherInfoData = this.clientOtherInfoReadPlatformService.retrieveByClientId(clientId);
-            if (clientOtherInfoData == null) {
-                throw new ClientOtherInfoNotFoundException(loan.getId(), clientId);
-            }
-            final CodeValueData strata = clientOtherInfoData.getStrata();
-            if (!strata.getName().equalsIgnoreCase("Refugee") && !isCrbVerificationRequired) {
-                throw new LoanDueDiligenceException("error.msg.required.crb.verification.if.strata.is.not.refugee",
-                        "CRB Verification required because client is not Refugee. " + " Please change client's Strata to Refugee. "
-                                + " If you want to ignore CRB Verification");
+        if (!autoFromCreditDecision) {
+            // CRB Verification is required for Strata other than Refugee
+            final GlobalConfigurationPropertyData otherInfoConfig = this.configurationReadPlatformService
+                    .retrieveGlobalConfiguration("Enable-other-client-info");
+            final Boolean isClientOtherInfoEnable = otherInfoConfig.isEnabled();
+            if (isClientOtherInfoEnable) {
+                final Long clientId = loan.getClientId();
+                final ClientOtherInfoData clientOtherInfoData = this.clientOtherInfoReadPlatformService.retrieveByClientId(clientId);
+                if (clientOtherInfoData == null) {
+                    throw new ClientOtherInfoNotFoundException(loan.getId(), clientId);
+                }
+                final CodeValueData strata = clientOtherInfoData.getStrata();
+                if (!strata.getName().equalsIgnoreCase("Refugee") && !isCrbVerificationRequired) {
+                    throw new LoanDueDiligenceException("error.msg.required.crb.verification.if.strata.is.not.refugee",
+                            "CRB Verification required because client is not Refugee. " + " Please change client's Strata to Refugee. "
+                                    + " If you want to ignore CRB Verification");
 
+                }
             }
-        }
 
-        // Do validation for kiva loans
-        Fund fund = loan.getFund();
-        if (fund != null && fund.getName().equalsIgnoreCase("kiva")) {
-            kivaLoanService.validateLoanKivaDetails(loan);
+            // Do validation for kiva loans
+            Fund fund = loan.getFund();
+            if (fund != null && fund.getName().equalsIgnoreCase("kiva")) {
+                kivaLoanService.validateLoanKivaDetails(loan);
+            }
         }
 
         final LoanDecision loanDecision = this.loanDecisionRepository.findLoanDecisionByLoanId(loan.getId());
@@ -937,22 +984,24 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
 
         if (!isIdeaClient) {
             loanDecision.setIdeaClient(false);
-            // check for cashflow and financial ratio. Idea Client does not have a cashflow/ balancesheet
+            if (!autoFromCreditDecision) {
+                // check for cashflow and financial ratio. Idea Client does not have a cashflow/ balancesheet
 
-            LoanCashFlowReport cashFlowReport = this.loanReadPlatformService.retrieveCashFlowReport(loanId);
-            if (CollectionUtils.isEmpty(cashFlowReport.getCashFlowProjectionDataList())) {
-                throw new LoanDueDiligenceException("error.msg.loan.required.cashflow.data", "CashFlow data not available.");
-            }
-            LoanFinancialRatioData financialRatioData = this.loanReadPlatformService.findLoanFinancialRatioDataByLoanId(loanId);
-            if (financialRatioData == null) {
-                throw new LoanDueDiligenceException("error.msg.loan.required.financialRatio.data", "Financial Ratio data not available.");
-            }
+                LoanCashFlowReport cashFlowReport = this.loanReadPlatformService.retrieveCashFlowReport(loanId);
+                if (CollectionUtils.isEmpty(cashFlowReport.getCashFlowProjectionDataList())) {
+                    throw new LoanDueDiligenceException("error.msg.loan.required.cashflow.data", "CashFlow data not available.");
+                }
+                LoanFinancialRatioData financialRatioData = this.loanReadPlatformService.findLoanFinancialRatioDataByLoanId(loanId);
+                if (financialRatioData == null) {
+                    throw new LoanDueDiligenceException("error.msg.loan.required.financialRatio.data", "Financial Ratio data not available.");
+                }
 
-            // Get calculated amount from CashFlow Projection Report
-            BigDecimal calculatedAmount = this.loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(calculatedAmount) > 0) {
-                throw new PlatformDataIntegrityException("error.msg.loan.recommended.amount.cannot.be.greater.than.calculated.amount",
-                        "Recommended amount cannot be greater than the calculated amount", calculatedAmount);
+                // Get calculated amount from CashFlow Projection Report
+                BigDecimal calculatedAmount = this.loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
+                if (recommendedAmount.compareTo(calculatedAmount) > 0) {
+                    throw new PlatformDataIntegrityException("error.msg.loan.recommended.amount.cannot.be.greater.than.calculated.amount",
+                            "Recommended amount cannot be greater than the calculated amount", calculatedAmount);
+                }
             }
             validateRecommendedAmountShouldNotBeGreaterThanProposedAmount(loan.getProposedPrincipal(), recommendedAmount);
         } else {
@@ -965,11 +1014,12 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
 
         LoanDecision loanDecisionObj = loanDecisionAssembler.assembleDueDiligenceFrom(command, currentUser, loanDecision);
 
-        // CGLT-876: after Due Diligence, GO → last configured IC level (earlier levels bypassed); REVIEW → IC Level 1.
-        // AUTO_APPROVE no longer skips IC to Prepare and sign contract.
+        // CGLT-876: after Due Diligence, GO → last applicable IC (currency matrix); REVIEW → IC Level 1.
         List<IcReviewLevelConfig> bypassedLevels = List.of();
         AppUser designatedApprover = null;
         String routedTo = null;
+        String routingDecision = null;
+        final Integer previousState = LoanDecisionState.REVIEW_APPLICATION.getValue();
         final boolean goToLastIc = this.creditDecisionLoanService.routesToLastIcReview(loanId);
         final boolean reviewToFirstIc = this.creditDecisionLoanService.requiresIcReview(loanId);
         final boolean forceIcLevelOne = this.creditDecisionLoanService.forcesIcLevelOne(loanId);
@@ -979,28 +1029,41 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                 throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.level.unresolved",
                         "The decision engine returned GO, but no active IC review level is configured, so the loan cannot be routed.");
             }
-            final IcReviewLevelConfig last = levels.get(levels.size() - 1);
-            loanDecisionObj.setNextLoanIcReviewDecisionState(last.getDecisionStateValue());
-            if (levels.size() > 1) {
-                bypassedLevels = new ArrayList<>(levels.subList(0, levels.size() - 1));
-                routedTo = "GO outcome: Due Diligence complete; sent straight to " + last.getLevelName()
-                        + " (last IC review level), skipping "
-                        + bypassedLevels.stream().map(IcReviewLevelConfig::getLevelName).collect(Collectors.joining(", "));
-            } else {
-                routedTo = "GO outcome: Due Diligence complete; routed to " + last.getLevelName() + " (only configured IC level)";
-                this.creditDecisionLoanService.recordRouting(loanId, routedTo);
+            final LoanApprovalMatrix approvalMatrix = this.loanApprovalMatrixRepository
+                    .findLoanApprovalMatrixByCurrency(loan.getCurrencyCode());
+            final List<Loan> loanIndividualCounter = this.loanDecisionStateUtilService.getLoanCounter(loan);
+            final Boolean isLoanFirstCycle = this.loanDecisionStateUtilService.isLoanFirstCycle(loanIndividualCounter);
+            final Boolean isLoanUnsecure = this.loanDecisionStateUtilService.isLoanUnSecure(loan);
+            final IcReviewLevelConfig destination = this.loanDecisionStateUtilService.resolveLastApplicableIcLevel(approvalMatrix,
+                    isLoanFirstCycle, isLoanUnsecure, recommendedAmount);
+            if (destination == null) {
+                throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.level.unresolved",
+                        "The decision engine returned GO, but no active IC review level is configured, so the loan cannot be routed.");
             }
+            loanDecisionObj.setNextLoanIcReviewDecisionState(destination.getDecisionStateValue());
+            final int destinationIndex = levels.indexOf(destination);
+            if (destinationIndex > 0) {
+                bypassedLevels = new ArrayList<>(levels.subList(0, destinationIndex));
+            }
+            routedTo = "GO outcome: Due Diligence complete; previous=" + previousState + " destination="
+                    + destination.getDecisionStateValue() + " (" + destination.getLevelName()
+                    + ", last applicable IC for " + loan.getCurrencyCode() + " matrix)"
+                    + (bypassedLevels.isEmpty() ? ""
+                            : "; skipping " + bypassedLevels.stream().map(IcReviewLevelConfig::getLevelName)
+                                    .collect(Collectors.joining(", ")));
+            routingDecision = org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome.AUTO_APPROVE;
         } else if (reviewToFirstIc || forceIcLevelOne) {
             // REVIEW (and kill-switch / MANUAL_IC) always enter at the first active IC level — not via delegated authority
             final Integer firstState = this.dynamicIcReviewLevelHelper.getFirstIcReviewDecisionState();
-            loanDecisionObj.setNextLoanIcReviewDecisionState(
-                    firstState != null ? firstState : LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
+            final Integer destinationState = firstState != null ? firstState : LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue();
+            loanDecisionObj.setNextLoanIcReviewDecisionState(destinationState);
+            routingDecision = org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome.IC_REVIEW_REQUIRED;
             if (forceIcLevelOne && reviewToFirstIc) {
-                this.creditDecisionLoanService.recordRouting(loanId,
-                        "Forced to IC Level 1 by kill switch or exception MANUAL_IC override (delegated authority skipped)");
+                routedTo = "Forced to IC Level 1 by kill switch or exception MANUAL_IC override; previous=" + previousState
+                        + " destination=" + destinationState;
             } else if (reviewToFirstIc) {
-                this.creditDecisionLoanService.recordRouting(loanId,
-                        "REVIEW outcome: Due Diligence complete; routed to IC Level 1");
+                routedTo = "REVIEW outcome: Due Diligence complete; previous=" + previousState + " destination=" + destinationState
+                        + " (IC Level 1)";
             } else {
                 loanDecisionObj.setNextLoanIcReviewDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
             }
@@ -1008,8 +1071,19 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
             loanDecisionObj.setNextLoanIcReviewDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
         }
         Integer nextStage = loanDecisionObj.getNextLoanIcReviewDecisionState();
-        final AppUser nextApprover = designatedApprover != null ? designatedApprover : getNextApprover(command, nextStage);
-        setNextApprover(loanDecisionObj,nextStage,nextApprover);
+        final boolean autoFromCreditDecision = Boolean.TRUE
+                .equals(command.booleanObjectValueOfParameterNamed("autoFromCreditDecision"));
+        final AppUser nextApprover;
+        if (designatedApprover != null) {
+            nextApprover = designatedApprover;
+        } else if (autoFromCreditDecision) {
+            nextApprover = null;
+        } else {
+            nextApprover = getNextApprover(command, nextStage);
+        }
+        if (nextApprover != null) {
+            setNextApprover(loanDecisionObj, nextStage, nextApprover);
+        }
 
         applyPreDisbursementTermAndRegenerateSchedule(loan, termFrequency, termPeriodFrequencyEnum);
 
@@ -1024,13 +1098,15 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
             for (final IcReviewLevelConfig level : bypassedLevels) {
                 markLevelBypassed(savedObj, level, bypassedOn, savedObj.getDueDiligenceRecommendedAmount(),
                         savedObj.getDueDiligenceTermFrequency(), savedObj.getDueDiligenceTermFrequencyType(),
-                        "Bypassed: earlier IC level not required for GO — routed to last IC review (CGLT-876)");
+                        "Bypassed: earlier IC level not required for GO — routed to last applicable IC (CGLT-876)");
             }
             final Integer lastBypassed = bypassedLevels.get(bypassedLevels.size() - 1).getDecisionStateValue();
             savedObj.setLoanDecisionState(lastBypassed);
             savedObj = loanDecisionRepository.saveAndFlush(savedObj);
             loanObj.setLoanDecisionState(lastBypassed);
-            this.creditDecisionLoanService.recordRouting(loanId, routedTo);
+        }
+        if (routedTo != null && routingDecision != null) {
+            this.creditDecisionLoanService.recordRouting(loanId, routedTo, routingDecision);
         }
         this.loanRepositoryWrapper.saveAndFlush(loanObj);
 
