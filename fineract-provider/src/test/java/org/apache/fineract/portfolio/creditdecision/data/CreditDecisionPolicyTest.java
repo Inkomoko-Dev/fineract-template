@@ -100,9 +100,11 @@ class CreditDecisionPolicyTest {
         assertEquals(1, CreditDecisionPolicy.structuralProblems(starterWith(rule("GLOBAL", "*", "maxLoanAmount", null))).size());
         assertEquals(1, CreditDecisionPolicy.structuralProblems(
                 CreditDecisionPolicy.normalise(List.of(rule("GLOBAL", "*", "minAge", "18"), rule("GLOBAL", "*", "minAge", "19")))).size());
-        // an amount may have decimals and zero is a fine amount
+        // amounts may have decimals; zero is fine for arrears, but not for the smallest loan
         assertTrue(CreditDecisionPolicy.structuralProblems(starterWith(rule("COUNTRY", "KES", "maxLoanAmount", "1500.50"),
-                rule("COUNTRY", "ETB", "minLoanAmount", "0"))).isEmpty());
+                rule("COUNTRY", "ETB", "arrearsTolerance", "0"))).isEmpty());
+        assertEquals(1, CreditDecisionPolicy.structuralProblems(starterWith(rule("GLOBAL", "*", "minLoanAmount", "0"))).size());
+        assertEquals(1, CreditDecisionPolicy.structuralProblems(starterWith(rule("COUNTRY", "ETB", "minLoanAmount", "0"))).size());
     }
 
     @Test
