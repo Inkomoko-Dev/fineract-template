@@ -52,7 +52,8 @@ class CreditDecisionExceptionOfficeScopeTest {
         when(conn.getTimeoutSeconds()).thenReturn(5);
         when(profiles.connection()).thenReturn(conn);
         when(context.officeAccessScope()).thenReturn(OfficeAccessScope.hierarchical(Set.of(".1.2.")));
-        when(jdbc.query(anyString(), any(RowMapper.class), any(Object[].class))).thenReturn(List.of());
+        // JdbcTemplate Object... args: match the Object[] varargs array, not individual bind values.
+        when(jdbc.query(anyString(), any(RowMapper.class), (Object[]) any())).thenReturn(List.of());
 
         final CreditDecisionLoanService service = new CreditDecisionLoanService(jdbc, context, profiles,
                 mock(CreditDecisionLoanFacts.class), mock(CreditDecisionEngineTransport.class), e -> {},
@@ -61,7 +62,7 @@ class CreditDecisionExceptionOfficeScopeTest {
         service.exceptions();
 
         final ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
-        verify(jdbc).query(sql.capture(), any(RowMapper.class), any(Object[].class));
+        verify(jdbc).query(sql.capture(), any(RowMapper.class), (Object[]) any());
         assertTrue(sql.getValue().contains("co.hierarchy"), "Expected client office hierarchy predicate in exceptions SQL");
         assertTrue(sql.getValue().contains("go.hierarchy"), "Expected group office hierarchy predicate in exceptions SQL");
     }
@@ -76,7 +77,7 @@ class CreditDecisionExceptionOfficeScopeTest {
 
         final CreditDecisionExceptionOverride.OverrideData pending = CreditDecisionExceptionOverride.OverrideData.builder().id(7L)
                 .loanId(42L).action(CreditDecisionExceptionOverride.ACTION_MANUAL_IC).status("PENDING").requestedBy("maker").build();
-        when(jdbc.query(anyString(), any(RowMapper.class), any(Object[].class))).thenReturn(List.of(pending));
+        when(jdbc.query(anyString(), any(RowMapper.class), (Object[]) any())).thenReturn(List.of(pending));
 
         final CreditDecisionExceptionOverride override = new CreditDecisionExceptionOverride(jdbc, context, loans);
 
@@ -91,7 +92,7 @@ class CreditDecisionExceptionOfficeScopeTest {
         assertThrows(NoAuthorizationException.class,
                 () -> override.cancel(7L, new CreditDecisionExceptionOverride.DecideBody()));
 
-        verify(jdbc, never()).update(anyString(), any(Object[].class));
+        verify(jdbc, never()).update(anyString(), (Object[]) any());
         verify(loans, never()).forceManualIc(any(), any());
         verify(loans, never()).send(any());
     }
