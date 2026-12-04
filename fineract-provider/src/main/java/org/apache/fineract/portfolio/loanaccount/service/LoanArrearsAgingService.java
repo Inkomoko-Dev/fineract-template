@@ -28,4 +28,6 @@ public interface LoanArrearsAgingService {
 
     void updateLoanArrearsAgeingDetails(Loan loan);
 
+    void refreshLoanArrearsAgeingDetails(Loan loan);
+
 }

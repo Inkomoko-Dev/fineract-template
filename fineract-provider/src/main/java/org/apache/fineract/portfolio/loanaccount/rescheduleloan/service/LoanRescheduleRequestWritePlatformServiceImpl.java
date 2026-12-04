@@ -96,6 +96,7 @@ import org.apache.fineract.portfolio.loanaccount.rescheduleloan.data.LoanResched
 import org.apache.fineract.portfolio.loanaccount.rescheduleloan.domain.LoanRescheduleRequest;
 import org.apache.fineract.portfolio.loanaccount.rescheduleloan.domain.LoanRescheduleRequestRepository;
 import org.apache.fineract.portfolio.loanaccount.rescheduleloan.exception.LoanRescheduleRequestNotFoundException;
+import org.apache.fineract.portfolio.loanaccount.service.LoanArrearsAgingService;
 import org.apache.fineract.portfolio.loanaccount.service.LoanAssembler;
 import org.apache.fineract.portfolio.loanaccount.service.LoanUtilService;
 import org.apache.fineract.portfolio.loanaccount.service.LoanWritePlatformService;
@@ -106,7 +107,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.NonTransientDataAccessException;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.orm.jpa.JpaSystemException;
 import org.springframework.stereotype.Service;
@@ -140,7 +140,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
 
     private final NoteRepository noteRepository;
     private final LoanRepaymentReminderRepository loanRepaymentReminderRepository;
-    private final JdbcTemplate jdbcTemplate;
+    private final LoanArrearsAgingService loanArrearsAgingService;
     private final NamedParameterJdbcTemplate namedParameterJdbcTemplate;
     private final LoanChargeRepository loanChargeRepository;
     private final ChargeRepositoryWrapper chargeRepositoryWrapper;
@@ -511,6 +511,15 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         return loanTermVariation;
     }
 
+    private LoanRescheduleRequest lockRequestForDecision(final Long requestId) {
+        final Long loanId = this.loanRescheduleRequestRepository.findLoanIdByRequestId(requestId)
+                .orElseThrow(() -> new LoanRescheduleRequestNotFoundException(requestId));
+        // Create, approve and reject acquire the same loan lock before locking requests.
+        this.loanRepositoryWrapper.findOneForUpdate(loanId);
+        return this.loanRescheduleRequestRepository.findRequestForUpdate(requestId)
+                .orElseThrow(() -> new LoanRescheduleRequestNotFoundException(requestId));
+    }
+
     @Override
     @Transactional
     public CommandProcessingResult approve(JsonCommand jsonCommand) {
@@ -518,8 +527,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         try {
             final Long loanRescheduleRequestId = jsonCommand.entityId();
 
-            final LoanRescheduleRequest loanRescheduleRequest = this.loanRescheduleRequestRepository.findById(loanRescheduleRequestId)
-                    .orElseThrow(() -> new LoanRescheduleRequestNotFoundException(loanRescheduleRequestId));
+            final LoanRescheduleRequest loanRescheduleRequest = lockRequestForDecision(loanRescheduleRequestId);
 
             // validate the request in the JsonCommand object passed as
             // parameter
@@ -656,9 +664,6 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
                         totalChargesOutstanding);
             }
 
-            // clear arrears if any, the job will rerun to update the loan arrears state
-            this.jdbcTemplate.update("DELETE FROM m_loan_arrears_aging WHERE loan_id = ?", loan.getId());
-
             // update the loan object
             loan = saveAndFlushLoanWithDataIntegrityViolationChecks(loan);
 
@@ -676,6 +681,8 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             postJournalEntries(loan, existingTransactionIds, existingReversedTransactionIds);
 
             this.loanAccountDomainService.recalculateAccruals(loan, true);
+            this.loanRescheduleRequestRepository.flush();
+            this.loanArrearsAgingService.refreshLoanArrearsAgeingDetails(loan);
 
             return new CommandProcessingResultBuilder().withCommandId(jsonCommand.commandId()).withEntityId(loanRescheduleRequestId)
                     .withLoanId(loanRescheduleRequest.getLoan().getId()).with(changes).withClientId(loan.getClientId())
@@ -752,8 +759,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         try {
             final Long loanRescheduleRequestId = jsonCommand.entityId();
 
-            final LoanRescheduleRequest loanRescheduleRequest = loanRescheduleRequestRepository.findById(loanRescheduleRequestId)
-                    .orElseThrow(() -> new LoanRescheduleRequestNotFoundException(loanRescheduleRequestId));
+            final LoanRescheduleRequest loanRescheduleRequest = lockRequestForDecision(loanRescheduleRequestId);
 
             // validate the request in the JsonCommand object passed as
             // parameter
@@ -796,13 +802,14 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
     }
 
     @Override
+    @Transactional
     public CommandProcessingResult undo(JsonCommand jsonCommand) {
         try {
             this.platformSecurityContext.authenticatedUser();
             this.loanRescheduleRequestDataValidator.validateForUndoAction(jsonCommand);
             final var loanId = jsonCommand.entityId();
-            final var loan = loanRepositoryWrapper.findOneWithNotFoundDetection(loanId);
-            final var loanRescheduleRequests = loanRescheduleRequestRepository.findByLoanIdAndStatusEnum(loanId,
+            final var loan = loanRepositoryWrapper.findOneForUpdate(loanId);
+            final var loanRescheduleRequests = loanRescheduleRequestRepository.findPendingForUpdate(loanId,
                     LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue());
 
             if (loanRescheduleRequests.isEmpty()) {
