@@ -210,8 +210,11 @@ public class PortfolioCommandSourceWritePlatformServiceImpl implements Portfolio
                 commandSourceInput.getOrganisationCreditBureauId());
 
         final boolean makerCheckerApproval = true;
-        this.notificationService.notifyMaker(commandSourceInput, CommandProcessingResultType.PROCESSED,noteText);
-        return processCommand(wrapper, command, makerCheckerApproval);
+        // Notify only after the command succeeds. Approving before processAndLogCommand told the maker
+        // "approved" when activation was refused (e.g. maker approving their own CGLT-846 policy task) — WP1-TC-38.
+        final CommandProcessingResult result = processCommand(wrapper, command, makerCheckerApproval);
+        this.notificationService.notifyMaker(commandSourceInput, CommandProcessingResultType.PROCESSED, noteText);
+        return result;
     }
 
     private String saveNote (CommandSource commandSourceInput, final String noteValue){
