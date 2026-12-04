@@ -28,6 +28,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.core.domain.FineractContext;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
+import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -89,6 +90,23 @@ public class CreditDecisionAutoStart {
             return;
         }
         schedule(loanId);
+    }
+
+    /**
+     * CGLT-877 TC-09: after CBS stores corrected client or loan data (not only a bureau pull), re-queue every held
+     * scoring application for that client.
+     */
+    public void scheduleHeldForClient(final Long clientId) {
+        if (clientId == null) {
+            return;
+        }
+        final List<Long> loanIds = jdbc.queryForList(
+                "SELECT d.loan_id FROM m_loan_credit_decision d INNER JOIN m_loan l ON l.id = d.loan_id "
+                        + "WHERE l.client_id = ? AND d.required = TRUE AND d.request_status = ? AND d.error_message IS NOT NULL",
+                Long.class, clientId, CreditDecisionLoanData.NOT_SENT);
+        for (final Long loanId : loanIds) {
+            scheduleIfHeld(loanId);
+        }
     }
 
     /** Writes or refreshes a PENDING outbox row for this loan. Safe to call from the review-accept transaction. */

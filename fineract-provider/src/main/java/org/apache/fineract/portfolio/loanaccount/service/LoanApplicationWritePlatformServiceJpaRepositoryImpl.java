@@ -262,6 +262,7 @@ public class LoanApplicationWritePlatformServiceJpaRepositoryImpl implements Loa
     private final ThirdPartySupplierDisbursementGuard thirdPartySupplierDisbursementGuard;
     private final SupplierDisbursementAuditService supplierDisbursementAuditService;
     private final CreditDecisionLoanService creditDecisionLoanService;
+    private final org.apache.fineract.portfolio.creditdecision.service.CreditDecisionAutoStart creditDecisionAutoStart;
     private final DynamicIcReviewLevelHelper dynamicIcReviewLevelHelper;
     private final IcReviewLevelConfigRepository icReviewLevelConfigRepository;
     private final LoanDecisionLevelRepository loanDecisionLevelRepository;
@@ -1396,6 +1397,9 @@ public class LoanApplicationWritePlatformServiceJpaRepositoryImpl implements Loa
                 }
 
             }
+
+            // CGLT-877 TC-09: corrected loan application data can clear a HELD scoring hold — re-evaluate automatically.
+            this.creditDecisionAutoStart.scheduleIfHeld(loanId);
 
             return new CommandProcessingResultBuilder() //
                     .withEntityId(loanId) //
