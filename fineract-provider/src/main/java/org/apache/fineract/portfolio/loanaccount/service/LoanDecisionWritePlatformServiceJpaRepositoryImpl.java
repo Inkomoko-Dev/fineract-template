@@ -861,7 +861,6 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
     }
 
     @Override
-    @Override
     public CommandProcessingResult completeDueDiligenceFromCreditDecision(final Long loanId) {
         final Loan loan = this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId, true);
         if (!loan.status().isSubmittedAndPendingApproval()) {
@@ -902,6 +901,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         return applyDueDiligence(loanId, command);
     }
 
+    @Override
     public CommandProcessingResult applyDueDiligence(Long loanId, JsonCommand command) {
 
         this.creditDecisionLoanService.assertOutcomeReceived(loanId, "moved to Due Diligence");
@@ -1071,8 +1071,6 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
             loanDecisionObj.setNextLoanIcReviewDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
         }
         Integer nextStage = loanDecisionObj.getNextLoanIcReviewDecisionState();
-        final boolean autoFromCreditDecision = Boolean.TRUE
-                .equals(command.booleanObjectValueOfParameterNamed("autoFromCreditDecision"));
         final AppUser nextApprover;
         if (designatedApprover != null) {
             nextApprover = designatedApprover;
