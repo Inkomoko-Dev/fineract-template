@@ -1014,7 +1014,9 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
 
         LoanDecision loanDecisionObj = loanDecisionAssembler.assembleDueDiligenceFrom(command, currentUser, loanDecision);
 
+        // FR-03: revalidate before GO routing so concurrent loans / arrears / status change withdraw AUTO_APPROVE.
         // CGLT-876: after Due Diligence, GO → last applicable IC (currency matrix); REVIEW → IC Level 1.
+        this.creditDecisionLoanService.revalidateAutomation(loanId);
         List<IcReviewLevelConfig> bypassedLevels = List.of();
         AppUser designatedApprover = null;
         String routedTo = null;

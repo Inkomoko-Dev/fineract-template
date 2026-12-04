@@ -27,14 +27,16 @@ import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLoanService;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionOutcomeRecorded;
-import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Carries out the INELIGIBLE directive of the credit decision process flow: when the decision engine finds an application
- * ineligible and the profile is Live, the application is rejected. Shadow mode only records the outcome.
+ * ineligible and the profile is Live, the application is rejected. Shadow mode only records the outcome. Runs after the
+ * scoring transaction commits so the DECIDED row and reason codes are already visible if rejection itself fails.
  */
 @Slf4j
 @Component
@@ -48,16 +50,21 @@ public class CreditDecisionRejectionListener {
     private final FromJsonHelper fromJsonHelper;
     private final PlatformTransactionManager transactionManager;
 
-    @EventListener
+    /**
+     * AFTER_COMMIT so the DECIDED row is visible if reject fails; {@code fallbackExecution = true} so the listener still
+     * runs when {@code send} published the outcome outside a Spring transaction (otherwise AFTER_COMMIT is skipped).
+     */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onOutcome(final CreditDecisionOutcomeRecorded event) {
         if (!event.isLive() || !CreditDecisionOutcome.INELIGIBLE.equals(event.getDecision())) {
             return;
         }
         final Long loanId = event.getLoanId();
+        final String reasonSuffix = event.getReasonCodes() == null || event.getReasonCodes().isBlank() ? ""
+                : " (" + event.getReasonCodes() + ")";
         final JsonObject body = new JsonObject();
         body.addProperty("rejectedOnDate", DateUtils.getBusinessLocalDate().toString());
-        body.addProperty("note", "Rejected automatically: the decision engine found the application INELIGIBLE"
-                + (event.getReasonCodes() == null || event.getReasonCodes().isBlank() ? "" : " (" + event.getReasonCodes() + ")"));
+        body.addProperty("note", "Rejected automatically: the decision engine found the application INELIGIBLE" + reasonSuffix);
         body.addProperty("locale", "en");
         body.addProperty("dateFormat", DATE_FORMAT);
         try {
@@ -65,7 +72,7 @@ public class CreditDecisionRejectionListener {
             final JsonCommand command = JsonCommand.from(json, fromJsonHelper.parse(json), fromJsonHelper, "LOAN", loanId, null, null,
                     null, loanId, null, null, null, null, null, null);
             new TransactionTemplate(transactionManager).executeWithoutResult(status -> loans.rejectApplication(loanId, command));
-            creditDecisionLoanService.recordRejection(loanId, true, "The application was rejected automatically");
+            creditDecisionLoanService.recordRejection(loanId, true, "The application was rejected automatically" + reasonSuffix);
         } catch (final RuntimeException e) {
             // the application stays where it is, and the person is told why it could not be rejected
             log.warn("Could not reject loan {} after an INELIGIBLE outcome: {}", loanId, e.getMessage());
