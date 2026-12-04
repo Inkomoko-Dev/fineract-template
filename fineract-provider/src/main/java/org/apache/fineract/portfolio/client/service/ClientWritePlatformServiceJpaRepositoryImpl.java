@@ -142,6 +142,7 @@ public class ClientWritePlatformServiceJpaRepositoryImpl implements ClientWriteP
     private final ValidationLimitRepository validationLimitRepository;
 
     private final OdooService odooService;
+    private final org.apache.fineract.portfolio.creditdecision.service.CreditDecisionAutoStart creditDecisionAutoStart;
 
     @Autowired
     public ClientWritePlatformServiceJpaRepositoryImpl(final PlatformSecurityContext context,
@@ -162,7 +163,8 @@ public class ClientWritePlatformServiceJpaRepositoryImpl implements ClientWriteP
             BusinessOwnerWritePlatformService businessOwnerWritePlatformService,
             final ClientTransactionLimitRepository clientTransactionLimitRepository,
             ClientAdditionalInfoRepository clientAdditionalInfoRepository, ValidationLimitRepository validationLimitRepository,
-            OdooService odooService) {
+            OdooService odooService,
+            final org.apache.fineract.portfolio.creditdecision.service.CreditDecisionAutoStart creditDecisionAutoStart) {
         this.context = context;
         this.clientRepository = clientRepository;
         this.clientNonPersonRepository = clientNonPersonRepository;
@@ -191,6 +193,7 @@ public class ClientWritePlatformServiceJpaRepositoryImpl implements ClientWriteP
         this.clientAdditionalInfoRepository = clientAdditionalInfoRepository;
         this.validationLimitRepository = validationLimitRepository;
         this.odooService = odooService;
+        this.creditDecisionAutoStart = creditDecisionAutoStart;
     }
 
     @Transactional
@@ -694,6 +697,9 @@ public class ClientWritePlatformServiceJpaRepositoryImpl implements ClientWriteP
             updateClientAdditionalInfo(clientForUpdate, command);
 
             this.odooService.postClientToOdooOnUpdateTask(changes, clientForUpdate);
+
+            // CGLT-877 TC-09: client corrections (KYC/address/etc.) can clear a HELD scoring hold.
+            this.creditDecisionAutoStart.scheduleHeldForClient(clientId);
 
             return new CommandProcessingResultBuilder() //
                     .withCommandId(command.commandId()) //

@@ -26,6 +26,7 @@ import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -200,6 +201,9 @@ public class CreditDecisionLoanService {
         if (CreditDecisionLoanData.FAILED.equals(row.requestStatus)) {
             return CreditDecisionLoanData.ATTEMPT_FAILED;
         }
+        if (CreditDecisionLoanData.SENT.equals(row.requestStatus)) {
+            return CreditDecisionLoanData.ATTEMPT_SENT;
+        }
         // NOT_SENT: a held send leaves its missing-details note; a send never made, or one reopened, does not
         return row.errorMessage == null ? CreditDecisionLoanData.ATTEMPT_NOT_SENT : CreditDecisionLoanData.ATTEMPT_HELD;
     }
@@ -342,14 +346,23 @@ public class CreditDecisionLoanService {
         final CreditDecisionRequestBuilder.Built built = CreditDecisionRequestBuilder.build(profile.getParams(),
                 facts.resolve(loanId, keys));
 
-        // a send that failed is asked again with the same identifier when nothing in it has changed, so the engine can
-        // recognise it as the same request, and a request whose content changed gets a new one
-        String reused = earlier != null && CreditDecisionLoanData.FAILED.equals(earlier.requestStatus) ? earlier.requestId : null;
-        if (reused != null && !payload(reused, loan, profileLabel, built).equals(earlier.requestJson)) {
-            reused = null;
-        }
-        final String requestId = reused == null ? newRequestId() : reused;
+        // CGLT-877 TC-15: reuse the prior requestId when the scoring content is unchanged (manual or automatic resend);
+        // a material change gets a new id so changed data is distinguishable from a duplicate event.
+        final String requestId = resolveRequestId(earlier, loan, profileLabel, built);
         final String requestJson = payload(requestId, loan, profileLabel, built);
+
+        final String entityMismatch = entityContextMismatch(loan);
+        if (entityMismatch != null) {
+            final LogEntryData heldEntry = entry(loan, profile, "HELD", null, null, null, null, entityMismatch, requestJson, null);
+            heldEntry.setRequestId(requestId);
+            final Long heldLog = profiles.recordLog(heldEntry);
+            final Timestamp heldOn = Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem());
+            jdbc.update(
+                    "UPDATE m_loan_credit_decision SET error_message = ?, last_attempt_on = ?, request_id = ?, request_json = ? WHERE loan_id = ?",
+                    truncate(entityMismatch, MAX_NOTE), heldOn, requestId, requestJson, loanId);
+            event(loanId, CreditDecisionLoanData.EVENT_HELD, truncate(entityMismatch, MAX_NOTE), null, null, heldLog);
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.send.entity.mismatch", entityMismatch);
+        }
 
         if (!built.getHeld().isEmpty()) {
             String missing = built.getHeld().stream().map(CreditDecisionLoanService::label).collect(Collectors.joining(", "));
@@ -364,8 +377,10 @@ public class CreditDecisionLoanService {
                     "Complete the missing details (" + built.getHeld().size() + ")", requestJson, null);
             heldEntry.setRequestId(requestId);
             final Long heldLog = profiles.recordLog(heldEntry);
-            jdbc.update("UPDATE m_loan_credit_decision SET error_message = ?, last_attempt_on = ? WHERE loan_id = ?",
-                    truncate("Missing details: " + missing, MAX_NOTE), Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem()), loanId);
+            final Timestamp heldOn = Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem());
+            jdbc.update(
+                    "UPDATE m_loan_credit_decision SET error_message = ?, last_attempt_on = ?, request_id = ?, request_json = ? WHERE loan_id = ?",
+                    truncate("Missing details: " + missing, MAX_NOTE), heldOn, requestId, requestJson, loanId);
             event(loanId, CreditDecisionLoanData.EVENT_HELD, truncate("Not sent, missing: " + missing, MAX_NOTE), null, null, heldLog);
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.send.data.missing",
                     "The request was not sent because the profile needs these details and the application has none: " + missing
@@ -379,6 +394,7 @@ public class CreditDecisionLoanService {
         String replyJson = null;
         String failure = null;
         CreditDecisionEngineReply reply = null;
+        Integer httpStatus = null;
         final int attempts = 1 + Math.max(0, connection.getRetries());
         for (int attempt = 1; attempt <= attempts; attempt++) {
             if (!breaker.tryAcquire()) {
@@ -390,6 +406,7 @@ public class CreditDecisionLoanService {
                 final CreditDecisionEngineTransport.Response response = transport.post(connection.getEndpointUrl(), requestJson,
                         connection.getTimeoutSeconds(), System.getenv(API_KEY_ENV));
                 replyJson = response.getBody();
+                httpStatus = response.getStatus();
                 if (response.getStatus() >= 500) {
                     breaker.failure();
                     failure = "The decision engine answered HTTP " + response.getStatus();
@@ -399,8 +416,13 @@ public class CreditDecisionLoanService {
                     break; // asking again will not change a refusal
                 } else {
                     breaker.success();
-                    reply = CreditDecisionEngineReply.parse(response.getBody());
-                    failure = reply.usable() ? null : reply.getProblem();
+                    if (response.getBody() != null && !response.getBody().isBlank()) {
+                        reply = CreditDecisionEngineReply.parse(response.getBody());
+                        failure = reply.usable() ? null : reply.getProblem();
+                    } else {
+                        // HTTP 2xx with an empty body: accepted for processing, waiting for a decision callback.
+                        failure = "Waiting for the decision engine to return a scoring decision";
+                    }
                     break; // the engine answered, so there is nothing to retry
                 }
             } catch (final IOException e) {
@@ -417,11 +439,12 @@ public class CreditDecisionLoanService {
         final int replyMs = (int) Math.min(Integer.MAX_VALUE, System.currentTimeMillis() - started);
 
         final Timestamp now = Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem());
-        if (failure == null && !requestId.equals(reply.getRequestId())) {
+        if (failure == null && reply != null && !requestId.equals(reply.getRequestId())) {
             // a reply that does not answer this request is kept for investigation but is not used for this application
             failure = "The decision engine's reply does not answer this request, so it is not used for this application";
             reply = null;
         }
+        final boolean dispatchedOk = httpStatus != null && httpStatus >= 200 && httpStatus < 300;
         if (failure == null) {
             final boolean liveMode = "LIVE".equals(profile.getMode());
             // Only the engine's GO with proceed, or NO-GO with reject, is automated; everything else is routed to manual review.
@@ -446,6 +469,9 @@ public class CreditDecisionLoanService {
             final String stepHint = killForcedIc
                     ? "Goes to IC Level 1 (kill switch " + kill.getScope() + "/" + kill.getScopeKey() + ")"
                     : nextStep(decision, liveMode);
+
+            // CGLT-877 TC-16: mark SENT (dispatch accepted) before applying DECIDED so dispatch ≠ decision in the status model.
+            markSentWaiting(loanId, loan, profile, requestId, requestJson, replyJson, replyMs, now, assessedPreviousLoanAmount);
 
             // The reply is recorded first: a reply already recorded is not acted on twice, and a conflicting one is kept
             // beside the first instead of overwriting it.
@@ -501,6 +527,17 @@ public class CreditDecisionLoanService {
             // CGLT-876: do not preview delegated-authority jumps at reply time — REVIEW always enters IC Level 1 after
             // Due Diligence, and CreditDecisionRoutingListener / applyDueDiligence record the real route then.
             events.publishEvent(new CreditDecisionOutcomeRecorded(loanId, decision, reasonCodes, liveMode));
+        } else if (dispatchedOk && awaitingDecision(reply, failure)) {
+            // CGLT-877 TC-16: engine accepted the payload but a final decision is not ready yet.
+            markSentWaiting(loanId, loan, profile, requestId, requestJson, replyJson, replyMs, now, assessedPreviousLoanAmount);
+            final LogEntryData sentEntry = entry(loan, profile, "AWAITING", null, null, null, replyMs,
+                    "Sent; waiting for scoring decision", requestJson, replyJson);
+            sentEntry.setRequestId(requestId);
+            sentEntry.setAssessmentStatus(reply != null ? reply.getAssessmentStatus() : null);
+            sentEntry.setWorkflowState("AWAITING_DECISION");
+            final Long logId = profiles.recordLog(sentEntry);
+            event(loanId, CreditDecisionLoanData.EVENT_ROUTED, "Sent to the decision engine; waiting for a scoring decision", null, null,
+                    logId);
         } else {
             final int failures = (earlier == null ? 0 : earlier.failureCount) + 1;
             final boolean alertInstead = ON_NO_REPLY_ALERT.equals(connection.getOnNoReply());
@@ -555,6 +592,142 @@ public class CreditDecisionLoanService {
 
     private static String newRequestId() {
         return "req_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+    }
+
+    /**
+     * CGLT-877 TC-15: keep the previous requestId when the scoring content fingerprint is unchanged; otherwise issue a
+     * new id so changed application data is distinguishable from a duplicate resend.
+     */
+    private static String resolveRequestId(final DecisionRow earlier, final LoanRow loan, final String profileLabel,
+            final CreditDecisionRequestBuilder.Built built) {
+        if (earlier == null || earlier.requestId == null || earlier.requestId.isBlank()) {
+            return newRequestId();
+        }
+        final String candidate = payload(earlier.requestId, loan, profileLabel, built);
+        if (earlier.requestJson != null && contentFingerprint(candidate).equals(contentFingerprint(earlier.requestJson))) {
+            return earlier.requestId;
+        }
+        return newRequestId();
+    }
+
+    /** Scoring content without the requestId field, so identical payloads compare equal across resends. */
+    static String contentFingerprint(final String requestJson) {
+        if (requestJson == null || requestJson.isBlank()) {
+            return "";
+        }
+        try {
+            final com.google.gson.JsonObject obj = com.google.gson.JsonParser.parseString(requestJson).getAsJsonObject();
+            obj.remove("requestId");
+            return GSON.toJson(obj);
+        } catch (final RuntimeException e) {
+            return requestJson;
+        }
+    }
+
+    /**
+     * CGLT-877 TC-16: persist SENT — dispatch succeeded, final scoring decision not yet applied (or about to be).
+     */
+    private void markSentWaiting(final Long loanId, final LoanRow loan, final ActiveProfileData profile, final String requestId,
+            final String requestJson, final String replyJson, final int replyMs, final Timestamp now,
+            final BigDecimal assessedPreviousLoanAmount) {
+        jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, profile_id = ?, profile_name = ?, version_no = ?, "
+                + "requested_by = ?, requested_on = ?, reply_ms = ?, error_message = NULL, request_json = ?, reply_json = ?, "
+                + "request_id = ?, last_attempt_on = ?, next_retry_on = NULL, alerted_on = NULL, workflow_state = ?, "
+                + "assessed_currency_code = ?, assessed_requested_amount = ?, assessed_previous_loan_amount = ? WHERE loan_id = ?",
+                CreditDecisionLoanData.SENT, profile.getProfileId(), profile.getProfileName(), profile.getVersionNo(), username(), now,
+                replyMs, requestJson, replyJson, requestId, now, "AWAITING_DECISION", loan.currencyCode, loan.principalAmount,
+                assessedPreviousLoanAmount, loanId);
+    }
+
+    /** True when the engine accepted the dispatch but a usable final decision is not available yet. */
+    private static boolean awaitingDecision(final CreditDecisionEngineReply reply, final String failure) {
+        if (reply == null) {
+            return true;
+        }
+        if (CreditDecisionEngineReply.STATUS_INCOMPLETE.equalsIgnoreCase(reply.getAssessmentStatus())) {
+            return true;
+        }
+        if (reply.getDecision() == null || reply.getDecision().isBlank()) {
+            return true;
+        }
+        // Unusable completed replies (bad contract) stay FAILED; only "still waiting" messages stay SENT.
+        return failure != null && failure.toLowerCase(Locale.ROOT).contains("waiting");
+    }
+
+    /**
+     * CGLT-877 TC-06: refuse to send when the loan's country/currency does not match the office entity context (mapped
+     * currency or country inferred from the office name/hierarchy).
+     */
+    private String entityContextMismatch(final LoanRow loan) {
+        if (loan.officeId == null || loan.currencyCode == null || loan.currencyCode.isBlank()) {
+            return null;
+        }
+        try {
+            final List<String> mappedCurrencies = jdbc.query(
+                    "SELECT currency_code FROM m_external_organization_mapping WHERE office_id = ? AND active = 1 "
+                            + "AND currency_code IS NOT NULL AND TRIM(currency_code) <> ''",
+                    (rs, i) -> rs.getString(1), loan.officeId);
+            for (final String mapped : mappedCurrencies) {
+                if (mapped != null && !mapped.equalsIgnoreCase(loan.currencyCode)) {
+                    return "The loan currency " + loan.currencyCode + " does not match the office entity currency " + mapped
+                            + " (entityId " + loan.officeId + "). Correct the office or product before sending.";
+                }
+            }
+        } catch (final org.springframework.jdbc.BadSqlGrammarException e) {
+            // mapping table may be absent in some test schemas
+        }
+        final String loanCountry = countryCode(loan.currencyCode);
+        final String officeCountry = officeCountry(loan.officeId);
+        if (loanCountry != null && officeCountry != null && !loanCountry.equals(officeCountry)) {
+            return "The loan country " + loanCountry + " (currency " + loan.currencyCode + ") does not match the office country "
+                    + officeCountry + " (entityId " + loan.officeId + "). Correct the office before sending.";
+        }
+        return null;
+    }
+
+    /** Best-effort country from the office name and ancestors in the hierarchy (KE/RW/UG/ET/…). */
+    private String officeCountry(final Long officeId) {
+        try {
+            final List<String> names = jdbc.query(
+                    "SELECT o.name FROM m_office o JOIN m_office tip ON tip.id = ? "
+                            + "WHERE tip.hierarchy LIKE CONCAT(o.hierarchy, '%') OR o.id = tip.id ORDER BY LENGTH(o.hierarchy)",
+                    (rs, i) -> rs.getString(1), officeId);
+            for (final String name : names) {
+                final String code = countryFromLabel(name);
+                if (code != null) {
+                    return code;
+                }
+            }
+        } catch (final org.springframework.jdbc.BadSqlGrammarException e) {
+            // name column absent in stripped test schemas
+        }
+        return null;
+    }
+
+    static String countryFromLabel(final String label) {
+        if (label == null || label.isBlank()) {
+            return null;
+        }
+        final String text = label.toLowerCase(Locale.ROOT);
+        if (text.contains("kenya") || text.matches("(?i).*\\bke\\b.*")) {
+            return "KE";
+        }
+        if (text.contains("rwanda") || text.matches("(?i).*\\brw\\b.*")) {
+            return "RW";
+        }
+        if (text.contains("uganda") || text.matches("(?i).*\\bug\\b.*")) {
+            return "UG";
+        }
+        if (text.contains("ethiopia") || text.matches("(?i).*\\bet\\b.*")) {
+            return "ET";
+        }
+        if (text.contains("south sudan") || text.contains("southsudan") || text.matches("(?i).*\\bss\\b.*")) {
+            return "SS";
+        }
+        if (text.contains("chad") || text.matches("(?i).*\\btd\\b.*")) {
+            return "TD";
+        }
+        return null;
     }
 
     private static String payload(final String requestId, final LoanRow loan, final String profileLabel,

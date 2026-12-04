@@ -38,6 +38,11 @@ public final class CreditDecisionLoanData {
     public static final String VERIFIED = "VERIFIED";
 
     public static final String NOT_SENT = "NOT_SENT";
+    /**
+     * CGLT-877 TC-16: the scoring request was accepted by the engine (HTTP 2xx) and CBS is waiting for a usable decision.
+     * Distinct from {@link #DECIDED} (final scoring outcome applied) and {@link #FAILED}.
+     */
+    public static final String SENT = "SENT";
     public static final String DECIDED = "DECIDED";
     public static final String FAILED = "FAILED";
 
@@ -49,6 +54,8 @@ public final class CreditDecisionLoanData {
     public static final String ATTEMPT_NOT_SENT = "NOT_SENT";
     /** The last send was held because details are missing; no assessment exists yet. */
     public static final String ATTEMPT_HELD = "HELD";
+    /** Dispatched to the engine; waiting for a final scoring decision. */
+    public static final String ATTEMPT_SENT = "SENT";
     /** A completed assessment is in place and is the current one. */
     public static final String ATTEMPT_CURRENT = "CURRENT";
     /** A completed assessment exists, but the last send was held; the completed one is not replaced. */
@@ -123,7 +130,7 @@ public final class CreditDecisionLoanData {
         private final String verifiedBy;
         private final String verifiedOn;
         private final String verificationNote;
-        /** NOT_SENT, DECIDED or FAILED */
+        /** NOT_SENT, SENT (waiting for decision), DECIDED or FAILED */
         private final String requestStatus;
         private final String requestedBy;
         private final String requestedOn;

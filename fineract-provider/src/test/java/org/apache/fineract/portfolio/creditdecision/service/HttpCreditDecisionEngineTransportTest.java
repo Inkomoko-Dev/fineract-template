@@ -107,4 +107,11 @@ class HttpCreditDecisionEngineTransportTest {
         assertThrows(IOException.class, () -> transport.post("file:///etc/passwd", "{}", 5, null));
         assertThrows(IOException.class, () -> transport.post("not a url", "{}", 5, null));
     }
+
+    @Test
+    void plainHttpToARemoteEngineIsRefused() {
+        // CGLT-877 TC-20: only https:// (or loopback http for tests) is allowed.
+        final HttpCreditDecisionEngineTransport transport = new HttpCreditDecisionEngineTransport();
+        assertThrows(IOException.class, () -> transport.post("http://engine.example/decide", "{}", 5, null));
+    }
 }
