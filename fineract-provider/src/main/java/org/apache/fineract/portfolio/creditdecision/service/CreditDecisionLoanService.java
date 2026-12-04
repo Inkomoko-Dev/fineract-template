@@ -52,7 +52,6 @@ import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.ProductProfileData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionPolicy;
-import org.apache.fineract.portfolio.creditdecision.data.DelegatedAuthorityData.EntryData;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanDecisionState;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanStatus;
 import org.apache.fineract.portfolio.loanaccount.exception.LoanNotFoundException;
@@ -110,7 +109,6 @@ public class CreditDecisionLoanService {
     private final CreditDecisionCircuitBreaker breaker;
     private final CreditDecisionBackoff backoff;
     private final CreditDecisionKillSwitch killSwitch;
-    private final CreditDecisionDelegatedAuthority delegatedAuthority;
     /** Used so a revalidation hold commits even when the calling command transaction rolls back on the refusal. */
     private final PlatformTransactionManager transactionManager;
 
@@ -163,7 +161,7 @@ public class CreditDecisionLoanService {
                 .requestedProfileName(row == null ? null : row.profileName).requestedVersionNo(row == null ? null : row.versionNo)
                 .requestJson(row == null ? null : row.requestJson).replyJson(row == null ? null : row.replyJson).blockers(blockers)
                 .blocksApproval(required && !decided && live(profile))
-                .blocksContract(required && live(profile) && !(decided && contractOpen(row.decision, loan.decisionState)))
+                .blocksContract(required && live(profile) && !(decided && contractOpen(row.decision, loan.nextDecisionState)))
                 .blocksIcReview(required && live(profile) && !(decided && icReviewOpen(row.decision)))
                 .decisionId(row == null ? null : row.decisionId)
                 .decisionScenario(row == null ? null : row.decisionScenario)
@@ -447,7 +445,7 @@ public class CreditDecisionLoanService {
                     : (routing.isHeld() && !killForcedIc) ? "HELD_FOR_REVIEW" : "HANDED_OFF";
             final String stepHint = killForcedIc
                     ? "Goes to IC Level 1 (kill switch " + kill.getScope() + "/" + kill.getScopeKey() + ")"
-                    : nextStep(decision, liveMode, loan, reply.getRiskTier());
+                    : nextStep(decision, liveMode);
 
             // The reply is recorded first: a reply already recorded is not acted on twice, and a conflicting one is kept
             // beside the first instead of overwriting it.
@@ -500,9 +498,8 @@ public class CreditDecisionLoanService {
             }
             event(loanId, CreditDecisionLoanData.EVENT_DECIDED, reasonCodes == null ? null : truncate(reasonCodes, MAX_NOTE),
                     decision, reply.getScore(), logId);
-            if (liveMode && CreditDecisionOutcome.IC_REVIEW_REQUIRED.equals(decision)) {
-                previewDelegatedAuthorityRouting(loanId, loan, reply.getRiskTier());
-            }
+            // CGLT-876: do not preview delegated-authority jumps at reply time — REVIEW always enters IC Level 1 after
+            // Due Diligence, and CreditDecisionRoutingListener / applyDueDiligence record the real route then.
             events.publishEvent(new CreditDecisionOutcomeRecorded(loanId, decision, reasonCodes, liveMode));
         } else {
             final int failures = (earlier == null ? 0 : earlier.failureCount) + 1;
@@ -664,10 +661,20 @@ public class CreditDecisionLoanService {
     }
 
 
-    /** Keeps on the history where the delegated authority rules sent an application that needs IC review. */
+    /** Keeps on the history where post-score routing sent an application (GO → last applicable IC, REVIEW → IC Level 1). */
     public void recordRouting(final Long loanId, final String detail) {
-        event(loanId, CreditDecisionLoanData.EVENT_ROUTED, detail == null ? null : truncate(detail, MAX_NOTE),
-                CreditDecisionOutcome.IC_REVIEW_REQUIRED, null, null);
+        recordRouting(loanId, detail, CreditDecisionOutcome.IC_REVIEW_REQUIRED);
+    }
+
+    /** Same as {@link #recordRouting(Long, String)} but records the engine decision that drove the route (e.g. AUTO_APPROVE). */
+    public void recordRouting(final Long loanId, final String detail, final String decision) {
+        final DecisionRow row = decision(loanId);
+        final String withId = detail == null ? null
+                : (row != null && row.decisionId != null && !detail.contains(row.decisionId)
+                        ? detail + " [decisionId=" + row.decisionId + "]"
+                        : detail);
+        event(loanId, CreditDecisionLoanData.EVENT_ROUTED, withId == null ? null : truncate(withId, MAX_NOTE), decision,
+                row == null ? null : row.score, null);
     }
 
     /** True when the engine's IC_REVIEW_REQUIRED sends this application through the IC levels. Shadow mode never does. */
@@ -928,7 +935,7 @@ public class CreditDecisionLoanService {
         assertOutcomeReceived(loanId, action);
         assertNotIneligible(loanId, action);
         final LoanRow loan = loan(loanId);
-        if (!contractOpen(row.decision, loan.decisionState)) {
+        if (!contractOpen(row.decision, loan.nextDecisionState)) {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.review.required",
                     "This application still needs IC review before it can be " + action + ".");
         }
@@ -1283,15 +1290,18 @@ public class CreditDecisionLoanService {
                         + "COALESCE(l.principal_amount, l.principal_amount_proposed) AS principal_amount, l.client_id, "
                         + "p.name AS product_name, c.account_no AS client_account_no, "
                         + "COALESCE(l.office_id, c.office_id) AS office_id, "
-                        + "COALESCE(co.hierarchy, go.hierarchy) AS office_hierarchy "
+                        + "COALESCE(co.hierarchy, go.hierarchy) AS office_hierarchy, "
+                        + "d.next_loan_ic_review_decision_state AS next_decision_state "
                         + "FROM m_loan l JOIN m_product_loan p ON p.id = l.product_id "
+                        + "LEFT JOIN m_loan_decision d ON d.loan_id = l.id "
                         + "LEFT JOIN m_client c ON c.id = l.client_id LEFT JOIN m_office co ON co.id = c.office_id "
                         + "LEFT JOIN m_group g ON g.id = l.group_id LEFT JOIN m_office go ON go.id = g.office_id "
                         + "WHERE l.id = ?",
                 (rs, i) -> new LoanRow(rs.getLong("id"), rs.getString("account_no"), rs.getLong("product_id"), rs.getInt("loan_status_id"),
-                        (Integer) rs.getObject("loan_decision_state"), rs.getString("product_name"), rs.getString("client_account_no"),
-                        rs.getString("currency_code"), rs.getBigDecimal("principal_amount"), (Long) rs.getObject("client_id"),
-                        (Long) rs.getObject("office_id"), rs.getString("office_hierarchy")),
+                        (Integer) rs.getObject("loan_decision_state"), (Integer) rs.getObject("next_decision_state"),
+                        rs.getString("product_name"), rs.getString("client_account_no"), rs.getString("currency_code"),
+                        rs.getBigDecimal("principal_amount"), (Long) rs.getObject("client_id"), (Long) rs.getObject("office_id"),
+                        rs.getString("office_hierarchy")),
                 loanId);
         if (rows.isEmpty()) {
             throw new LoanNotFoundException(loanId);
@@ -1308,44 +1318,30 @@ public class CreditDecisionLoanService {
     }
 
     /**
-     * Contract opens only after the loan has progressed past Due Diligence through IC (same gate for GO and REVIEW).
+     * Contract opens only after the last applicable IC has signed and set next stage to Prepare and sign contract
+     * (CGLT-876 D-02). Parking at a bypassed IC state must not open the contract.
      */
-    private static boolean contractOpen(final String decision, final Integer decisionState) {
-        return icReviewOpen(decision) && decisionState != null && decisionState > LoanDecisionState.DUE_DILIGENCE.getValue();
+    private static boolean contractOpen(final String decision, final Integer nextDecisionState) {
+        return icReviewOpen(decision) && LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue().equals(nextDecisionState);
     }
 
     private static boolean icReviewOpen(final String decision) {
         return CreditDecisionOutcome.AUTO_APPROVE.equals(decision) || CreditDecisionOutcome.IC_REVIEW_REQUIRED.equals(decision);
     }
 
-    private String nextStep(final String decision, final boolean live, final LoanRow loan, final String riskTier) {
+    private static String nextStep(final String decision, final boolean live) {
         if (!live) {
             return "Recorded only: the profile is in Shadow mode";
         }
         switch (decision) {
             case CreditDecisionOutcome.AUTO_APPROVE:
-                return "Due Diligence complete; goes to the last IC review level";
+                return "Await Due Diligence; then route to the last applicable IC review level";
             case CreditDecisionOutcome.INELIGIBLE:
                 return "The application is rejected";
             default:
-                final EntryData entry = delegatedAuthority.resolve(loan.currencyCode, loan.principalAmount, riskTier);
-                if (entry != null && entry.getEntryLevelNumber() != null && entry.getEntryLevelNumber() > 1) {
-                    return "Goes to IC review at level " + entry.getEntryLevelNumber()
-                            + " under delegated authority (levels below are skipped at Due Diligence)";
-                }
-                return "Due Diligence complete; goes to IC Level 1";
+                // CGLT-876: REVIEW enters at IC Level 1; do not claim Due Diligence is already complete at reply time.
+                return "Await Due Diligence; then route to IC Level 1";
         }
-    }
-
-    /** Records where the delegated authority rules will send this application once Due Diligence is accepted. */
-    private void previewDelegatedAuthorityRouting(final Long loanId, final LoanRow loan, final String riskTier) {
-        final EntryData entry = delegatedAuthority.resolve(loan.currencyCode, loan.principalAmount, riskTier);
-        if (entry == null || entry.getEntryLevelNumber() == null || entry.getEntryLevelNumber() <= 1) {
-            recordRouting(loanId, "No matching delegated authority rule — will enter IC Level 1 at Due Diligence");
-            return;
-        }
-        recordRouting(loanId, "Delegated authority " + entry.getDescription() + " will send this application to IC level "
-                + entry.getEntryLevelNumber() + " when Due Diligence is accepted, skipping the levels below");
     }
 
     private RevalidationFailure automationFailure(final LoanRow loan) {
@@ -1456,6 +1452,8 @@ public class CreditDecisionLoanService {
         final long productId;
         final int statusId;
         final Integer decisionState;
+        /** Next IC / contract stage from m_loan_decision; used to gate Prepare and sign contract (CGLT-876). */
+        final Integer nextDecisionState;
         final String productName;
         final String clientAccountNo;
         final String currencyCode;
@@ -1464,14 +1462,15 @@ public class CreditDecisionLoanService {
         final String officeHierarchy;
 
         LoanRow(final long id, final String accountNo, final long productId, final int statusId, final Integer decisionState,
-                final String productName, final String clientAccountNo, final String currencyCode, final BigDecimal principalAmount,
-                final Long clientId, final Long officeId, final String officeHierarchy) {
+                final Integer nextDecisionState, final String productName, final String clientAccountNo, final String currencyCode,
+                final BigDecimal principalAmount, final Long clientId, final Long officeId, final String officeHierarchy) {
             this.id = id;
             this.accountNo = accountNo;
             this.clientId = clientId;
             this.productId = productId;
             this.statusId = statusId;
             this.decisionState = decisionState;
+            this.nextDecisionState = nextDecisionState;
             this.productName = productName;
             this.clientAccountNo = clientAccountNo;
             this.currencyCode = currencyCode;

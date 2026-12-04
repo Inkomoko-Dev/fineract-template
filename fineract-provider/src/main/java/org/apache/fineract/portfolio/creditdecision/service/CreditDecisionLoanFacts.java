@@ -336,15 +336,16 @@ public class CreditDecisionLoanFacts {
          * (a loan without a tranche is not assumed to be tranche 1) or when every tranche is already paid.
          */
         private Object trancheNumber() {
+            // Inkomoko schema: expected_disburse_date / disbursedon_date (not Apache's *_disbursement_* names)
             final List<Map<String, Object>> rows = jdbc.queryForList(
-                    "SELECT id, actual_disbursement_date FROM m_loan_disbursement_detail WHERE loan_id = ? "
-                            + "ORDER BY expected_disbursement_date IS NULL, expected_disbursement_date, id",
+                    "SELECT id, disbursedon_date FROM m_loan_disbursement_detail WHERE loan_id = ? "
+                            + "ORDER BY expected_disburse_date IS NULL, expected_disburse_date, id",
                     loanId);
             if (rows.isEmpty()) {
                 return null;
             }
             for (int i = 0; i < rows.size(); i++) {
-                if (rows.get(i).get("actual_disbursement_date") == null) {
+                if (rows.get(i).get("disbursedon_date") == null) {
                     return i + 1;
                 }
             }

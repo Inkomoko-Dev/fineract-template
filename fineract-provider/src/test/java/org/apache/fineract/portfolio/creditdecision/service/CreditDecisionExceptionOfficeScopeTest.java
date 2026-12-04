@@ -57,7 +57,7 @@ class CreditDecisionExceptionOfficeScopeTest {
         final CreditDecisionLoanService service = new CreditDecisionLoanService(jdbc, context, profiles,
                 mock(CreditDecisionLoanFacts.class), mock(CreditDecisionEngineTransport.class), e -> {},
                 CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), mock(CreditDecisionKillSwitch.class),
-                mock(CreditDecisionDelegatedAuthority.class), mock(PlatformTransactionManager.class));
+                mock(PlatformTransactionManager.class));
         service.exceptions();
 
         final ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);

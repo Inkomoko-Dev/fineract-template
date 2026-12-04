@@ -183,7 +183,7 @@ class CreditDecisionLoanServiceDbTest {
                 + "image_id BIGINT NULL, is_active TINYINT(1) DEFAULT 1)");
         jdbc.execute("CREATE TABLE m_client_other_info (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, strata_cv_id INT)");
         jdbc.execute("CREATE TABLE m_loan_disbursement_detail (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, "
-                + "expected_disbursement_date DATE NULL, actual_disbursement_date DATE NULL, principal DECIMAL(19,6) NULL)");
+                + "expected_disburse_date DATE NULL, disbursedon_date DATE NULL, principal DECIMAL(19,6) NULL)");
         jdbc.execute("CREATE TABLE m_loan_repayment_schedule (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, duedate DATE, "
                 + "obligations_met_on_date DATE, completed_derived TINYINT(1))");
         jdbc.execute("CREATE TABLE m_loan_arrears_aging (loan_id BIGINT PRIMARY KEY, total_overdue_derived DECIMAL(19,6))");
@@ -211,6 +211,7 @@ class CreditDecisionLoanServiceDbTest {
                 + "entity_name VARCHAR(100), maker_id BIGINT, checker_id BIGINT NULL, processing_result_enum INT)");
         jdbc.execute("CREATE TABLE m_appuser_role (appuser_id BIGINT, role_id BIGINT)");
         jdbc.execute("CREATE TABLE m_loan_decision (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, "
+                + "loan_decision_state INT NULL, next_loan_ic_review_decision_state INT NULL, "
                 + "is_due_diligence_signed TINYINT(1), is_reject_due_diligence TINYINT(1), due_diligence_recommended_amount DECIMAL(19,6), "
                 + "due_diligence_term_frequency INT, due_diligence_term_period_frequency_type INT, is_idea_client TINYINT(1) NULL)");
         jdbc.update("INSERT INTO m_role (name) VALUES ('Super user')");
@@ -244,9 +245,8 @@ class CreditDecisionLoanServiceDbTest {
         published = new ArrayList<>();
         killSwitch = new CreditDecisionKillSwitch(jdbc, context, profiles);
         transactions = new DataSourceTransactionManager(jdbc.getDataSource());
-        final CreditDecisionDelegatedAuthority delegatedAuthority = mock(CreditDecisionDelegatedAuthority.class);
         service = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch, delegatedAuthority, transactions);
+                CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch, transactions);
         autoStart = new CreditDecisionAutoStart(service, jdbc);
     }
 
@@ -914,7 +914,7 @@ class CreditDecisionLoanServiceDbTest {
         final long[] clock = { 1_000_000L };
         final CreditDecisionCircuitBreaker breaker = new CreditDecisionCircuitBreaker(2, 60_000, () -> clock[0]);
         final CreditDecisionLoanService guarded = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                breaker, CreditDecisionBackoff.none(), killSwitch, mock(CreditDecisionDelegatedAuthority.class), transactions);
+                breaker, CreditDecisionBackoff.none(), killSwitch, transactions);
         final long first = readyApplication();
         final long second = readyApplication("A-2");
         final long third = readyApplication("A-3");
@@ -946,7 +946,7 @@ class CreditDecisionLoanServiceDbTest {
     void aRefusalFromTheEngineDoesNotCountAsAFailureOfTheEngine() {
         final CreditDecisionCircuitBreaker breaker = new CreditDecisionCircuitBreaker(2, 60_000, () -> 0L);
         final CreditDecisionLoanService guarded = new CreditDecisionLoanService(jdbc, context, profiles, facts, engine, published::add,
-                breaker, CreditDecisionBackoff.none(), killSwitch, mock(CreditDecisionDelegatedAuthority.class), transactions);
+                breaker, CreditDecisionBackoff.none(), killSwitch, transactions);
         final long loanId = readyApplication();
         for (int i = 0; i < 4; i++) {
             engine.script.add(new CreditDecisionEngineTransport.Response(400, "bad request"));
@@ -980,21 +980,30 @@ class CreditDecisionLoanServiceDbTest {
     @Test
     void aLiveGoOutcomeRoutesToLastIcReviewRatherThanStraightToContract() {
         final long loanId = readyApplication();
-        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720}"));
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720,\"decisionId\":\"GO-1\"}"));
         final LoanDecisionData decided = service.send(loanId);
 
-        // CGLT-876: GO still needs the last IC review — contract stays blocked until past Due Diligence / IC
+        // CGLT-876: GO still needs the last IC review — contract stays blocked until next stage is Prepare and sign
         assertTrue(decided.isBlocksContract(), "GO does not open Prepare and sign contract before IC");
         assertFalse(decided.isBlocksIcReview(), "GO enters IC at the last configured level");
         assertTrue(service.routesToLastIcReview(loanId));
+        final String goNextStep = jdbc.queryForObject("SELECT next_step FROM m_credit_decision_log ORDER BY id DESC LIMIT 1", String.class);
+        assertNotNull(goNextStep);
+        assertFalse(goNextStep.contains("Due Diligence complete"), "reply must not claim Due Diligence is already complete: " + goNextStep);
         service.assertOutcomeReceived(loanId);
         service.assertIcReviewAllowed(loanId);
         final GeneralPlatformDomainRuleException early = assertThrows(GeneralPlatformDomainRuleException.class,
                 () -> service.assertContractAllowed(loanId, "moved to Prepare and sign contract"));
         assertEquals("error.msg.creditdecision.loan.ic.review.required", early.getGlobalisationMessageCode());
 
-        // after IC progress past Due Diligence, contract is open (same gate as REVIEW)
-        stage(loanId, 1800);
+        // parking at a bypassed / destination IC state alone must not open the contract (D-02)
+        stage(loanId, 1700);
+        setNextDecisionState(loanId, 1800);
+        assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> service.assertContractAllowed(loanId, "moved to Prepare and sign contract"));
+
+        // only when the last IC has set next stage to Prepare and sign contract
+        readyForContract(loanId, 1800);
         service.assertContractAllowed(loanId, "moved to Prepare and sign contract");
         assertFalse(service.status(loanId).isBlocksContract());
     }
@@ -1070,6 +1079,11 @@ class CreditDecisionLoanServiceDbTest {
         assertTrue(decided.isBlocksContract());
         assertFalse(decided.isBlocksIcReview());
         assertFalse(service.routesToLastIcReview(loanId));
+        final String reviewNextStep = jdbc.queryForObject("SELECT next_step FROM m_credit_decision_log ORDER BY id DESC LIMIT 1",
+                String.class);
+        assertNotNull(reviewNextStep);
+        assertFalse(reviewNextStep.contains("Due Diligence complete"),
+                "reply must not claim Due Diligence is already complete: " + reviewNextStep);
         service.assertOutcomeReceived(loanId, "moved to Due Diligence");
         service.assertNotIneligible(loanId, "moved to Due Diligence");
         service.assertIcReviewAllowed(loanId);
@@ -1077,8 +1091,14 @@ class CreditDecisionLoanServiceDbTest {
                 () -> service.assertContractAllowed(loanId, "moved to Prepare and sign contract"));
         assertEquals("error.msg.creditdecision.loan.ic.review.required", early.getGlobalisationMessageCode());
 
-        // once the IC levels have been passed the contract is open
+        // IC progress alone (without next=1900) keeps the contract closed
         stage(loanId, 1500);
+        setNextDecisionState(loanId, 1600);
+        assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> service.assertContractAllowed(loanId, "moved to Prepare and sign contract"));
+
+        // once the last IC has pointed at Prepare and sign contract, the contract is open
+        readyForContract(loanId, 1500);
         service.assertContractAllowed(loanId, "moved to Prepare and sign contract");
         assertFalse(service.status(loanId).isBlocksContract());
     }
@@ -1321,6 +1341,21 @@ class CreditDecisionLoanServiceDbTest {
 
     private void stage(final long loanId, final Integer state) {
         jdbc.update("UPDATE m_loan SET loan_decision_state = ? WHERE id = ?", state, loanId);
+    }
+
+    private void setNextDecisionState(final long loanId, final Integer nextState) {
+        final Integer exists = jdbc.queryForObject("SELECT COUNT(*) FROM m_loan_decision WHERE loan_id = ?", Integer.class, loanId);
+        if (exists == null || exists == 0) {
+            jdbc.update("INSERT INTO m_loan_decision (loan_id, next_loan_ic_review_decision_state) VALUES (?, ?)", loanId, nextState);
+        } else {
+            jdbc.update("UPDATE m_loan_decision SET next_loan_ic_review_decision_state = ? WHERE loan_id = ?", nextState, loanId);
+        }
+    }
+
+    /** Current IC state after the last level signed; next stage is Prepare and sign contract (1900). */
+    private void readyForContract(final long loanId, final Integer currentIcState) {
+        stage(loanId, currentIcState);
+        setNextDecisionState(loanId, 1900);
     }
 
     @Test
@@ -1782,7 +1817,7 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.update("INSERT INTO m_loan_decision (loan_id, is_idea_client) VALUES (?, 1)", loanId);
         jdbc.update("UPDATE m_loan SET loan_counter = 3, generic_loan_counter = 9, approved_principal = 25000, "
                 + "fixed_emi_amount = 2100.50 WHERE id = ?", loanId);
-        jdbc.update("INSERT INTO m_loan_disbursement_detail (loan_id, expected_disbursement_date, actual_disbursement_date, principal) "
+        jdbc.update("INSERT INTO m_loan_disbursement_detail (loan_id, expected_disburse_date, disbursedon_date, principal) "
                 + "VALUES (?, '2026-01-01', '2026-01-02', 10000), (?, '2026-06-01', NULL, 15000)", loanId, loanId);
         loan("A-APP-OLD", clientId, product, 600, "10000");
 
@@ -1963,8 +1998,7 @@ class CreditDecisionLoanServiceDbTest {
                         Thread.currentThread().interrupt();
                     }
                     return reply(complete("{\"recommendation\":\"AUTO_APPROVE\"}", body));
-                }, published::add, CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch,
-                mock(CreditDecisionDelegatedAuthority.class), transactions);
+                }, published::add, CreditDecisionCircuitBreaker.disabled(), CreditDecisionBackoff.none(), killSwitch, transactions);
 
         final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
         try {
