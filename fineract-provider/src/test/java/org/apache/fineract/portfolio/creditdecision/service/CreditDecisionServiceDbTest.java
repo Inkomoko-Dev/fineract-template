@@ -338,6 +338,9 @@ class CreditDecisionServiceDbTest {
         assertThrows(PlatformApiDataValidationException.class, () -> service.updateConnection(bad));
         assertThrows(PlatformApiDataValidationException.class,
                 () -> service.updateConnection(new ConnectionData("Engine", false, "ftp://x", 8, 3, "RETRY", null, null)));
+        // CGLT-877 TC-20: plain HTTP is refused even when sending is off.
+        assertThrows(PlatformApiDataValidationException.class,
+                () -> service.updateConnection(new ConnectionData("Engine", false, "http://engine.example/decide", 8, 3, "RETRY", null, null)));
         assertThrows(PlatformApiDataValidationException.class,
                 () -> service.updateConnection(new ConnectionData("Engine", false, "", 0, 3, "SHRUG", null, null)));
 

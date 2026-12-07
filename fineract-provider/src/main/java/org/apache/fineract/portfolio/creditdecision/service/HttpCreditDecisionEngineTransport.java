@@ -41,8 +41,19 @@ public class HttpCreditDecisionEngineTransport implements CreditDecisionEngineTr
         } catch (final IllegalArgumentException e) {
             throw new IOException("The engine address is not a valid URL");
         }
-        if (uri.getScheme() == null || !("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))) {
-            throw new IOException("The engine address must start with http:// or https://");
+        // CGLT-877 TC-20: refuse plain HTTP to the engine. Loopback http is kept only so unit tests can run a local server.
+        if (uri.getScheme() == null) {
+            throw new IOException("The engine address must start with https://");
+        }
+        final String host = uri.getHost();
+        final boolean loopback = host != null
+                && ("localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host) || "::1".equals(host));
+        if ("https".equalsIgnoreCase(uri.getScheme())) {
+            // ok
+        } else if ("http".equalsIgnoreCase(uri.getScheme()) && loopback) {
+            // ok — local test server only
+        } else {
+            throw new IOException("The engine address must start with https://");
         }
         final Duration timeout = Duration.ofSeconds(Math.max(1, timeoutSeconds));
         final HttpRequest.Builder request = HttpRequest.newBuilder(uri).timeout(timeout).header("Content-Type", "application/json")

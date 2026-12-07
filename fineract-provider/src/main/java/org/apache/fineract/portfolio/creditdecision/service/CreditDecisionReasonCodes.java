@@ -62,6 +62,16 @@ public final class CreditDecisionReasonCodes {
                 || text.contains("unavailable") || text.contains("connection refused") || text.contains("http 5")) {
             return ENGINE_UNAVAILABLE;
         }
+        // revalidation before PAYLOAD_VALIDATION — "revalidation" contains "validation"
+        if (text.contains("arrears") || text.contains("overdue")) {
+            return REVALIDATION_ARREARS;
+        }
+        if (text.contains("concurrent") || text.contains("open loan")) {
+            return REVALIDATION_CONCURRENT_LOANS;
+        }
+        if (text.contains("no longer waiting for approval") || text.contains("status changed")) {
+            return REVALIDATION_STATUS_CHANGED;
+        }
         if (text.contains("validation") || text.contains("invalid") || text.contains("refused the request")
                 || text.contains("http 4")) {
             return PAYLOAD_VALIDATION;
@@ -74,16 +84,6 @@ public final class CreditDecisionReasonCodes {
         }
         if (text.contains("kill switch")) {
             return KILL_SWITCH;
-        }
-        // revalidation tags before POLICY_HOLD — arrears before "open loan" (arrears messages also say "open loans")
-        if (text.contains("arrears") || text.contains("overdue")) {
-            return REVALIDATION_ARREARS;
-        }
-        if (text.contains("concurrent") || text.contains("open loan")) {
-            return REVALIDATION_CONCURRENT_LOANS;
-        }
-        if (text.contains("no longer waiting for approval") || text.contains("status changed")) {
-            return REVALIDATION_STATUS_CHANGED;
         }
         if (text.contains("missing") || text.contains("held") || text.contains("verify") || text.contains("not sent")) {
             return POLICY_HOLD;

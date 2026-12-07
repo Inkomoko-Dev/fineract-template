@@ -52,6 +52,10 @@ public class CreditDecisionLoanFacts {
     private static final String YES = "Yes";
     private static final String NO = "No";
 
+    /** loan_status_id 200 is approved; lower values are still submitted and pending approval. */
+    private static final int LOAN_STATUS_APPROVED = 200;
+    /** PeriodFrequencyType.MONTHS ordinal as stored in m_loan.repayment_period_frequency_enum. */
+    private static final int REPAYMENT_FREQUENCY_MONTHS = 2;
     // loan_status_id values: 300 active, 600 closed (obligations met), 601 written off, 602 closed (rescheduled), 700 overpaid
     private static final String HISTORY_STATUSES = "300, 600, 601, 700";
     private static final String CLOSED_STATUSES = "600, 601, 602, 700";
@@ -156,9 +160,9 @@ public class CreditDecisionLoanFacts {
                 case "tranche":
                     return trancheNumber();
                 case "selLimit":
-                    return plain(loan().get("approved_principal"));
+                    return selectedLoanLimit();
                 case "monthlyRepay":
-                    return plain(loan().get("fixed_emi_amount"));
+                    return monthlyRepaymentAmount();
                 case "age":
                     return age();
                 case "tenure":
@@ -267,9 +271,9 @@ public class CreditDecisionLoanFacts {
         private Map<String, Object> loan() {
             if (loan == null) {
                 final List<Map<String, Object>> rows = jdbc.queryForList(
-                        "SELECT client_id, currency_code, principal_amount_proposed, approved_principal, fixed_emi_amount, "
+                        "SELECT client_id, loan_status_id, currency_code, principal_amount_proposed, approved_principal, fixed_emi_amount, "
                                 + "term_frequency, term_period_frequency_enum, loanpurpose_cv_id, loan_counter, "
-                                + "generic_loan_counter, description FROM m_loan WHERE id = ?",
+                                + "generic_loan_counter, repay_every, repayment_period_frequency_enum, description FROM m_loan WHERE id = ?",
                         loanId);
                 loan = rows.isEmpty() ? Map.of() : rows.get(0);
             }
@@ -310,25 +314,90 @@ public class CreditDecisionLoanFacts {
         }
 
         /**
-         * Running / Idea from m_loan_decision.is_idea_client when a decision row exists. Does not invent a stage when the
-         * flag has never been captured.
+         * Running / Idea. The Due Diligence idea-client flag (m_loan_decision.is_idea_client) is authoritative once it has
+         * been captured. The request is sent at Review Application, before Due Diligence, so until then the stage is read
+         * from the client's business records: a business start date that is today or earlier is a Running business, a
+         * start date still in the future is an Idea-stage business. Omitted when neither source has a value.
          */
         private Object businessStage() {
             final Map<String, Object> d = diligence();
-            if (d == null || !d.containsKey("is_idea_client") || d.get("is_idea_client") == null) {
+            if (d != null && d.containsKey("is_idea_client") && d.get("is_idea_client") != null) {
+                return isTrue(d.get("is_idea_client")) ? "Idea" : "Running";
+            }
+            final LocalDate started = businessStartDate();
+            if (started == null) {
                 return null;
             }
-            return isTrue(d.get("is_idea_client")) ? "Idea" : "Running";
+            return started.isAfter(today) ? "Idea" : "Running";
         }
 
-        /** Prefer product loan_counter; fall back to generic_loan_counter. Never invents zero for a blank counter. */
+        /**
+         * The cycle this application is for, numbered the way CBS numbers it: one more than the highest cycle the client
+         * already has, active loans included. loan_counter / generic_loan_counter are only filled when a loan is
+         * disbursed, so a pending application has none; its cycle is the higher of the client's highest other loan counter
+         * and the number of loans they have completed, plus one (a first loan is cycle 1). Omitted only when the
+         * application has no client.
+         */
         private Object loanCycle() {
             final Object counter = loan().get("loan_counter");
             if (counter != null) {
                 return ((Number) counter).intValue();
             }
             final Object generic = loan().get("generic_loan_counter");
-            return generic == null ? null : ((Number) generic).intValue();
+            if (generic != null) {
+                return ((Number) generic).intValue();
+            }
+            if (clientId() == null) {
+                return null;
+            }
+            final Long highestOther = jdbc.queryForObject(
+                    "SELECT MAX(COALESCE(loan_counter, generic_loan_counter)) FROM m_loan WHERE client_id = ? AND id <> ?", Long.class,
+                    clientId(), loanId);
+            return (int) (Math.max(highestOther == null ? 0L : highestOther, count("loan_status_id IN (600, 700)")) + 1);
+        }
+
+        /**
+         * Approved principal, but only once the application has been approved. CBS copies the requested amount into
+         * approved_principal when the application is submitted, so before approval it is not a selected limit.
+         */
+        private Object selectedLoanLimit() {
+            final Object status = loan().get("loan_status_id");
+            if (status == null || ((Number) status).intValue() < LOAN_STATUS_APPROVED) {
+                return null;
+            }
+            return plain(loan().get("approved_principal"));
+        }
+
+        /**
+         * The regular monthly instalment: the loan's fixed EMI when it has one, otherwise the instalment (principal plus
+         * interest) that occurs most often on the repayment schedule, so a smaller first instalment or a final rounding
+         * instalment does not stand in for it. Omitted when the loan is known not to repay monthly, or when there is no
+         * instalment to report.
+         */
+        private Object monthlyRepaymentAmount() {
+            if (repaysOtherThanMonthly()) {
+                return null;
+            }
+            final Object fixed = loan().get("fixed_emi_amount");
+            if (fixed != null) {
+                return plain(fixed);
+            }
+            final List<BigDecimal> rows = jdbc.queryForList(
+                    "SELECT COALESCE(principal_amount, 0) + COALESCE(interest_amount, 0) AS instalment FROM m_loan_repayment_schedule "
+                            + "WHERE loan_id = ? AND installment > 0 AND COALESCE(principal_amount, 0) > 0 "
+                            + "GROUP BY instalment ORDER BY COUNT(*) DESC, instalment DESC LIMIT 1",
+                    BigDecimal.class, loanId);
+            return rows.isEmpty() || rows.get(0) == null ? null : plain(rows.get(0));
+        }
+
+        /** True only when the loan is known to repay on a cycle other than every one month. */
+        private boolean repaysOtherThanMonthly() {
+            final Object every = loan().get("repay_every");
+            final Object frequency = loan().get("repayment_period_frequency_enum");
+            if (every == null || frequency == null) {
+                return false;
+            }
+            return ((Number) every).intValue() != 1 || ((Number) frequency).intValue() != REPAYMENT_FREQUENCY_MONTHS;
         }
 
         /**
@@ -336,15 +405,16 @@ public class CreditDecisionLoanFacts {
          * (a loan without a tranche is not assumed to be tranche 1) or when every tranche is already paid.
          */
         private Object trancheNumber() {
+            // Inkomoko schema: expected_disburse_date / disbursedon_date (not Apache's *_disbursement_* names)
             final List<Map<String, Object>> rows = jdbc.queryForList(
-                    "SELECT id, actual_disbursement_date FROM m_loan_disbursement_detail WHERE loan_id = ? "
-                            + "ORDER BY expected_disbursement_date IS NULL, expected_disbursement_date, id",
+                    "SELECT id, disbursedon_date FROM m_loan_disbursement_detail WHERE loan_id = ? "
+                            + "ORDER BY expected_disburse_date IS NULL, expected_disburse_date, id",
                     loanId);
             if (rows.isEmpty()) {
                 return null;
             }
             for (int i = 0; i < rows.size(); i++) {
-                if (rows.get(i).get("actual_disbursement_date") == null) {
+                if (rows.get(i).get("disbursedon_date") == null) {
                     return i + 1;
                 }
             }
@@ -382,6 +452,12 @@ public class CreditDecisionLoanFacts {
          * a business entity the "in business since" date.
          */
         private Object monthsInBusiness() {
+            final LocalDate since = businessStartDate();
+            return since == null || since.isAfter(today) ? null : (Object) ChronoUnit.MONTHS.between(since, today);
+        }
+
+        /** Earliest business start date held on the client's business records, or null when none is recorded. */
+        private LocalDate businessStartDate() {
             final Long id = clientId();
             if (id == null) {
                 return null;
@@ -389,8 +465,7 @@ public class CreditDecisionLoanFacts {
             final List<Date> rows = jdbc.queryForList("SELECT MIN(started) FROM (SELECT business_creation_date AS started FROM "
                     + "m_business_detail WHERE client_id = ? UNION ALL SELECT in_business_since FROM m_client_non_person WHERE client_id = ?) b",
                     Date.class, id, id);
-            final LocalDate since = rows.isEmpty() || rows.get(0) == null ? null : rows.get(0).toLocalDate();
-            return since == null || since.isAfter(today) ? null : (Object) ChronoUnit.MONTHS.between(since, today);
+            return rows.isEmpty() || rows.get(0) == null ? null : rows.get(0).toLocalDate();
         }
 
         /**
