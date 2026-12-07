@@ -116,7 +116,7 @@ class MultiTrancheRescheduleRulesTest {
         when(loan.isMultiDisburmentLoan()).thenReturn(multiDisburse);
         when(loan.getDisbursementDetails()).thenReturn(tranches);
         when(loan.getDisbursementDate()).thenReturn(LocalDate.of(2025, 12, 1));
-        when(loanRescheduleRequestRepository.findByLoanIdAndStatusEnum(any(Long.class), any(Integer.class))).thenReturn(List.of());
+        when(loanRescheduleRequestRepository.findPendingForUpdate(any(Long.class), any(Integer.class))).thenReturn(List.of());
         LoanRepaymentScheduleInstallment installment = new LoanRepaymentScheduleInstallment(loan, 7, LocalDate.of(2026, 6, 1),
                 LocalDate.of(2026, 7, 1), new BigDecimal("70000"), new BigDecimal("5833.33"), BigDecimal.ZERO, BigDecimal.ZERO, false,
                 new HashSet<>());
