@@ -323,9 +323,10 @@ public class CreditDecisionApiResource {
     @Path("exceptions")
     @Produces({ MediaType.APPLICATION_JSON })
     @Operation(summary = "Applications whose scoring failed, is held for missing details, or got stuck, oldest first")
-    public String exceptions() {
+    public String exceptions(@QueryParam("search") final String search, @QueryParam("kind") final String kind,
+            @QueryParam("reason") final String reason, @QueryParam("productId") final Long productId) {
         context.authenticatedUser().validateHasReadPermission(LOAN_RESOURCE);
-        return toApiJsonSerializer.serialize(loanService.exceptions());
+        return toApiJsonSerializer.serialize(loanService.exceptions(search, kind, reason, productId));
     }
 
     @POST
@@ -438,6 +439,15 @@ public class CreditDecisionApiResource {
     public String connection() {
         read();
         return toApiJsonSerializer.serialize(service.connection());
+    }
+
+    @GET
+    @Path("connection/history")
+    @Produces({ MediaType.APPLICATION_JSON })
+    @Operation(summary = "Connection setting changes: who changed what, when, with before and after values, newest first")
+    public String connectionHistory() {
+        read();
+        return toApiJsonSerializer.serialize(service.connectionHistory());
     }
 
     @PUT

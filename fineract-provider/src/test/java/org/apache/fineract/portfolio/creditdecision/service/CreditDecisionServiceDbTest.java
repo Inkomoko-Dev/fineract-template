@@ -134,6 +134,7 @@ class CreditDecisionServiceDbTest {
         new Liquibase("CGLT-849_kill_switch.xml", parts, database).update("");
         new Liquibase("CGLT-849_exception_override.xml", parts, database).update("");
         new Liquibase("CGLT-849_log_next_step_widen.xml", parts, database).update("");
+        new Liquibase("CGLT-849_log_actor.xml", parts, database).update("");
         new Liquibase("CGLT-883_decision_log_contract.xml", parts, database).update("");
 
         context = mock(PlatformSecurityContext.class);
@@ -338,6 +339,9 @@ class CreditDecisionServiceDbTest {
         assertThrows(PlatformApiDataValidationException.class, () -> service.updateConnection(bad));
         assertThrows(PlatformApiDataValidationException.class,
                 () -> service.updateConnection(new ConnectionData("Engine", false, "ftp://x", 8, 3, "RETRY", null, null)));
+        // CGLT-877 TC-20: plain HTTP is refused even when sending is off.
+        assertThrows(PlatformApiDataValidationException.class,
+                () -> service.updateConnection(new ConnectionData("Engine", false, "http://engine.example/decide", 8, 3, "RETRY", null, null)));
         assertThrows(PlatformApiDataValidationException.class,
                 () -> service.updateConnection(new ConnectionData("Engine", false, "", 0, 3, "SHRUG", null, null)));
 
@@ -967,5 +971,12 @@ class CreditDecisionServiceDbTest {
                 "SELECT COUNT(*) FROM m_credit_decision_audit WHERE action = 'CONNECTION_CHANGED' AND field_name = 'endpointUrl' "
                         + "AND new_value = 'https://engine.example/decisions' AND acted_by = 'credit.analyst' AND profile_id IS NULL",
                 Integer.class));
+
+        final List<AuditData> connectionHistory = service.connectionHistory();
+        assertFalse(connectionHistory.isEmpty());
+        assertEquals("CONNECTION_CHANGED", connectionHistory.get(0).getAction());
+        assertEquals("endpointUrl", connectionHistory.get(0).getField());
+        assertEquals("https://engine.example/decisions", connectionHistory.get(0).getNewValue());
+        assertEquals("credit.analyst", connectionHistory.get(0).getActedBy());
     }
 }

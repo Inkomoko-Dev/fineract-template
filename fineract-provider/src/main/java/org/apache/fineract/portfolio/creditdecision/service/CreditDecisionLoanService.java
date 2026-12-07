@@ -26,6 +26,7 @@ import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -41,6 +42,7 @@ import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionCatalogue
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.ActiveProfileData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.CatalogueItem;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.ConnectionData;
+import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.EffectiveRuleData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogEntryData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.ParamData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData;
@@ -50,11 +52,17 @@ import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.PriorAssessmentData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.ProductProfileData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome;
+import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionPolicy;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanDecisionState;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanStatus;
 import org.apache.fineract.portfolio.loanaccount.exception.LoanNotFoundException;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Per loan application: whether it needs an automated credit decision, whether someone checked its details, sending the
@@ -68,12 +76,6 @@ public class CreditDecisionLoanService {
 
     /** The engine credential is never stored in the database. It is read from the environment when a request is sent. */
     static final String API_KEY_ENV = "CREDIT_DECISION_ENGINE_API_KEY";
-    /** m_loan.loan_status_id of an application that was submitted and is waiting for approval. */
-    private static final int SUBMITTED_AND_PENDING_APPROVAL = 100;
-    /** m_loan.loan_decision_state while the application is in the Review Application stage. */
-    private static final int REVIEW_APPLICATION = 1000;
-    /** m_loan.loan_decision_state once Due Diligence has been accepted. */
-    private static final int DUE_DILIGENCE = 1200;
     /** With this switched on, an application goes through Review Application, Due Diligence, IC review and so on. */
     private static final String EXTENDED_LIFECYCLE = "Add-More-Stages-To-A-Loan-Life-Cycle";
     private static final java.util.Set<String> BUREAU_KEYS = java.util.Set.of("bscore", "blist", "bactive", "bdate", "benq", "bfraud",
@@ -90,6 +92,14 @@ public class CreditDecisionLoanService {
     private static final String SEND_IN_PROGRESS_CODE = "error.msg.creditdecision.loan.send.in.progress";
     private static final int MAX_NOTE = 500;
     private static final Gson GSON = new GsonBuilder().serializeNulls().create();
+    /**
+     * Exception-queue match for a revalidation hold: AUTO_APPROVE was withdrawn to NOT_SENT with a REVALIDATION_* reason.
+     * Kept as one fragment so {@link #isOnExceptionQueue} and {@link #exceptions} stay aligned.
+     */
+    private static final String REVALIDATION_HOLD_SQL = "d.request_status = ? AND d.error_message IS NOT NULL AND ("
+            + "d.reason_codes LIKE '%" + CreditDecisionReasonCodes.REVALIDATION_CONCURRENT_LOANS + "%' OR "
+            + "d.reason_codes LIKE '%" + CreditDecisionReasonCodes.REVALIDATION_ARREARS + "%' OR "
+            + "d.reason_codes LIKE '%" + CreditDecisionReasonCodes.REVALIDATION_STATUS_CHANGED + "%')";
 
     private final JdbcTemplate jdbc;
     private final PlatformSecurityContext context;
@@ -100,6 +110,8 @@ public class CreditDecisionLoanService {
     private final CreditDecisionCircuitBreaker breaker;
     private final CreditDecisionBackoff backoff;
     private final CreditDecisionKillSwitch killSwitch;
+    /** Used so a revalidation hold commits even when the calling command transaction rolls back on the refusal. */
+    private final PlatformTransactionManager transactionManager;
 
     // ------------------------------------------------------------------ read
 
@@ -150,8 +162,8 @@ public class CreditDecisionLoanService {
                 .requestedProfileName(row == null ? null : row.profileName).requestedVersionNo(row == null ? null : row.versionNo)
                 .requestJson(row == null ? null : row.requestJson).replyJson(row == null ? null : row.replyJson).blockers(blockers)
                 .blocksApproval(required && !decided && live(profile))
-                .blocksContract(required && live(profile) && !(decided && contractOpen(row.decision, loan.decisionState)))
-                .blocksIcReview(required && live(profile) && !(decided && CreditDecisionOutcome.IC_REVIEW_REQUIRED.equals(row.decision)))
+                .blocksContract(required && live(profile) && !(decided && contractOpen(row.decision, loan.nextDecisionState)))
+                .blocksIcReview(required && live(profile) && !(decided && icReviewOpen(row.decision)))
                 .decisionId(row == null ? null : row.decisionId)
                 .decisionScenario(row == null ? null : row.decisionScenario)
                 .trancheNumber(row == null ? null : row.trancheNumber)
@@ -188,6 +200,9 @@ public class CreditDecisionLoanService {
         }
         if (CreditDecisionLoanData.FAILED.equals(row.requestStatus)) {
             return CreditDecisionLoanData.ATTEMPT_FAILED;
+        }
+        if (CreditDecisionLoanData.SENT.equals(row.requestStatus)) {
+            return CreditDecisionLoanData.ATTEMPT_SENT;
         }
         // NOT_SENT: a held send leaves its missing-details note; a send never made, or one reopened, does not
         return row.errorMessage == null ? CreditDecisionLoanData.ATTEMPT_NOT_SENT : CreditDecisionLoanData.ATTEMPT_HELD;
@@ -331,14 +346,23 @@ public class CreditDecisionLoanService {
         final CreditDecisionRequestBuilder.Built built = CreditDecisionRequestBuilder.build(profile.getParams(),
                 facts.resolve(loanId, keys));
 
-        // a send that failed is asked again with the same identifier when nothing in it has changed, so the engine can
-        // recognise it as the same request, and a request whose content changed gets a new one
-        String reused = earlier != null && CreditDecisionLoanData.FAILED.equals(earlier.requestStatus) ? earlier.requestId : null;
-        if (reused != null && !payload(reused, loan, profileLabel, built).equals(earlier.requestJson)) {
-            reused = null;
-        }
-        final String requestId = reused == null ? newRequestId() : reused;
+        // CGLT-877 TC-15: reuse the prior requestId when the scoring content is unchanged (manual or automatic resend);
+        // a material change gets a new id so changed data is distinguishable from a duplicate event.
+        final String requestId = resolveRequestId(earlier, loan, profileLabel, built);
         final String requestJson = payload(requestId, loan, profileLabel, built);
+
+        final String entityMismatch = entityContextMismatch(loan);
+        if (entityMismatch != null) {
+            final LogEntryData heldEntry = entry(loan, profile, "HELD", null, null, null, null, entityMismatch, requestJson, null);
+            heldEntry.setRequestId(requestId);
+            final Long heldLog = profiles.recordLog(heldEntry);
+            final Timestamp heldOn = Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem());
+            jdbc.update(
+                    "UPDATE m_loan_credit_decision SET error_message = ?, last_attempt_on = ?, request_id = ?, request_json = ? WHERE loan_id = ?",
+                    truncate(entityMismatch, MAX_NOTE), heldOn, requestId, requestJson, loanId);
+            event(loanId, CreditDecisionLoanData.EVENT_HELD, truncate(entityMismatch, MAX_NOTE), null, null, heldLog);
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.send.entity.mismatch", entityMismatch);
+        }
 
         if (!built.getHeld().isEmpty()) {
             String missing = built.getHeld().stream().map(CreditDecisionLoanService::label).collect(Collectors.joining(", "));
@@ -353,8 +377,10 @@ public class CreditDecisionLoanService {
                     "Complete the missing details (" + built.getHeld().size() + ")", requestJson, null);
             heldEntry.setRequestId(requestId);
             final Long heldLog = profiles.recordLog(heldEntry);
-            jdbc.update("UPDATE m_loan_credit_decision SET error_message = ?, last_attempt_on = ? WHERE loan_id = ?",
-                    truncate("Missing details: " + missing, MAX_NOTE), Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem()), loanId);
+            final Timestamp heldOn = Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem());
+            jdbc.update(
+                    "UPDATE m_loan_credit_decision SET error_message = ?, last_attempt_on = ?, request_id = ?, request_json = ? WHERE loan_id = ?",
+                    truncate("Missing details: " + missing, MAX_NOTE), heldOn, requestId, requestJson, loanId);
             event(loanId, CreditDecisionLoanData.EVENT_HELD, truncate("Not sent, missing: " + missing, MAX_NOTE), null, null, heldLog);
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.send.data.missing",
                     "The request was not sent because the profile needs these details and the application has none: " + missing
@@ -368,6 +394,7 @@ public class CreditDecisionLoanService {
         String replyJson = null;
         String failure = null;
         CreditDecisionEngineReply reply = null;
+        Integer httpStatus = null;
         final int attempts = 1 + Math.max(0, connection.getRetries());
         for (int attempt = 1; attempt <= attempts; attempt++) {
             if (!breaker.tryAcquire()) {
@@ -379,6 +406,7 @@ public class CreditDecisionLoanService {
                 final CreditDecisionEngineTransport.Response response = transport.post(connection.getEndpointUrl(), requestJson,
                         connection.getTimeoutSeconds(), System.getenv(API_KEY_ENV));
                 replyJson = response.getBody();
+                httpStatus = response.getStatus();
                 if (response.getStatus() >= 500) {
                     breaker.failure();
                     failure = "The decision engine answered HTTP " + response.getStatus();
@@ -388,8 +416,13 @@ public class CreditDecisionLoanService {
                     break; // asking again will not change a refusal
                 } else {
                     breaker.success();
-                    reply = CreditDecisionEngineReply.parse(response.getBody());
-                    failure = reply.usable() ? null : reply.getProblem();
+                    if (response.getBody() != null && !response.getBody().isBlank()) {
+                        reply = CreditDecisionEngineReply.parse(response.getBody());
+                        failure = reply.usable() ? null : reply.getProblem();
+                    } else {
+                        // HTTP 2xx with an empty body: accepted for processing, waiting for a decision callback.
+                        failure = "Waiting for the decision engine to return a scoring decision";
+                    }
                     break; // the engine answered, so there is nothing to retry
                 }
             } catch (final IOException e) {
@@ -406,11 +439,12 @@ public class CreditDecisionLoanService {
         final int replyMs = (int) Math.min(Integer.MAX_VALUE, System.currentTimeMillis() - started);
 
         final Timestamp now = Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem());
-        if (failure == null && !requestId.equals(reply.getRequestId())) {
+        if (failure == null && reply != null && !requestId.equals(reply.getRequestId())) {
             // a reply that does not answer this request is kept for investigation but is not used for this application
             failure = "The decision engine's reply does not answer this request, so it is not used for this application";
             reply = null;
         }
+        final boolean dispatchedOk = httpStatus != null && httpStatus >= 200 && httpStatus < 300;
         if (failure == null) {
             final boolean liveMode = "LIVE".equals(profile.getMode());
             // Only the engine's GO with proceed, or NO-GO with reject, is automated; everything else is routed to manual review.
@@ -422,7 +456,10 @@ public class CreditDecisionLoanService {
             final CreditDecisionKillSwitch.KillHit kill = killSwitch.evaluate(loan.currencyCode, loan.productId);
             String killNote = null;
             boolean killForcedIc = false;
-            if (liveMode && kill.isKilled() && !CreditDecisionOutcome.INELIGIBLE.equals(decision)) {
+            // A NO-GO from the engine is never promoted to IC Level 1, even when its recommended action was missing or
+            // contradicted it and the application was therefore held (CGLT-849 D-11).
+            if (liveMode && kill.isKilled() && !CreditDecisionOutcome.INELIGIBLE.equals(decision)
+                    && !CreditDecisionOutcome.INELIGIBLE.equals(reply.getDecision())) {
                 killForcedIc = true;
                 killNote = "Kill switch " + kill.getScope() + "/" + kill.getScopeKey() + " forced manual IC Level 1"
                         + (CreditDecisionOutcome.AUTO_APPROVE.equals(decision) ? " instead of AUTO_APPROVE" : "")
@@ -435,6 +472,9 @@ public class CreditDecisionLoanService {
             final String stepHint = killForcedIc
                     ? "Goes to IC Level 1 (kill switch " + kill.getScope() + "/" + kill.getScopeKey() + ")"
                     : nextStep(decision, liveMode);
+
+            // CGLT-877 TC-16: mark SENT (dispatch accepted) before applying DECIDED so dispatch ≠ decision in the status model.
+            markSentWaiting(loanId, loan, profile, requestId, requestJson, replyJson, replyMs, now, assessedPreviousLoanAmount);
 
             // The reply is recorded first: a reply already recorded is not acted on twice, and a conflicting one is kept
             // beside the first instead of overwriting it.
@@ -487,7 +527,20 @@ public class CreditDecisionLoanService {
             }
             event(loanId, CreditDecisionLoanData.EVENT_DECIDED, reasonCodes == null ? null : truncate(reasonCodes, MAX_NOTE),
                     decision, reply.getScore(), logId);
+            // CGLT-876: do not preview delegated-authority jumps at reply time — REVIEW always enters IC Level 1 after
+            // Due Diligence, and CreditDecisionRoutingListener / applyDueDiligence record the real route then.
             events.publishEvent(new CreditDecisionOutcomeRecorded(loanId, decision, reasonCodes, liveMode));
+        } else if (dispatchedOk && awaitingDecision(reply, failure)) {
+            // CGLT-877 TC-16: engine accepted the payload but a final decision is not ready yet.
+            markSentWaiting(loanId, loan, profile, requestId, requestJson, replyJson, replyMs, now, assessedPreviousLoanAmount);
+            final LogEntryData sentEntry = entry(loan, profile, "AWAITING", null, null, null, replyMs,
+                    "Sent; waiting for scoring decision", requestJson, replyJson);
+            sentEntry.setRequestId(requestId);
+            sentEntry.setAssessmentStatus(reply != null ? reply.getAssessmentStatus() : null);
+            sentEntry.setWorkflowState("AWAITING_DECISION");
+            final Long logId = profiles.recordLog(sentEntry);
+            event(loanId, CreditDecisionLoanData.EVENT_ROUTED, "Sent to the decision engine; waiting for a scoring decision", null, null,
+                    logId);
         } else {
             final int failures = (earlier == null ? 0 : earlier.failureCount) + 1;
             final boolean alertInstead = ON_NO_REPLY_ALERT.equals(connection.getOnNoReply());
@@ -544,16 +597,187 @@ public class CreditDecisionLoanService {
         return "req_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
     }
 
+    /**
+     * CGLT-877 TC-15: keep the previous requestId when the scoring content fingerprint is unchanged; otherwise issue a
+     * new id so changed application data is distinguishable from a duplicate resend.
+     */
+    private static String resolveRequestId(final DecisionRow earlier, final LoanRow loan, final String profileLabel,
+            final CreditDecisionRequestBuilder.Built built) {
+        if (earlier == null || earlier.requestId == null || earlier.requestId.isBlank()) {
+            return newRequestId();
+        }
+        final String candidate = payload(earlier.requestId, loan, profileLabel, built);
+        if (earlier.requestJson != null && contentFingerprint(candidate).equals(contentFingerprint(earlier.requestJson))) {
+            return earlier.requestId;
+        }
+        return newRequestId();
+    }
+
+    /** Scoring content without the requestId field, so identical payloads compare equal across resends. */
+    static String contentFingerprint(final String requestJson) {
+        if (requestJson == null || requestJson.isBlank()) {
+            return "";
+        }
+        try {
+            final com.google.gson.JsonObject obj = com.google.gson.JsonParser.parseString(requestJson).getAsJsonObject();
+            obj.remove("requestId");
+            return GSON.toJson(obj);
+        } catch (final RuntimeException e) {
+            return requestJson;
+        }
+    }
+
+    /**
+     * CGLT-877 TC-16: persist SENT — dispatch succeeded, final scoring decision not yet applied (or about to be).
+     */
+    private void markSentWaiting(final Long loanId, final LoanRow loan, final ActiveProfileData profile, final String requestId,
+            final String requestJson, final String replyJson, final int replyMs, final Timestamp now,
+            final BigDecimal assessedPreviousLoanAmount) {
+        jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, profile_id = ?, profile_name = ?, version_no = ?, "
+                + "requested_by = ?, requested_on = ?, reply_ms = ?, error_message = NULL, request_json = ?, reply_json = ?, "
+                + "request_id = ?, last_attempt_on = ?, next_retry_on = NULL, alerted_on = NULL, workflow_state = ?, "
+                + "assessed_currency_code = ?, assessed_requested_amount = ?, assessed_previous_loan_amount = ? WHERE loan_id = ?",
+                CreditDecisionLoanData.SENT, profile.getProfileId(), profile.getProfileName(), profile.getVersionNo(), username(), now,
+                replyMs, requestJson, replyJson, requestId, now, "AWAITING_DECISION", loan.currencyCode, loan.principalAmount,
+                assessedPreviousLoanAmount, loanId);
+    }
+
+    /** True when the engine accepted the dispatch but a usable final decision is not available yet. */
+    private static boolean awaitingDecision(final CreditDecisionEngineReply reply, final String failure) {
+        if (reply == null) {
+            return true;
+        }
+        if (CreditDecisionEngineReply.STATUS_INCOMPLETE.equalsIgnoreCase(reply.getAssessmentStatus())) {
+            return true;
+        }
+        if (reply.getDecision() == null || reply.getDecision().isBlank()) {
+            return true;
+        }
+        // Unusable completed replies (bad contract) stay FAILED; only "still waiting" messages stay SENT.
+        return failure != null && failure.toLowerCase(Locale.ROOT).contains("waiting");
+    }
+
+    /**
+     * CGLT-877 TC-06: refuse to send when the loan's country/currency does not match the office entity context (mapped
+     * currency or country inferred from the office name/hierarchy).
+     */
+    private String entityContextMismatch(final LoanRow loan) {
+        if (loan.officeId == null || loan.currencyCode == null || loan.currencyCode.isBlank()) {
+            return null;
+        }
+        try {
+            final List<String> mappedCurrencies = jdbc.query(
+                    "SELECT currency_code FROM m_external_organization_mapping WHERE office_id = ? AND active = 1 "
+                            + "AND currency_code IS NOT NULL AND TRIM(currency_code) <> ''",
+                    (rs, i) -> rs.getString(1), loan.officeId);
+            for (final String mapped : mappedCurrencies) {
+                if (mapped != null && !mapped.equalsIgnoreCase(loan.currencyCode)) {
+                    return "The loan currency " + loan.currencyCode + " does not match the office entity currency " + mapped
+                            + " (entityId " + loan.officeId + "). Correct the office or product before sending.";
+                }
+            }
+        } catch (final org.springframework.jdbc.BadSqlGrammarException e) {
+            // mapping table may be absent in some test schemas
+        }
+        final String loanCountry = countryCode(loan.currencyCode);
+        final String officeCountry = officeCountry(loan.officeId);
+        if (loanCountry != null && officeCountry != null && !loanCountry.equals(officeCountry)) {
+            return "The loan country " + loanCountry + " (currency " + loan.currencyCode + ") does not match the office country "
+                    + officeCountry + " (entityId " + loan.officeId + "). Correct the office before sending.";
+        }
+        return null;
+    }
+
+    /** Best-effort country from the office name and ancestors in the hierarchy (KE/RW/UG/ET/…). */
+    private String officeCountry(final Long officeId) {
+        try {
+            final List<String> names = jdbc.query(
+                    "SELECT o.name FROM m_office o JOIN m_office tip ON tip.id = ? "
+                            + "WHERE tip.hierarchy LIKE CONCAT(o.hierarchy, '%') OR o.id = tip.id ORDER BY LENGTH(o.hierarchy)",
+                    (rs, i) -> rs.getString(1), officeId);
+            for (final String name : names) {
+                final String code = countryFromLabel(name);
+                if (code != null) {
+                    return code;
+                }
+            }
+        } catch (final org.springframework.jdbc.BadSqlGrammarException e) {
+            // name column absent in stripped test schemas
+        }
+        return null;
+    }
+
+    static String countryFromLabel(final String label) {
+        if (label == null || label.isBlank()) {
+            return null;
+        }
+        final String text = label.toLowerCase(Locale.ROOT);
+        if (text.contains("kenya") || text.matches("(?i).*\\bke\\b.*")) {
+            return "KE";
+        }
+        if (text.contains("rwanda") || text.matches("(?i).*\\brw\\b.*")) {
+            return "RW";
+        }
+        if (text.contains("uganda") || text.matches("(?i).*\\bug\\b.*")) {
+            return "UG";
+        }
+        if (text.contains("ethiopia") || text.matches("(?i).*\\bet\\b.*")) {
+            return "ET";
+        }
+        if (text.contains("south sudan") || text.contains("southsudan") || text.matches("(?i).*\\bss\\b.*")) {
+            return "SS";
+        }
+        if (text.contains("chad") || text.matches("(?i).*\\btd\\b.*")) {
+            return "TD";
+        }
+        return null;
+    }
+
     private static String payload(final String requestId, final LoanRow loan, final String profileLabel,
             final CreditDecisionRequestBuilder.Built built) {
         final Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("requestId", requestId);
+        // CGLT-878: CBS identifiers so Application data sent associates loan, client, country, entity and product
+        payload.put("loanId", loan.id);
+        if (loan.clientId != null) {
+            payload.put("clientId", loan.clientId);
+        }
         payload.put("applicationId", loan.accountNo);
         payload.put("customerId", loan.clientAccountNo);
+        final String countryCode = countryCode(loan.currencyCode);
+        if (countryCode != null) {
+            payload.put("countryCode", countryCode);
+        }
+        if (loan.officeId != null) {
+            payload.put("entityId", loan.officeId);
+        }
+        payload.put("loanProductId", loan.productId);
+        payload.put("loanProductName", loan.productName);
         payload.put("product", loan.productName);
         payload.put("profile", profileLabel);
         payload.put("parameters", built.getParameters());
         return GSON.toJson(payload);
+    }
+
+    /** ISO-style country for the loan currency; null when the currency is not one of the decision countries. */
+    static String countryCode(final String currencyCode) {
+        if (currencyCode == null) {
+            return null;
+        }
+        switch (currencyCode) {
+            case "RWF":
+                return "RW";
+            case "KES":
+                return "KE";
+            case "ETB":
+                return "ET";
+            case "SSP":
+                return "SS";
+            case "XAF":
+                return "TD";
+            default:
+                return null;
+        }
     }
 
     /** When the send that has just failed for the {@code failures}-th time in a row is tried again, or null when it is not. */
@@ -613,10 +837,20 @@ public class CreditDecisionLoanService {
     }
 
 
-    /** Keeps on the history where the delegated authority rules sent an application that needs IC review. */
+    /** Keeps on the history where post-score routing sent an application (GO → last applicable IC, REVIEW → IC Level 1). */
     public void recordRouting(final Long loanId, final String detail) {
-        event(loanId, CreditDecisionLoanData.EVENT_ROUTED, detail == null ? null : truncate(detail, MAX_NOTE),
-                CreditDecisionOutcome.IC_REVIEW_REQUIRED, null, null);
+        recordRouting(loanId, detail, CreditDecisionOutcome.IC_REVIEW_REQUIRED);
+    }
+
+    /** Same as {@link #recordRouting(Long, String)} but records the engine decision that drove the route (e.g. AUTO_APPROVE). */
+    public void recordRouting(final Long loanId, final String detail, final String decision) {
+        final DecisionRow row = decision(loanId);
+        final String withId = detail == null ? null
+                : (row != null && row.decisionId != null && !detail.contains(row.decisionId)
+                        ? detail + " [decisionId=" + row.decisionId + "]"
+                        : detail);
+        event(loanId, CreditDecisionLoanData.EVENT_ROUTED, withId == null ? null : truncate(withId, MAX_NOTE), decision,
+                row == null ? null : row.score, null);
     }
 
     /** True when the engine's IC_REVIEW_REQUIRED sends this application through the IC levels. Shadow mode never does. */
@@ -633,25 +867,43 @@ public class CreditDecisionLoanService {
     @Transactional(readOnly = true)
     public boolean forcesIcLevelOne(final Long loanId) {
         final DecisionRow row = decision(loanId);
-        if (row == null || row.reasonCodes == null) {
+        if (row == null) {
             return false;
         }
-        return CreditDecisionReasonCodes.contains(row.reasonCodes, CreditDecisionReasonCodes.KILL_SWITCH)
-                || CreditDecisionReasonCodes.contains(row.reasonCodes, CreditDecisionReasonCodes.EXCEPTION_OVERRIDE_MANUAL_IC);
+        return (row.reasonCodes != null && (CreditDecisionReasonCodes.contains(row.reasonCodes, CreditDecisionReasonCodes.KILL_SWITCH)
+                || CreditDecisionReasonCodes.contains(row.reasonCodes, CreditDecisionReasonCodes.EXCEPTION_OVERRIDE_MANUAL_IC)))
+                || (row.required && CreditDecisionLoanData.DECIDED.equals(row.requestStatus)
+                        && CreditDecisionOutcome.AUTO_APPROVE.equals(row.decision) && live(loanId) && killSwitchOn(loanId));
     }
 
-    /** True when this loan currently matches the exception-queue criteria (FAILED / HELD / STUCK). */
+    /** True when this loan currently matches the exception-queue criteria (FAILED / HELD / STUCK / revalidation hold). */
     @Transactional(readOnly = true)
     public boolean isOnExceptionQueue(final Long loanId) {
         final Timestamp now = now();
         final Timestamp stale = staleBefore(profiles.connection(), now);
         final Integer count = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM m_loan_credit_decision d JOIN m_loan l ON l.id = d.loan_id "
-                        + "WHERE d.loan_id = ? AND d.required = TRUE AND l.loan_status_id = ? AND (d.request_status = ? "
-                        + "OR (d.request_status = ? AND d.error_message IS NOT NULL) OR d.send_started_on < ?)",
-                Integer.class, loanId, SUBMITTED_AND_PENDING_APPROVAL, CreditDecisionLoanData.FAILED,
-                CreditDecisionLoanData.NOT_SENT, stale);
+                        + "WHERE d.loan_id = ? AND d.required = TRUE AND ("
+                        + "(l.loan_status_id = ? AND (d.request_status = ? OR (d.request_status = ? AND d.error_message IS NOT NULL) "
+                        + "OR d.send_started_on < ?)) OR (" + REVALIDATION_HOLD_SQL + "))",
+                Integer.class, loanId, LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue(), CreditDecisionLoanData.FAILED,
+                CreditDecisionLoanData.NOT_SENT, stale, CreditDecisionLoanData.NOT_SENT);
         return count != null && count > 0;
+    }
+
+    /**
+     * True when scoring was held for missing profile details (NOT_SENT + error_message) and the application is still in
+     * Review Application — the state that can be cleared automatically once bureau or other facts arrive.
+     */
+    @Transactional(readOnly = true)
+    public boolean isHeldForMissingData(final Long loanId) {
+        final LoanRow loan = loan(loanId);
+        if (!reviewStageOpen(loan)) {
+            return false;
+        }
+        final DecisionRow row = decision(loanId);
+        return row != null && row.required && CreditDecisionLoanData.NOT_SENT.equals(row.requestStatus)
+                && row.errorMessage != null && !row.errorMessage.isBlank();
     }
 
     /** The risk tier the engine gave this application, null when it gave none or has not decided. */
@@ -701,6 +953,30 @@ public class CreditDecisionLoanService {
      */
     @Transactional(readOnly = true)
     public List<ExceptionData> exceptions() {
+        return exceptions(null, null, null, null);
+    }
+
+    /**
+     * The exception queue narrowed by what the user typed (application, customer or request reference, or customer
+     * name), the kind (FAILED, HELD or STUCK), the reason tag (any tag that applies) and the loan product. Blank
+     * filters are ignored.
+     */
+    @Transactional(readOnly = true)
+    public List<ExceptionData> exceptions(final String search, final String kind, final String reason, final Long productId) {
+        final String wantedKind = kind == null || kind.isBlank() ? null : kind.trim().toUpperCase(java.util.Locale.ROOT);
+        if (wantedKind != null && !java.util.Set
+                .of(CreditDecisionLoanData.EXCEPTION_FAILED, CreditDecisionLoanData.EXCEPTION_HELD, CreditDecisionLoanData.EXCEPTION_STUCK)
+                .contains(wantedKind)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.exception.filter.kind",
+                    "The kind must be FAILED, HELD or STUCK.");
+        }
+        final String wantedReason = reason == null || reason.isBlank() ? null : reason.trim().toUpperCase(java.util.Locale.ROOT);
+        final List<ExceptionData> all = queue(search == null || search.isBlank() ? null : search.trim(), productId);
+        return all.stream().filter(e -> wantedKind == null || wantedKind.equals(e.getKind()))
+                .filter(e -> wantedReason == null || e.getReasonCodes().contains(wantedReason)).collect(Collectors.toList());
+    }
+
+    private List<ExceptionData> queue(final String search, final Long productId) {
         final Timestamp now = now();
         final Timestamp stale = staleBefore(profiles.connection(), now);
         final OfficeAccessScope scope = context.officeAccessScope();
@@ -712,13 +988,15 @@ public class CreditDecisionLoanService {
                         + "LEFT JOIN m_client c ON c.id = l.client_id "
                         + "LEFT JOIN m_credit_decision_exception_override o ON o.loan_id = d.loan_id AND o.status = 'PENDING' ");
         final List<Object> args = new ArrayList<>();
-        args.add(SUBMITTED_AND_PENDING_APPROVAL);
+        args.add(LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue());
         args.add(CreditDecisionLoanData.FAILED);
         args.add(CreditDecisionLoanData.NOT_SENT);
         args.add(stale);
+        args.add(CreditDecisionLoanData.NOT_SENT);
         final StringBuilder where = new StringBuilder(
-                "WHERE d.required = TRUE AND l.loan_status_id = ? AND (d.request_status = ? "
-                        + "OR (d.request_status = ? AND d.error_message IS NOT NULL) OR d.send_started_on < ?) ");
+                "WHERE d.required = TRUE AND ("
+                        + "(l.loan_status_id = ? AND (d.request_status = ? OR (d.request_status = ? AND d.error_message IS NOT NULL) "
+                        + "OR d.send_started_on < ?)) OR (" + REVALIDATION_HOLD_SQL + ")) ");
         if (!scope.covers(".")) {
             final OfficeAccessPredicate access = scope.predicate("co.hierarchy", "go.hierarchy");
             sql.append("LEFT JOIN m_office co ON co.id = c.office_id LEFT JOIN m_group g ON g.id = l.group_id "
@@ -727,6 +1005,17 @@ public class CreditDecisionLoanService {
             for (final Object arg : access.getArguments()) {
                 args.add(arg);
             }
+        }
+        if (search != null) {
+            final String like = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%";
+            where.append("AND (l.account_no LIKE ? OR c.account_no LIKE ? OR c.display_name LIKE ? OR d.request_id LIKE ?) ");
+            for (int i = 0; i < 4; i++) {
+                args.add(like);
+            }
+        }
+        if (productId != null) {
+            where.append("AND l.product_id = ? ");
+            args.add(productId);
         }
         sql.append(where).append("ORDER BY COALESCE(d.last_attempt_on, d.send_started_on) ASC, d.loan_id ASC LIMIT ")
                 .append(MAX_EXCEPTIONS);
@@ -744,6 +1033,7 @@ public class CreditDecisionLoanService {
                             .message(message).failureCount(rs.getInt("failure_count")).lastAttemptOn(iso(rs.getTimestamp("last_attempt_on")))
                             .nextRetryOn(iso(rs.getTimestamp("next_retry_on"))).alertedOn(iso(rs.getTimestamp("alerted_on")))
                             .requestId(rs.getString("request_id")).reasonCode(CreditDecisionReasonCodes.forException(kind, message))
+                            .reasonCodes(CreditDecisionReasonCodes.allForException(kind, message))
                             .pendingOverrideId((Long) rs.getObject("override_id")).pendingOverrideAction(rs.getString("override_action"))
                             .pendingOverrideBy(rs.getString("override_by")).build();
                 },
@@ -841,11 +1131,17 @@ public class CreditDecisionLoanService {
     }
 
     /**
-     * Prepare and sign contract is reached from Due Diligence when the engine said AUTO_APPROVE, because then no IC review is
-     * needed. An IC_REVIEW_REQUIRED application reaches it through the IC levels, and an INELIGIBLE one never does.
+     * Prepare and sign contract is reached after IC review for both GO and REVIEW outcomes. An INELIGIBLE application never
+     * does. Shadow mode never holds the contract.
      */
-    @Transactional(readOnly = true)
+    @Transactional
     public void assertContractAllowed(final Long loanId, final String action) {
+        if (!revalidateAutomation(loanId)) {
+            // holdForRevalidation already committed in REQUIRES_NEW; refuse without relying on assertOutcomeReceived
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.revalidation.held",
+                    "Pre-approval revalidation failed for this application, so it cannot be " + action
+                            + ". The automated decision was withdrawn onto the exception queue.");
+        }
         final DecisionRow row = decision(loanId);
         if (row == null || !row.required || !live(loanId)) {
             return;
@@ -853,19 +1149,69 @@ public class CreditDecisionLoanService {
         assertOutcomeReceived(loanId, action);
         assertNotIneligible(loanId, action);
         final LoanRow loan = loan(loanId);
-        if (!contractOpen(row.decision, loan.decisionState)) {
+        if (!contractOpen(row.decision, loan.nextDecisionState)) {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.review.required",
-                    "The decision engine returned IC_REVIEW_REQUIRED for this application, so it cannot be " + action
-                            + " until it has been through IC review.");
+                    "This application still needs IC review before it can be " + action + ".");
         }
     }
 
-    /** True when the engine's AUTO_APPROVE lets this application skip IC review. Shadow mode never skips anything. */
-    @Transactional(readOnly = true)
+    /**
+     * Before an AUTO_APPROVE outcome is used for GO routing or contract checks, re-check that the application is still
+     * waiting for approval, that other open loans stay within the policy concurrent limit, and that arrears on those loans
+     * stay within the policy tolerance. On failure the AUTO_APPROVE is withdrawn onto the exception queue so automation
+     * stops.
+     *
+     * @return true when automation may continue (or there is nothing to revalidate); false when the outcome was held
+     */
+    @Transactional
+    public boolean revalidateAutomation(final Long loanId) {
+        final DecisionRow row = decision(loanId);
+        if (row == null || !row.required || !CreditDecisionLoanData.DECIDED.equals(row.requestStatus)
+                || !CreditDecisionOutcome.AUTO_APPROVE.equals(row.decision) || !live(loanId)) {
+            return true;
+        }
+        final LoanRow loan = loan(loanId);
+        final RevalidationFailure failure = automationFailure(loan);
+        if (failure == null) {
+            return true;
+        }
+        holdForRevalidation(loanId, loan, row, failure.code, failure.message);
+        return false;
+    }
+
+    /**
+     * True when LIVE AUTO_APPROVE is still in force after FR-03 revalidation. Used by tests and callers that previously
+     * skipped IC; CGLT-876 routes GO to the last IC level via {@link #routesToLastIcReview} instead of skipping IC.
+     */
+    @Transactional
     public boolean bypassesIcReview(final Long loanId) {
+        if (!revalidateAutomation(loanId)) {
+            return false;
+        }
         final DecisionRow row = decision(loanId);
         return row != null && row.required && CreditDecisionLoanData.DECIDED.equals(row.requestStatus)
                 && CreditDecisionOutcome.AUTO_APPROVE.equals(row.decision) && live(loanId);
+    }
+
+    /**
+     * True when a LIVE AUTO_APPROVE (GO) outcome should enter at the last configured IC review level after Due Diligence
+     * (CGLT-876). Shadow mode never routes this way. Does not approve the loan — the last IC review remains mandatory.
+     */
+    @Transactional(readOnly = true)
+    public boolean routesToLastIcReview(final Long loanId) {
+        final DecisionRow row = decision(loanId);
+        return row != null && row.required && CreditDecisionLoanData.DECIDED.equals(row.requestStatus)
+                && CreditDecisionOutcome.AUTO_APPROVE.equals(row.decision) && live(loanId) && !killSwitchOn(loanId);
+    }
+
+    /**
+     * True when a kill switch that covers this loan (global, its currency or its product) is on right now. A GO that
+     * was decided before the switch was turned on is not trusted at Due Diligence: it enters IC Level 1 like any other
+     * application the switch covers (CGLT-849 D-01).
+     */
+    private boolean killSwitchOn(final Long loanId) {
+        final LoanRow loan = loan(loanId);
+        return killSwitch.evaluate(loan.currencyCode, loan.productId).isKilled();
     }
 
     /** The same hold, worded for the step that is being refused, for example "approved" or "moved to Due Diligence". */
@@ -897,8 +1243,8 @@ public class CreditDecisionLoanService {
     }
 
     /**
-     * In a Live profile only an application the engine marked IC_REVIEW_REQUIRED goes through the IC levels. One it approved
-     * goes straight to the contract, and one it found ineligible can only be rejected.
+     * In a Live profile GO (AUTO_APPROVE) and REVIEW (IC_REVIEW_REQUIRED) both go through IC review — last level and Level 1
+     * respectively (CGLT-876). An ineligible application can only be rejected.
      */
     @Transactional(readOnly = true)
     public void assertIcReviewAllowed(final Long loanId) {
@@ -908,10 +1254,9 @@ public class CreditDecisionLoanService {
         }
         assertOutcomeReceived(loanId, "put through IC review");
         assertNotIneligible(loanId, "put through IC review");
-        if (!CreditDecisionOutcome.IC_REVIEW_REQUIRED.equals(row.decision)) {
+        if (!icReviewOpen(row.decision)) {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.review.not.allowed",
-                    "IC review is not needed for this application because the decision engine returned " + row.decision
-                            + ". It goes straight on to Prepare and sign contract.");
+                    "IC review is not allowed for this application because the decision engine returned " + row.decision + ".");
         }
     }
 
@@ -938,7 +1283,7 @@ public class CreditDecisionLoanService {
     /** {@code ownClaim} is true while the caller holds the send claim itself, which then is not a reason to wait. */
     private List<String> blockers(final LoanRow loan, final ProductProfileData profile, final DecisionRow row, final boolean ownClaim) {
         final List<String> out = new ArrayList<>();
-        if (loan.statusId != SUBMITTED_AND_PENDING_APPROVAL) {
+        if (!LoanStatus.fromInt(loan.statusId).isSubmittedAndPendingApproval()) {
             out.add(CreditDecisionLoanData.BLOCKER_LOAN_NOT_PENDING);
         } else if (!sendStageOpen(loan)) {
             out.add(CreditDecisionLoanData.BLOCKER_NOT_IN_REVIEW);
@@ -1045,7 +1390,7 @@ public class CreditDecisionLoanService {
     }
 
     private void requirePendingApproval(final LoanRow loan) {
-        if (loan.statusId != SUBMITTED_AND_PENDING_APPROVAL) {
+        if (!LoanStatus.fromInt(loan.statusId).isSubmittedAndPendingApproval()) {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.not.pending",
                     "This can only be changed while the application is waiting for approval.");
         }
@@ -1077,8 +1422,9 @@ public class CreditDecisionLoanService {
     }
 
     private boolean flagStageOpen(final LoanRow loan) {
-        return loan.statusId == SUBMITTED_AND_PENDING_APPROVAL
-                && (!extendedLifecycle() || loan.decisionState == null || loan.decisionState == REVIEW_APPLICATION);
+        return LoanStatus.fromInt(loan.statusId).isSubmittedAndPendingApproval()
+                && (!extendedLifecycle() || loan.decisionState == null
+                        || LoanDecisionState.fromInt(loan.decisionState).isReviewApplication());
     }
 
     /** The request is sent from the Review Application stage, because the outcome decides which stage comes next. */
@@ -1087,8 +1433,8 @@ public class CreditDecisionLoanService {
     }
 
     private boolean reviewStageOpen(final LoanRow loan) {
-        return loan.statusId == SUBMITTED_AND_PENDING_APPROVAL
-                && (!extendedLifecycle() || Integer.valueOf(REVIEW_APPLICATION).equals(loan.decisionState));
+        return LoanStatus.fromInt(loan.statusId).isSubmittedAndPendingApproval()
+                && (!extendedLifecycle() || LoanDecisionState.REVIEW_APPLICATION.getValue().equals(loan.decisionState));
     }
 
     private boolean extendedLifecycle() {
@@ -1165,15 +1511,20 @@ public class CreditDecisionLoanService {
     private LoanRow loan(final Long loanId) {
         final List<LoanRow> rows = jdbc.query(
                 "SELECT l.id, l.account_no, l.product_id, l.loan_status_id, l.loan_decision_state, l.currency_code, "
-                        + "l.principal_amount, l.client_id, p.name AS product_name, c.account_no AS client_account_no, "
-                        + "COALESCE(co.hierarchy, go.hierarchy) AS office_hierarchy "
+                        + "COALESCE(l.principal_amount, l.principal_amount_proposed) AS principal_amount, l.client_id, "
+                        + "p.name AS product_name, c.account_no AS client_account_no, "
+                        + "COALESCE(l.office_id, c.office_id) AS office_id, "
+                        + "COALESCE(co.hierarchy, go.hierarchy) AS office_hierarchy, "
+                        + "d.next_loan_ic_review_decision_state AS next_decision_state "
                         + "FROM m_loan l JOIN m_product_loan p ON p.id = l.product_id "
+                        + "LEFT JOIN m_loan_decision d ON d.loan_id = l.id "
                         + "LEFT JOIN m_client c ON c.id = l.client_id LEFT JOIN m_office co ON co.id = c.office_id "
                         + "LEFT JOIN m_group g ON g.id = l.group_id LEFT JOIN m_office go ON go.id = g.office_id "
                         + "WHERE l.id = ?",
                 (rs, i) -> new LoanRow(rs.getLong("id"), rs.getString("account_no"), rs.getLong("product_id"), rs.getInt("loan_status_id"),
-                        (Integer) rs.getObject("loan_decision_state"), rs.getString("product_name"), rs.getString("client_account_no"),
-                        rs.getString("currency_code"), rs.getBigDecimal("principal_amount"), (Long) rs.getObject("client_id"),
+                        (Integer) rs.getObject("loan_decision_state"), (Integer) rs.getObject("next_decision_state"),
+                        rs.getString("product_name"), rs.getString("client_account_no"), rs.getString("currency_code"),
+                        rs.getBigDecimal("principal_amount"), (Long) rs.getObject("client_id"), (Long) rs.getObject("office_id"),
                         rs.getString("office_hierarchy")),
                 loanId);
         if (rows.isEmpty()) {
@@ -1190,12 +1541,16 @@ public class CreditDecisionLoanService {
         return live(profiles.profileForProduct(loan(loanId).productId));
     }
 
-    /** From Due Diligence only AUTO_APPROVE reaches the contract, and past it anything the IC levels let through. */
-    private static boolean contractOpen(final String decision, final Integer decisionState) {
-        if (CreditDecisionOutcome.AUTO_APPROVE.equals(decision)) {
-            return true;
-        }
-        return CreditDecisionOutcome.IC_REVIEW_REQUIRED.equals(decision) && decisionState != null && decisionState > DUE_DILIGENCE;
+    /**
+     * Contract opens only after the last applicable IC has signed and set next stage to Prepare and sign contract
+     * (CGLT-876 D-02). Parking at a bypassed IC state must not open the contract.
+     */
+    private static boolean contractOpen(final String decision, final Integer nextDecisionState) {
+        return icReviewOpen(decision) && LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue().equals(nextDecisionState);
+    }
+
+    private static boolean icReviewOpen(final String decision) {
+        return CreditDecisionOutcome.AUTO_APPROVE.equals(decision) || CreditDecisionOutcome.IC_REVIEW_REQUIRED.equals(decision);
     }
 
     private static String nextStep(final String decision, final boolean live) {
@@ -1204,11 +1559,91 @@ public class CreditDecisionLoanService {
         }
         switch (decision) {
             case CreditDecisionOutcome.AUTO_APPROVE:
-                return "Skips IC review and goes to Prepare and sign contract";
+                return "Await Due Diligence; then route to the last applicable IC review level";
             case CreditDecisionOutcome.INELIGIBLE:
                 return "The application is rejected";
             default:
-                return "Goes to IC review";
+                // CGLT-876: REVIEW enters at IC Level 1; do not claim Due Diligence is already complete at reply time.
+                return "Await Due Diligence; then route to IC Level 1";
+        }
+    }
+
+    private RevalidationFailure automationFailure(final LoanRow loan) {
+        if (!LoanStatus.fromInt(loan.statusId).isSubmittedAndPendingApproval()) {
+            return new RevalidationFailure(CreditDecisionReasonCodes.REVALIDATION_STATUS_CHANGED,
+                    "Pre-approval revalidation failed: the application is no longer waiting for approval (status changed).");
+        }
+        final ActiveProfileData profile = profiles.activeForProduct(loan.productId);
+        final BigDecimal maxConcurrent = policyValue(profile, CreditDecisionPolicy.MAX_CONCURRENT_LOANS);
+        if (maxConcurrent != null && loan.clientId != null) {
+            final Long open = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM m_loan WHERE client_id = ? AND id <> ? AND loan_status_id = ?", Long.class, loan.clientId,
+                    loan.id, LoanStatus.ACTIVE.getValue());
+            if (open != null && open > maxConcurrent.longValue()) {
+                return new RevalidationFailure(CreditDecisionReasonCodes.REVALIDATION_CONCURRENT_LOANS,
+                        "Pre-approval revalidation failed: the client has " + open + " other open loan(s); the policy allows at most "
+                                + maxConcurrent.longValue() + ".");
+            }
+        }
+        final BigDecimal arrearsTolerance = policyValue(profile, CreditDecisionPolicy.ARREARS_TOLERANCE);
+        if (arrearsTolerance != null && loan.clientId != null) {
+            final BigDecimal arrears = jdbc.queryForObject(
+                    "SELECT COALESCE(SUM(a.total_overdue_derived), 0) FROM m_loan_arrears_aging a JOIN m_loan l ON l.id = a.loan_id "
+                            + "WHERE l.client_id = ? AND l.id <> ? AND l.loan_status_id = ?",
+                    BigDecimal.class, loan.clientId, loan.id, LoanStatus.ACTIVE.getValue());
+            if (arrears != null && arrears.compareTo(arrearsTolerance) > 0) {
+                return new RevalidationFailure(CreditDecisionReasonCodes.REVALIDATION_ARREARS,
+                        "Pre-approval revalidation failed: arrears on other open loans are " + arrears.toPlainString()
+                                + "; the policy tolerates at most " + arrearsTolerance.toPlainString() + ".");
+            }
+        }
+        return null;
+    }
+
+    private static BigDecimal policyValue(final ActiveProfileData profile, final String key) {
+        if (profile == null || profile.getPolicy() == null) {
+            return null;
+        }
+        for (final EffectiveRuleData rule : profile.getPolicy()) {
+            if (key.equals(rule.getKey())) {
+                return rule.getValue();
+            }
+        }
+        return null;
+    }
+
+    private void holdForRevalidation(final Long loanId, final LoanRow loan, final DecisionRow earlier, final String code,
+            final String message) {
+        // REQUIRES_NEW so Prepare-and-sign-contract's outer @Transactional rollback cannot undo the exception-queue hold.
+        final TransactionTemplate independent = new TransactionTemplate(transactionManager);
+        independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        independent.executeWithoutResult(status -> persistRevalidationHold(loanId, loan, earlier, code, message));
+    }
+
+    private void persistRevalidationHold(final Long loanId, final LoanRow loan, final DecisionRow earlier, final String code,
+            final String message) {
+        final Timestamp now = now();
+        final ActiveProfileData profile = profiles.activeForProduct(loan.productId);
+        final String reasons = appendReason(earlier.reasonCodes, code);
+        // NOT_SENT + error_message matches the exception-queue HELD criteria used for missing-data holds.
+        jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, decision = NULL, score = NULL, reason_codes = ?, "
+                + "error_message = ?, last_attempt_on = ?, next_retry_on = NULL, alerted_on = ?, send_started_on = NULL "
+                + "WHERE loan_id = ?", CreditDecisionLoanData.NOT_SENT, reasons, truncate(message, MAX_NOTE), now, now, loanId);
+        final LogEntryData held = entry(loan, profile, "HELD", null, null, reasons, null,
+                "Revalidation failed - fix the issue and send again", earlier.requestJson, earlier.replyJson);
+        held.setRequestId(earlier.requestId);
+        final Long logId = profiles.recordLog(held);
+        event(loanId, CreditDecisionLoanData.EVENT_HELD, truncate(message, MAX_NOTE), null, null, logId);
+    }
+
+    private static final class RevalidationFailure {
+
+        private final String code;
+        private final String message;
+
+        private RevalidationFailure(final String code, final String message) {
+            this.code = code;
+            this.message = message;
         }
     }
 
@@ -1237,29 +1672,34 @@ public class CreditDecisionLoanService {
 
         final long id;
         final String accountNo;
+        final Long clientId;
         final long productId;
         final int statusId;
         final Integer decisionState;
+        /** Next IC / contract stage from m_loan_decision; used to gate Prepare and sign contract (CGLT-876). */
+        final Integer nextDecisionState;
         final String productName;
         final String clientAccountNo;
         final String currencyCode;
         final BigDecimal principalAmount;
-        final Long clientId;
+        final Long officeId;
         final String officeHierarchy;
 
         LoanRow(final long id, final String accountNo, final long productId, final int statusId, final Integer decisionState,
-                final String productName, final String clientAccountNo, final String currencyCode, final BigDecimal principalAmount,
-                final Long clientId, final String officeHierarchy) {
+                final Integer nextDecisionState, final String productName, final String clientAccountNo, final String currencyCode,
+                final BigDecimal principalAmount, final Long clientId, final Long officeId, final String officeHierarchy) {
             this.id = id;
             this.accountNo = accountNo;
+            this.clientId = clientId;
             this.productId = productId;
             this.statusId = statusId;
             this.decisionState = decisionState;
+            this.nextDecisionState = nextDecisionState;
             this.productName = productName;
             this.clientAccountNo = clientAccountNo;
             this.currencyCode = currencyCode;
             this.principalAmount = principalAmount;
-            this.clientId = clientId;
+            this.officeId = officeId;
             this.officeHierarchy = officeHierarchy;
         }
     }

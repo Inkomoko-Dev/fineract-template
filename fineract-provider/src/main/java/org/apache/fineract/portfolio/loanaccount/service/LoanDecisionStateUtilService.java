@@ -717,15 +717,49 @@ public class LoanDecisionStateUtilService {
             return BigDecimal.ZERO;
         }
 
-        if (isLoanFirstCycle && isLoanUnsecure) {
-            return previousLevel.getUnsecuredFirstCycleMaxAmount();
-        } else if (!isLoanFirstCycle && isLoanUnsecure) {
-            return previousLevel.getUnsecuredSecondCycleMaxAmount();
-        } else if (isLoanFirstCycle && !isLoanUnsecure) {
-            return previousLevel.getSecuredFirstCycleMaxAmount();
-        } else {
-            return previousLevel.getSecuredSecondCycleMaxAmount();
+        return maxAmountForBucket(previousLevel, isLoanFirstCycle, isLoanUnsecure);
+    }
+
+    /**
+     * CGLT-876: lowest active IC level whose currency-matrix max covers {@code recommendedAmount} for this loan's
+     * cycle/security bucket. That level is the last applicable IC for a GO outcome; earlier levels may be bypassed. When
+     * the matrix is missing or no level covers the amount, falls back to the global last active level.
+     */
+    public IcReviewLevelConfig resolveLastApplicableIcLevel(final LoanApprovalMatrix approvalMatrix, final Boolean isLoanFirstCycle,
+            final Boolean isLoanUnsecure, final BigDecimal recommendedAmount) {
+        final List<IcReviewLevelConfig> levels = icReviewLevelConfigRepository.findAllActiveOrderByDisplayOrder();
+        if (levels.isEmpty()) {
+            return null;
         }
+        if (approvalMatrix == null || recommendedAmount == null) {
+            return levels.get(levels.size() - 1);
+        }
+        for (final IcReviewLevelConfig level : levels) {
+            final LoanApprovalMatrixLevel matrixLevel = loanApprovalMatrixLevelRepository
+                    .findByApprovalMatrixIdAndLevelNumber(approvalMatrix.getId(), level.getLevelNumber());
+            if (matrixLevel == null) {
+                continue;
+            }
+            final BigDecimal max = maxAmountForBucket(matrixLevel, isLoanFirstCycle, isLoanUnsecure);
+            if (max != null && recommendedAmount.compareTo(max) <= 0) {
+                return level;
+            }
+        }
+        return levels.get(levels.size() - 1);
+    }
+
+    private static BigDecimal maxAmountForBucket(final LoanApprovalMatrixLevel level, final Boolean isLoanFirstCycle,
+            final Boolean isLoanUnsecure) {
+        if (Boolean.TRUE.equals(isLoanFirstCycle) && Boolean.TRUE.equals(isLoanUnsecure)) {
+            return level.getUnsecuredFirstCycleMaxAmount();
+        }
+        if (!Boolean.TRUE.equals(isLoanFirstCycle) && Boolean.TRUE.equals(isLoanUnsecure)) {
+            return level.getUnsecuredSecondCycleMaxAmount();
+        }
+        if (Boolean.TRUE.equals(isLoanFirstCycle) && !Boolean.TRUE.equals(isLoanUnsecure)) {
+            return level.getSecuredFirstCycleMaxAmount();
+        }
+        return level.getSecuredSecondCycleMaxAmount();
     }
 
     /**

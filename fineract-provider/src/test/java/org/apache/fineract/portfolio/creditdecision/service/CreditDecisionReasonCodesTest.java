@@ -41,9 +41,28 @@ class CreditDecisionReasonCodesTest {
                         "The decision engine refused the request with HTTP 400"));
         assertEquals(CreditDecisionReasonCodes.BUREAU_MISSING,
                 CreditDecisionReasonCodes.forException(CreditDecisionLoanData.EXCEPTION_HELD, "Bureau report missing"));
+        assertEquals(CreditDecisionReasonCodes.REVALIDATION_ARREARS,
+                CreditDecisionReasonCodes.forException(CreditDecisionLoanData.EXCEPTION_HELD,
+                        "Pre-approval revalidation failed: arrears on other open loans are 250.00; the policy tolerates at most 0."));
+        assertEquals(CreditDecisionReasonCodes.REVALIDATION_CONCURRENT_LOANS,
+                CreditDecisionReasonCodes.forException(CreditDecisionLoanData.EXCEPTION_HELD,
+                        "Pre-approval revalidation failed: the client has 2 other open loan(s); the policy allows at most 0."));
         assertTrue(CreditDecisionReasonCodes.contains("A,KILL_SWITCH,B", CreditDecisionReasonCodes.KILL_SWITCH));
         assertTrue(CreditDecisionReasonCodes.contains(CreditDecisionReasonCodes.EXCEPTION_OVERRIDE_MANUAL_IC,
                 CreditDecisionReasonCodes.EXCEPTION_OVERRIDE_MANUAL_IC));
+    }
+
+    @Test
+    void aHeldApplicationMissingSeveralKindsOfDetailCarriesATagForEachKind() {
+        final java.util.List<String> tags = CreditDecisionReasonCodes.allForException(CreditDecisionLoanData.EXCEPTION_HELD,
+                "Missing details: Client identification number, Requested amount, ID front photo");
+        assertEquals(CreditDecisionReasonCodes.POLICY_HOLD, tags.get(0), "the primary tag stays first");
+        assertTrue(tags.contains(CreditDecisionReasonCodes.MISSING_KYC), tags.toString());
+        assertTrue(tags.contains("MISSING_APPLICATION"), tags.toString());
+        assertEquals(tags.size(), new java.util.HashSet<>(tags).size(), "no tag is repeated");
+
+        assertEquals(java.util.List.of(CreditDecisionReasonCodes.ENGINE_UNAVAILABLE), CreditDecisionReasonCodes
+                .allForException(CreditDecisionLoanData.EXCEPTION_FAILED, "The decision engine could not be reached"));
     }
 
     @Test

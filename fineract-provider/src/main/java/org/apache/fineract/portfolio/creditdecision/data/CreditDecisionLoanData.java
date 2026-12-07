@@ -38,6 +38,11 @@ public final class CreditDecisionLoanData {
     public static final String VERIFIED = "VERIFIED";
 
     public static final String NOT_SENT = "NOT_SENT";
+    /**
+     * CGLT-877 TC-16: the scoring request was accepted by the engine (HTTP 2xx) and CBS is waiting for a usable decision.
+     * Distinct from {@link #DECIDED} (final scoring outcome applied) and {@link #FAILED}.
+     */
+    public static final String SENT = "SENT";
     public static final String DECIDED = "DECIDED";
     public static final String FAILED = "FAILED";
 
@@ -49,6 +54,8 @@ public final class CreditDecisionLoanData {
     public static final String ATTEMPT_NOT_SENT = "NOT_SENT";
     /** The last send was held because details are missing; no assessment exists yet. */
     public static final String ATTEMPT_HELD = "HELD";
+    /** Dispatched to the engine; waiting for a final scoring decision. */
+    public static final String ATTEMPT_SENT = "SENT";
     /** A completed assessment is in place and is the current one. */
     public static final String ATTEMPT_CURRENT = "CURRENT";
     /** A completed assessment exists, but the last send was held; the completed one is not replaced. */
@@ -123,7 +130,7 @@ public final class CreditDecisionLoanData {
         private final String verifiedBy;
         private final String verifiedOn;
         private final String verificationNote;
-        /** NOT_SENT, DECIDED or FAILED */
+        /** NOT_SENT, SENT (waiting for decision), DECIDED or FAILED */
         private final String requestStatus;
         private final String requestedBy;
         private final String requestedOn;
@@ -154,11 +161,13 @@ public final class CreditDecisionLoanData {
         /** Approval is refused until the engine has replied. */
         private final boolean blocksApproval;
         /**
-         * Prepare and sign contract is refused: from Due Diligence only an AUTO_APPROVE goes straight to the contract. An application
-         * that needs IC review gets there through the IC levels, and an ineligible one cannot get there.
+         * Prepare and sign contract is refused until the application has progressed past Due Diligence through IC review
+         * (GO and REVIEW both require the last/first IC path). An ineligible application cannot get there.
          */
         private final boolean blocksContract;
-        /** IC review is refused: only an IC_REVIEW_REQUIRED outcome goes through the IC levels. */
+        /**
+         * IC review is refused unless the engine returned AUTO_APPROVE (last IC) or IC_REVIEW_REQUIRED (IC Level 1).
+         */
         private final boolean blocksIcReview;
         /** CGLT-884: 16-parameter engine contract + assessment context for the loan-level Credit Decision tab. */
         private final String decisionId;
@@ -261,6 +270,11 @@ public final class CreditDecisionLoanData {
         private final String requestId;
         /** Stable reason tag such as ENGINE_TIMEOUT or MISSING_KYC. */
         private final String reasonCode;
+        /**
+         * Every reason tag that applies, the primary one first; a held application missing several kinds of detail has
+         * several.
+         */
+        private final java.util.List<String> reasonCodes;
         /** Pending maker-checker override id, when one exists. */
         private final Long pendingOverrideId;
         private final String pendingOverrideAction;

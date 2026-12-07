@@ -18,13 +18,18 @@
  */
 package org.apache.fineract.portfolio.creditdecision.service;
 
+import java.sql.Timestamp;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import javax.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.core.domain.FineractContext;
+import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
+import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Component;
@@ -32,24 +37,34 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
- * Starts the automated credit decision for an application after the transaction that accepted its review has committed,
- * on a worker thread so that waiting for the decision engine never delays the person who accepted the review. The tenant
- * and the user are carried over to the worker thread.
+ * Starts the automated credit decision for an application after the transaction that accepted its review has committed.
+ * CGLT-877: the intent is first written to {@code m_credit_decision_auto_start} in the same transaction, so a process
+ * restart cannot lose the work; a worker thread still runs after commit for low latency, and the retry job drains any
+ * rows left PENDING.
  */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class CreditDecisionAutoStart {
 
+    static final String PENDING = "PENDING";
+    static final String DONE = "DONE";
+    private static final int DRAIN_LIMIT = 50;
+
     private final CreditDecisionLoanService service;
+    private final JdbcTemplate jdbc;
     private final ExecutorService executor = Executors.newFixedThreadPool(2, runnable -> {
         final Thread thread = new Thread(runnable, "credit-decision-auto-start");
         thread.setDaemon(true);
         return thread;
     });
 
-    /** Runs once the surrounding transaction has committed, or at once when there is none. */
+    /**
+     * Persists a PENDING outbox row (same TX as the caller when one is open), then runs once the surrounding transaction
+     * has committed — or at once when there is none.
+     */
     public void schedule(final Long loanId) {
+        enqueue(loanId);
         final FineractContext fineractContext = ThreadLocalContextUtil.getContext();
         final SecurityContext securityContext = SecurityContextHolder.getContext();
         final Runnable task = () -> run(loanId, fineractContext, securityContext);
@@ -66,17 +81,103 @@ public class CreditDecisionAutoStart {
         }
     }
 
+    /**
+     * CGLT-877: when a loan was held for missing profile details and those details may now be on file (e.g. a bureau
+     * pull just completed), enqueue another automatic start. No-ops when the loan is not in that HELD state.
+     */
+    public void scheduleIfHeld(final Long loanId) {
+        if (loanId == null || !service.isHeldForMissingData(loanId)) {
+            return;
+        }
+        schedule(loanId);
+    }
+
+    /**
+     * CGLT-877 TC-09: after CBS stores corrected client or loan data (not only a bureau pull), re-queue every held
+     * scoring application for that client.
+     */
+    public void scheduleHeldForClient(final Long clientId) {
+        if (clientId == null) {
+            return;
+        }
+        final List<Long> loanIds = jdbc.queryForList(
+                "SELECT d.loan_id FROM m_loan_credit_decision d INNER JOIN m_loan l ON l.id = d.loan_id "
+                        + "WHERE l.client_id = ? AND d.required = TRUE AND d.request_status = ? AND d.error_message IS NOT NULL",
+                Long.class, clientId, CreditDecisionLoanData.NOT_SENT);
+        for (final Long loanId : loanIds) {
+            scheduleIfHeld(loanId);
+        }
+    }
+
+    /** Writes or refreshes a PENDING outbox row for this loan. Safe to call from the review-accept transaction. */
+    public void enqueue(final Long loanId) {
+        final Timestamp now = Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem());
+        jdbc.update(
+                "INSERT INTO m_credit_decision_auto_start (loan_id, status, enqueued_on) VALUES (?, ?, ?) "
+                        + "ON DUPLICATE KEY UPDATE status = ?, enqueued_on = ?, processed_on = NULL, last_error = NULL",
+                loanId, PENDING, now, PENDING, now);
+    }
+
+    /**
+     * Processes PENDING outbox rows (oldest first). Used by the retry job after a restart when the in-memory worker never
+     * ran. Returns how many loans were attempted.
+     */
+    public int drainPending() {
+        final List<Long> due = jdbc.queryForList(
+                "SELECT loan_id FROM m_credit_decision_auto_start WHERE status = ? ORDER BY enqueued_on ASC LIMIT " + DRAIN_LIMIT,
+                Long.class, PENDING);
+        int attempted = 0;
+        for (final Long loanId : due) {
+            try {
+                process(loanId);
+                attempted++;
+            } catch (final RuntimeException e) {
+                log.warn("Automatic credit decision outbox drain for loan {} failed: {}", loanId, e.getMessage());
+            }
+        }
+        return attempted;
+    }
+
     void run(final Long loanId, final FineractContext fineractContext, final SecurityContext securityContext) {
         try {
             ThreadLocalContextUtil.init(fineractContext);
             SecurityContextHolder.setContext(securityContext);
-            service.autoStart(loanId);
+            process(loanId);
         } catch (final RuntimeException e) {
             log.warn("Automatic credit decision for loan {} did not start: {}", loanId, e.getMessage());
         } finally {
             SecurityContextHolder.clearContext();
             ThreadLocalContextUtil.clear();
         }
+    }
+
+    /** Runs {@link CreditDecisionLoanService#autoStart(Long)} and marks the outbox DONE, or leaves PENDING with the error. */
+    void process(final Long loanId) {
+        try {
+            service.autoStart(loanId);
+            markDone(loanId, null);
+        } catch (final RuntimeException e) {
+            markFailed(loanId, e.getMessage());
+            throw e;
+        }
+    }
+
+    private void markDone(final Long loanId, final String error) {
+        final Timestamp now = Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem());
+        jdbc.update("UPDATE m_credit_decision_auto_start SET status = ?, processed_on = ?, last_error = ? WHERE loan_id = ? AND status = ?",
+                DONE, now, error == null ? null : truncate(error), loanId, PENDING);
+    }
+
+    private void markFailed(final Long loanId, final String error) {
+        jdbc.update("UPDATE m_credit_decision_auto_start SET last_error = ? WHERE loan_id = ? AND status = ?", truncate(error), loanId,
+                PENDING);
+    }
+
+    private static String truncate(final String value) {
+        if (value == null) {
+            return null;
+        }
+        return value.length() <= 500 ? value : value.substring(0, 500);
     }
 
     @PreDestroy

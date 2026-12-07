@@ -19,7 +19,13 @@
 package org.apache.fineract.portfolio.creditdecision.service;
 
 import com.google.common.base.Splitter;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionCatalogue;
+import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData;
 
 /** Stable reason tags for the exception queue (CGLT-849 FR-01). */
@@ -40,6 +46,12 @@ public final class CreditDecisionReasonCodes {
     /** The engine recommends full due diligence, which is always manual. */
     public static final String ENGINE_FULL_DD = "ENGINE_FULL_DD";
     public static final String EXCEPTION_OVERRIDE_MANUAL_IC = "EXCEPTION_OVERRIDE_MANUAL_IC";
+    /** Pre-approval revalidation: another active loan appeared for the borrower. */
+    public static final String REVALIDATION_CONCURRENT_LOANS = "REVALIDATION_CONCURRENT_LOANS";
+    /** Pre-approval revalidation: arrears on other open loans exceeded the policy tolerance. */
+    public static final String REVALIDATION_ARREARS = "REVALIDATION_ARREARS";
+    /** Pre-approval revalidation: the application is no longer waiting for approval. */
+    public static final String REVALIDATION_STATUS_CHANGED = "REVALIDATION_STATUS_CHANGED";
     public static final String UNKNOWN = "UNKNOWN";
 
     private CreditDecisionReasonCodes() {}
@@ -56,6 +68,16 @@ public final class CreditDecisionReasonCodes {
                 || text.contains("unavailable") || text.contains("connection refused") || text.contains("http 5")) {
             return ENGINE_UNAVAILABLE;
         }
+        // revalidation before PAYLOAD_VALIDATION — "revalidation" contains "validation"
+        if (text.contains("arrears") || text.contains("overdue")) {
+            return REVALIDATION_ARREARS;
+        }
+        if (text.contains("concurrent") || text.contains("open loan")) {
+            return REVALIDATION_CONCURRENT_LOANS;
+        }
+        if (text.contains("no longer waiting for approval") || text.contains("status changed")) {
+            return REVALIDATION_STATUS_CHANGED;
+        }
         if (text.contains("validation") || text.contains("invalid") || text.contains("refused the request")
                 || text.contains("http 4")) {
             return PAYLOAD_VALIDATION;
@@ -66,13 +88,59 @@ public final class CreditDecisionReasonCodes {
         if (text.contains("bureau") || text.contains("crb") || text.contains("credit report")) {
             return BUREAU_MISSING;
         }
-        if (text.contains("missing") || text.contains("held") || text.contains("verify") || text.contains("not sent")) {
-            return POLICY_HOLD;
-        }
         if (text.contains("kill switch")) {
             return KILL_SWITCH;
         }
+        if (text.contains("missing") || text.contains("held") || text.contains("verify") || text.contains("not sent")) {
+            return POLICY_HOLD;
+        }
         return UNKNOWN;
+    }
+
+    /**
+     * Every reason tag that applies, the one {@link #forException} gives first. A held application lists the details it
+     * is missing by name, and each of them adds the tag of the part of the application it belongs to (for example
+     * MISSING_KYC, BUREAU_MISSING, MISSING_CASHFLOW), so a queue entry missing many kinds of detail says so (CGLT-849
+     * D-08).
+     */
+    public static List<String> allForException(final String kind, final String message) {
+        final Set<String> tags = new LinkedHashSet<>();
+        tags.add(forException(kind, message));
+        if (CreditDecisionLoanData.EXCEPTION_HELD.equals(kind) && message != null && message.startsWith(MISSING_PREFIX)) {
+            String names = message.substring(MISSING_PREFIX.length());
+            final int stale = names.indexOf(". ");
+            if (stale >= 0) {
+                names = names.substring(0, stale);
+            }
+            final Set<String> listed = new LinkedHashSet<>();
+            for (final String name : Splitter.on(", ").trimResults().omitEmptyStrings().split(names)) {
+                listed.add(name);
+            }
+            for (final CreditDecisionData.CatalogueGroup group : CreditDecisionCatalogue.groups()) {
+                for (final CreditDecisionData.CatalogueItem item : group.getItems()) {
+                    if (listed.contains(item.getLabel())) {
+                        tags.add(tagForItem(group.getName(), item.getKey()));
+                    }
+                }
+            }
+        }
+        return new ArrayList<>(tags);
+    }
+
+    private static final String MISSING_PREFIX = "Missing details: ";
+
+    private static String tagForItem(final String groupName, final String itemKey) {
+        if ("kyc".equals(itemKey)) {
+            return MISSING_KYC;
+        }
+        switch (groupName) {
+            case "Applicant KYC":
+                return MISSING_KYC;
+            case "Credit bureau":
+                return BUREAU_MISSING;
+            default:
+                return "MISSING_" + groupName.toUpperCase(Locale.ROOT).replaceAll("[^A-Z]+", "_");
+        }
     }
 
     /** True when {@code codes} contains the tag as a comma-separated token. */

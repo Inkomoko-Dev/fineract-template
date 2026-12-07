@@ -214,6 +214,24 @@ public class CreditDecisionService {
                 }, profileId);
     }
 
+    /**
+     * Connection settings are shared by every profile, so their audit rows have no profile_id. Newest first (CGLT-846
+     * R3-32).
+     */
+    @Transactional(readOnly = true)
+    public List<AuditData> connectionHistory() {
+        return jdbcTemplate.query(
+                "SELECT id, version_no, action, field_name, old_value, new_value, acted_by, acted_on FROM m_credit_decision_audit "
+                        + "WHERE profile_id IS NULL AND action = 'CONNECTION_CHANGED' ORDER BY acted_on DESC, id DESC",
+                (rs, i) -> {
+                    final int versionNo = rs.getInt("version_no");
+                    final Integer version = rs.wasNull() ? null : versionNo;
+                    return new AuditData(rs.getLong("id"), version, rs.getString("action"), rs.getString("field_name"),
+                            rs.getString("old_value"), rs.getString("new_value"), rs.getString("acted_by"),
+                            iso(rs.getTimestamp("acted_on")));
+                });
+    }
+
     @Transactional(readOnly = true)
     public ConnectionData connection() {
         return jdbcTemplate.queryForObject(
@@ -424,8 +442,9 @@ public class CreditDecisionService {
                 }, profileId, PENDING, CommandProcessingResultType.REJECTED.getValue());
         for (final Object[] row : closed) {
             final int versionNo = (Integer) row[0];
+            final Long taskId = row[1] == null ? null : ((Number) row[1]).longValue();
             final String by = row[2] == null ? "a checker" : (String) row[2];
-            final String reason = row[1] == null ? "Returned: its approval task was deleted from the Checker Inbox"
+            final String reason = taskId == null ? "Returned: its approval task was deleted from the Checker Inbox"
                     : "Returned: rejected by " + by + " in the Checker Inbox";
             final VersionRow version = version(profileId, versionNo);
             jdbcTemplate.update("UPDATE m_credit_decision_profile_version SET status = ?, reason = ?, decided_by = ?, decided_on = ?, "
@@ -536,8 +555,9 @@ public class CreditDecisionService {
             problems.put("retries", "Retries must be between 0 and 10");
         }
         final String url = request.getEndpointUrl() == null ? "" : request.getEndpointUrl().trim();
-        if (!url.isEmpty() && !url.matches("^https?://\\S+$")) {
-            problems.put("endpointUrl", "Enter a web address starting with http:// or https://");
+        // CGLT-877 TC-20: credentials and scoring data in transit require TLS — plain HTTP is refused.
+        if (!url.isEmpty() && !url.matches("^https://\\S+$")) {
+            problems.put("endpointUrl", "Enter a secure web address starting with https://");
         }
         if (request.isEnabled() && url.isEmpty()) {
             problems.put("endpointUrl", "Set the endpoint before switching sending on");
@@ -605,13 +625,14 @@ public class CreditDecisionService {
         }
 
         final ConnectionData conn = connection();
+        final Actor actor = actor();
         return insert(
                 "INSERT INTO m_credit_decision_log (application_ref, loan_id, customer_ref, profile_id, profile_name, version_no, mode, "
                         + "provider, status, decision, score, reason_codes, reply_ms, next_step, request_json, reply_json, created_on, "
                         + "risk_tier, max_exposure, model_version, request_id, request_hash, reply_hash, decision_id, decision_scenario, "
                         + "tranche_number, recommended_action, failed_rules_json, passed_rules_json, not_applicable_rules_json, "
                         + "deferred_rules_json, failure_reasons_json, missing_fields_json, policy_version, decision_timestamp, "
-                        + "assessment_status, workflow_state, duplicate_conflict, decision_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        + "assessment_status, workflow_state, duplicate_conflict, decision_date, actor_id, actor_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 entry.getApplicationRef().trim(), entry.getLoanId(), entry.getCustomerRef(), entry.getProfileId(), entry.getProfileName(),
                 entry.getVersionNo(), entry.getMode(),
                 entry.getProvider() == null || entry.getProvider().isBlank() ? conn.getProvider() : entry.getProvider(), status,
@@ -621,7 +642,26 @@ public class CreditDecisionService {
                 entry.getDecisionScenario(), entry.getTrancheNumber(), entry.getRecommendedAction(), entry.getFailedRulesJson(),
                 entry.getPassedRulesJson(), entry.getNotApplicableRulesJson(), entry.getDeferredRulesJson(), entry.getFailureReasonsJson(),
                 entry.getMissingFieldsJson(), entry.getPolicyVersion(), entry.getDecisionTimestamp(), entry.getAssessmentStatus(),
-                workflowState, duplicateConflict, sqlDate(entry.getDecisionDate()));
+                workflowState, duplicateConflict, sqlDate(entry.getDecisionDate()), actor.getId(), actor.getName());
+    }
+
+    /**
+     * Who an audit entry is attributed to: the signed-in user, or the system when nobody is signed in (the retry job).
+     * Never taken from the entry itself, so a caller cannot write someone else's name into the audit trail.
+     */
+    private Actor actor() {
+        final org.apache.fineract.useradministration.domain.AppUser user = context.getAuthenticatedUserIfPresent();
+        if (user == null) {
+            return new Actor(null, "system");
+        }
+        return new Actor(user.getId(), user.getUsername());
+    }
+
+    @lombok.Value
+    private static class Actor {
+
+        Long id;
+        String name;
     }
 
     /** The engine's decision date as a date, or null when it is missing or not a yyyy-MM-dd day. */

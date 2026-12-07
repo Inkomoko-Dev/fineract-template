@@ -285,6 +285,9 @@ public final class CreditDecisionPolicy {
                 problems.put(where, "Enter a number");
             } else if (v.getValue().signum() < 0) {
                 problems.put(where, def.label + " cannot be negative");
+            } else if (MIN_LOAN_AMOUNT.equals(v.getKey()) && v.getValue().signum() == 0) {
+                // zero is valid for DPD / arrears, but a zero minimum loan is not a usable floor (WP1 global policy)
+                problems.put(where, def.label + " must be greater than zero");
             } else if (def.unit.whole() && v.getValue().scale() > 0) {
                 problems.put(where, def.label + " must be a whole number");
             } else if (def.unit == Unit.PERCENT && v.getValue().compareTo(BigDecimal.valueOf(100)) > 0) {
