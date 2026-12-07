@@ -185,7 +185,8 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.execute("CREATE TABLE m_loan_disbursement_detail (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, "
                 + "expected_disburse_date DATE NULL, disbursedon_date DATE NULL, principal DECIMAL(19,6) NULL)");
         jdbc.execute("CREATE TABLE m_loan_repayment_schedule (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, duedate DATE, "
-                + "obligations_met_on_date DATE, completed_derived TINYINT(1))");
+                + "obligations_met_on_date DATE, completed_derived TINYINT(1), installment INT NULL, principal_amount DECIMAL(19,6) NULL, "
+                + "interest_amount DECIMAL(19,6) NULL)");
         jdbc.execute("CREATE TABLE m_loan_arrears_aging (loan_id BIGINT PRIMARY KEY, total_overdue_derived DECIMAL(19,6))");
         jdbc.execute("CREATE TABLE m_transunion_crb_header (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, loan_id BIGINT, "
                 + "report_date VARCHAR(255), request_no VARCHAR(255), created_on_utc DATETIME NULL)");
@@ -1590,7 +1591,7 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(2, values.get("loanCycle"));
         assertEquals(1L, values.get("doneCycles"));
         assertFalse(values.containsKey("tranche"), "no disbursement rows means trancheNumber is omitted, not invented as 1");
-        assertEquals(0, new BigDecimal("38000").compareTo((BigDecimal) values.get("selLimit")));
+        assertFalse(values.containsKey("selLimit"), "CBS copies the requested amount into approved_principal; not a limit before approval");
         assertEquals(0, new BigDecimal("3500").compareTo((BigDecimal) values.get("monthlyRepay")));
         assertEquals(36, values.get("age"));
         assertEquals(24L, values.get("tenure"));
@@ -1819,6 +1820,7 @@ class CreditDecisionLoanServiceDbTest {
                 + "fixed_emi_amount = 2100.50 WHERE id = ?", loanId);
         jdbc.update("INSERT INTO m_loan_disbursement_detail (loan_id, expected_disburse_date, disbursedon_date, principal) "
                 + "VALUES (?, '2026-01-01', '2026-01-02', 10000), (?, '2026-06-01', NULL, 15000)", loanId, loanId);
+        jdbc.update("UPDATE m_loan SET loan_status_id = 200 WHERE id = ?", loanId); // approved: the limit is now a selected limit
         loan("A-APP-OLD", clientId, product, 600, "10000");
 
         final Map<String, Object> values = facts.resolve(loanId,
@@ -1832,6 +1834,47 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(0, new BigDecimal("25000").compareTo((BigDecimal) values.get("selLimit")));
         assertEquals(0, new BigDecimal("2100.5").compareTo((BigDecimal) values.get("monthlyRepay")));
         assertFalse(values.containsKey("channel"), "application channel stays missing until an IMS/CBS source exists");
+    }
+
+    @Test
+    void pendingApplicationDerivesCycleStageAndRepaymentWithoutCopyingTheRequestedAmount() {
+        // repeat client with two completed loans and a pending application: nothing is disbursed yet, so no loan_counter
+        final long loanId = applicant("A-PEND");
+        final Long clientId = jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, loanId);
+        loan("A-PEND-1", clientId, product, 600, "10000");
+        loan("A-PEND-2", clientId, product, 700, "12000");
+        // CBS fills approved_principal with the requested amount at submission
+        jdbc.update("UPDATE m_loan SET approved_principal = 40000 WHERE id = ?", loanId);
+        // no fixed EMI: the schedule's first instalment is the monthly repayment
+        jdbc.update("INSERT INTO m_loan_repayment_schedule (loan_id, installment, principal_amount, interest_amount) VALUES "
+                + "(?, 0, 0, 0), (?, 1, 3000, 400.50), (?, 2, 3100, 300)", loanId, loanId, loanId);
+        // a Running business that started in the past; Due Diligence has not captured the idea flag yet
+        jdbc.update("INSERT INTO m_business_detail (client_id, business_creation_date) VALUES (?, '2024-05-20')", clientId);
+
+        final List<String> keys = List.of("bizStage", "loanCycle", "doneCycles", "selLimit", "monthlyRepay");
+        final Map<String, Object> values = facts.resolve(loanId, keys, TODAY);
+        assertEquals("Running", values.get("bizStage"));
+        assertEquals(3, values.get("loanCycle"), "two completed cycles, so this application is cycle 3");
+        assertEquals(2L, values.get("doneCycles"));
+        assertFalse(values.containsKey("selLimit"), "an unapproved application has no selected limit");
+        assertEquals(0, new BigDecimal("3400.5").compareTo((BigDecimal) values.get("monthlyRepay")));
+
+        // a business that has not started yet is an Idea-stage business
+        jdbc.update("INSERT INTO m_business_detail (client_id, business_creation_date) VALUES (?, '2099-01-01')", clientId);
+        jdbc.update("DELETE FROM m_business_detail WHERE business_creation_date < '2099-01-01'");
+        assertEquals("Idea", facts.resolve(loanId, keys, TODAY).get("bizStage"));
+
+        // the Due Diligence flag wins once it has been captured
+        jdbc.update("INSERT INTO m_loan_decision (loan_id, is_idea_client) VALUES (?, 0)", loanId);
+        assertEquals("Running", facts.resolve(loanId, keys, TODAY).get("bizStage"));
+
+        // first-cycle client without any business record: cycle 1, stage omitted rather than invented
+        final long first = applicant("A-FIRST");
+        final Map<String, Object> firstValues = facts.resolve(first, keys, TODAY);
+        assertEquals(1, firstValues.get("loanCycle"));
+        assertEquals(0L, firstValues.get("doneCycles"));
+        assertFalse(firstValues.containsKey("bizStage"));
+        assertFalse(firstValues.containsKey("monthlyRepay"));
     }
 
     @Test
