@@ -30,8 +30,10 @@ import java.time.temporal.ChronoUnit;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
+import org.apache.fineract.portfolio.client.domain.ClientIdentifierStatus;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -39,8 +41,9 @@ import org.springframework.stereotype.Component;
 /**
  * Reads the values the catalogue talks about for one loan application, from the loan, the client, their loan history,
  * the credit bureau report and the due diligence. A key that cannot be worked out is left out of the result, which the
- * profile then treats as missing data. Channel, KYC status and bankruptcy are not held anywhere in the core system, so
- * they are always missing until a source is added.
+ * profile then treats as missing data. Application channel, KYC status and bankruptcy are not held anywhere in the core
+ * system, so they are always missing until a source is added. Photo fields are evidence references (id, name, location),
+ * never a fabricated verification outcome.
  */
 @Component
 @RequiredArgsConstructor
@@ -114,6 +117,15 @@ public class CreditDecisionLoanFacts {
         private Integer bureauAgeDays;
         private Map<String, Object> diligence;
         private boolean diligenceLoaded;
+        private Boolean ideaClient;
+        private boolean ideaClientLoaded;
+        private BigDecimal cachedSales;
+        private BigDecimal cachedExpenses;
+        /** Actual / Projected when known; null when the Idea/Running flag is unset and no projection rows exist. */
+        private String cachedAssessmentType;
+        private boolean cashflowLoaded;
+        private Map<String, Object> identifier;
+        private boolean identifierLoaded;
         private Map<String, Object> paidOffLoan;
         private boolean paidOffLoaded;
 
@@ -132,6 +144,21 @@ public class CreditDecisionLoanFacts {
                     return loan().get("currency_code");
                 case "purpose":
                     return codeValue(loan().get("loanpurpose_cv_id"));
+                case "custCat":
+                    return customerCategory();
+                case "bizStage":
+                    return businessStage();
+                case "loanCycle":
+                    return loanCycle();
+                case "doneCycles":
+                case "cycles":
+                    return clientId() == null ? null : count("loan_status_id IN (600, 700)");
+                case "tranche":
+                    return trancheNumber();
+                case "selLimit":
+                    return plain(loan().get("approved_principal"));
+                case "monthlyRepay":
+                    return plain(loan().get("fixed_emi_amount"));
                 case "age":
                     return age();
                 case "tenure":
@@ -139,8 +166,6 @@ public class CreditDecisionLoanFacts {
                 case "sector":
                     // the client classification is what the business sector is kept in
                     return codeValue(client().get("client_classification_cv_id"));
-                case "cycles":
-                    return clientId() == null ? null : count("loan_status_id IN (600, 700)");
                 case "dpd":
                     return delinquency().hasHistory ? (Object) delinquency().maxDays : null;
                 case "late":
@@ -193,12 +218,46 @@ public class CreditDecisionLoanFacts {
                     return countryOfResidence();
                 case "bizMonths":
                     return monthsInBusiness();
+                case "cfSales":
+                    return cashflowAmount("sales");
+                case "cfExp":
+                    return cashflowAmount("expenses");
+                case "cfNet":
+                    return cashflowAmount("net");
+                case "cfType":
+                    return financialAssessmentType();
+                case "cfStmt":
+                    return statementReference();
+                case "cfUse":
+                    return codeValue(loan().get("loanpurpose_cv_id"));
+                case "cfUseNote":
+                    return loanUseNotes();
+                case "cfLimit":
+                    return plain(loan().get("approved_principal"));
+                case "cfRepay":
+                    return plain(loan().get("fixed_emi_amount"));
+                case "idType":
+                    return identifierField("idType");
+                case "idNo":
+                    return identifierField("idNumber");
+                case "idFront":
+                    return identifierPhoto("front");
+                case "idBack":
+                    return identifierPhoto("back");
+                case "face":
+                    return clientFacePhoto();
+                case "bizDesc":
+                    return businessDescription();
+                case "bizPhoto":
+                    return businessPhoto();
+                case "ownerPhoto":
+                    return businessOwnerPhoto();
                 case "ddDone":
                     return diligence() == null ? null : (isTrue(diligence().get("is_due_diligence_signed")) ? YES : NO);
                 case "ddRes":
                     return dueDiligenceResult();
                 default:
-                    // channel, kyc, bankruptcy and requestedAmountMultiplier: not held / not confirmed yet
+                    // channel, kyc status, bankruptcy and requestedAmountMultiplier: not held / not confirmed yet
                     return null;
             }
         }
@@ -208,8 +267,9 @@ public class CreditDecisionLoanFacts {
         private Map<String, Object> loan() {
             if (loan == null) {
                 final List<Map<String, Object>> rows = jdbc.queryForList(
-                        "SELECT client_id, currency_code, principal_amount_proposed, term_frequency, term_period_frequency_enum, "
-                                + "loanpurpose_cv_id FROM m_loan WHERE id = ?",
+                        "SELECT client_id, currency_code, principal_amount_proposed, approved_principal, fixed_emi_amount, "
+                                + "term_frequency, term_period_frequency_enum, loanpurpose_cv_id, loan_counter, "
+                                + "generic_loan_counter, description FROM m_loan WHERE id = ?",
                         loanId);
                 loan = rows.isEmpty() ? Map.of() : rows.get(0);
             }
@@ -227,12 +287,68 @@ public class CreditDecisionLoanFacts {
                 return Map.of();
             }
             final List<Map<String, Object>> rows = jdbc.queryForList(
-                    "SELECT date_of_birth, submittedon_date, activation_date, client_classification_cv_id FROM m_client WHERE id = ?", id);
+                    "SELECT date_of_birth, submittedon_date, activation_date, client_classification_cv_id, image_id FROM m_client WHERE id = ?",
+                    id);
             return rows.isEmpty() ? Map.of() : rows.get(0);
         }
 
         private Object termMonths() {
             return months(loan().get("term_frequency"), loan().get("term_period_frequency_enum"));
+        }
+
+        /** Host / Refugee (or other) strata label from client other info; omitted when none is set. */
+        private Object customerCategory() {
+            final Long id = clientId();
+            if (id == null) {
+                return null;
+            }
+            final List<String> rows = jdbc.queryForList(
+                    "SELECT cv.code_value FROM m_client_other_info oi JOIN m_code_value cv ON cv.id = oi.strata_cv_id "
+                            + "WHERE oi.client_id = ? ORDER BY oi.id DESC LIMIT 1",
+                    String.class, id);
+            return rows.isEmpty() || rows.get(0) == null || rows.get(0).isBlank() ? null : rows.get(0);
+        }
+
+        /**
+         * Running / Idea from m_loan_decision.is_idea_client when a decision row exists. Does not invent a stage when the
+         * flag has never been captured.
+         */
+        private Object businessStage() {
+            final Map<String, Object> d = diligence();
+            if (d == null || !d.containsKey("is_idea_client") || d.get("is_idea_client") == null) {
+                return null;
+            }
+            return isTrue(d.get("is_idea_client")) ? "Idea" : "Running";
+        }
+
+        /** Prefer product loan_counter; fall back to generic_loan_counter. Never invents zero for a blank counter. */
+        private Object loanCycle() {
+            final Object counter = loan().get("loan_counter");
+            if (counter != null) {
+                return ((Number) counter).intValue();
+            }
+            final Object generic = loan().get("generic_loan_counter");
+            return generic == null ? null : ((Number) generic).intValue();
+        }
+
+        /**
+         * Next undisbursed tranche (1-based) from this loan's disbursement-detail rows. Omits when there are no rows
+         * (a loan without a tranche is not assumed to be tranche 1) or when every tranche is already paid.
+         */
+        private Object trancheNumber() {
+            final List<Map<String, Object>> rows = jdbc.queryForList(
+                    "SELECT id, actual_disbursement_date FROM m_loan_disbursement_detail WHERE loan_id = ? "
+                            + "ORDER BY expected_disbursement_date IS NULL, expected_disbursement_date, id",
+                    loanId);
+            if (rows.isEmpty()) {
+                return null;
+            }
+            for (int i = 0; i < rows.size(); i++) {
+                if (rows.get(i).get("actual_disbursement_date") == null) {
+                    return i + 1;
+                }
+            }
+            return null;
         }
 
         private Object age() {
@@ -275,6 +391,129 @@ public class CreditDecisionLoanFacts {
                     Date.class, id, id);
             final LocalDate since = rows.isEmpty() || rows.get(0) == null ? null : rows.get(0).toLocalDate();
             return since == null || since.isAfter(today) ? null : (Object) ChronoUnit.MONTHS.between(since, today);
+        }
+
+        /**
+         * Prefer the identifier marked active ({@link ClientIdentifierStatus#ACTIVE} on {@code m_client_identifier.active}),
+         * otherwise the newest row. Returns only type/number held on the row; never invents a verification status.
+         */
+        private Map<String, Object> identifier() {
+            if (!identifierLoaded) {
+                identifierLoaded = true;
+                final Long id = clientId();
+                if (id != null) {
+                    final List<Map<String, Object>> rows = jdbc.queryForList(
+                            "SELECT ci.id, ci.document_key, cv.code_value AS document_type FROM m_client_identifier ci "
+                                    + "JOIN m_code_value cv ON cv.id = ci.document_type_id WHERE ci.client_id = ? "
+                                    + "ORDER BY CASE WHEN ci.active = ? THEN 0 ELSE 1 END, ci.id DESC LIMIT 1",
+                            id, ClientIdentifierStatus.ACTIVE.getValue());
+                    identifier = rows.isEmpty() ? null : rows.get(0);
+                }
+            }
+            return identifier;
+        }
+
+        private Object identifierField(final String which) {
+            final Map<String, Object> row = identifier();
+            if (row == null) {
+                return null;
+            }
+            if ("idType".equals(which)) {
+                return row.get("document_type");
+            }
+            final Object key = row.get("document_key");
+            return key == null || key.toString().isBlank() ? null : key.toString();
+        }
+
+        /**
+         * Evidence reference for an ID-side document whose name or type mentions {@code side} (front/back). Prefer
+         * documents on the chosen identifier over client-level files so a later unrelated client upload cannot win.
+         * Label-based only; no verification outcome is inferred when nothing matches.
+         */
+        private Object identifierPhoto(final String side) {
+            final Map<String, Object> row = identifier();
+            if (row == null) {
+                return null;
+            }
+            final long identifierId = ((Number) row.get("id")).longValue();
+            final String needle = side.toLowerCase(Locale.ROOT);
+            final List<Map<String, Object>> docs = jdbc.queryForList(
+                    "SELECT d.id, d.name, d.file_name, d.location FROM m_document d "
+                            + "LEFT JOIN m_code_value cv ON cv.id = d.document_type_cv_id "
+                            + "WHERE ((d.parent_entity_type = 'client_identifiers' AND d.parent_entity_id = ?) "
+                            + "OR (d.parent_entity_type = 'clients' AND d.parent_entity_id = ?)) "
+                            + "AND (LOWER(COALESCE(d.name, '')) LIKE ? OR LOWER(COALESCE(d.file_name, '')) LIKE ? "
+                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE ?) "
+                            + "ORDER BY CASE WHEN d.parent_entity_type = 'client_identifiers' THEN 0 ELSE 1 END, d.id DESC LIMIT 1",
+                    identifierId, clientId(), "%" + needle + "%", "%" + needle + "%", "%" + needle + "%");
+            return docs.isEmpty() ? null : evidenceRef(docs.get(0));
+        }
+
+        private Object clientFacePhoto() {
+            final Object imageId = client().get("image_id");
+            return imageId == null ? null : imageRef(((Number) imageId).longValue());
+        }
+
+        private Object businessDescription() {
+            final Object description = loan().get("description");
+            return description == null || description.toString().isBlank() ? null : description.toString().trim();
+        }
+
+        /** Prefer the Kiva/business profile image on the loan; otherwise omit. */
+        private Object businessPhoto() {
+            final List<Map<String, Object>> docs = jdbc.queryForList(
+                    "SELECT id, name, file_name, location FROM m_document WHERE parent_entity_type = 'loans' AND parent_entity_id = ? "
+                            + "AND is_kiva_profile_image = 1 ORDER BY id DESC LIMIT 1",
+                    loanId);
+            return docs.isEmpty() ? null : evidenceRef(docs.get(0));
+        }
+
+        /** Active primary owner by highest ownership share that has an image. */
+        private Object businessOwnerPhoto() {
+            final Long id = clientId();
+            if (id == null) {
+                return null;
+            }
+            final List<Map<String, Object>> rows = jdbc.queryForList(
+                    "SELECT image_id FROM m_business_owners WHERE client_id = ? AND image_id IS NOT NULL AND is_active = 1 "
+                            + "ORDER BY ownership DESC, id ASC LIMIT 1",
+                    id);
+            if (rows.isEmpty() || rows.get(0).get("image_id") == null) {
+                return null;
+            }
+            return imageRef(((Number) rows.get(0).get("image_id")).longValue());
+        }
+
+        private Object imageRef(final long imageId) {
+            final List<Map<String, Object>> rows = jdbc.queryForList("SELECT id, location FROM m_image WHERE id = ?", imageId);
+            if (rows.isEmpty()) {
+                return null;
+            }
+            final Map<String, Object> ref = new LinkedHashMap<>();
+            ref.put("imageId", ((Number) rows.get(0).get("id")).longValue());
+            final Object location = rows.get(0).get("location");
+            if (location != null && !location.toString().isBlank()) {
+                ref.put("location", location.toString());
+            }
+            return ref;
+        }
+
+        private Object evidenceRef(final Map<String, Object> doc) {
+            final Map<String, Object> ref = new LinkedHashMap<>();
+            ref.put("documentId", ((Number) doc.get("id")).longValue());
+            final Object name = doc.get("name");
+            if (name != null && !name.toString().isBlank()) {
+                ref.put("name", name.toString());
+            }
+            final Object fileName = doc.get("file_name");
+            if (fileName != null && !fileName.toString().isBlank()) {
+                ref.put("fileName", fileName.toString());
+            }
+            final Object location = doc.get("location");
+            if (location != null && !location.toString().isBlank()) {
+                ref.put("location", location.toString());
+            }
+            return ref;
         }
 
         private String codeValue(final Object codeValueId) {
@@ -664,11 +903,171 @@ public class CreditDecisionLoanFacts {
                 diligenceLoaded = true;
                 final List<Map<String, Object>> rows = jdbc.queryForList(
                         "SELECT is_due_diligence_signed, is_reject_due_diligence, due_diligence_recommended_amount, "
-                                + "due_diligence_term_frequency, due_diligence_term_period_frequency_type FROM m_loan_decision WHERE loan_id = ?",
+                                + "due_diligence_term_frequency, due_diligence_term_period_frequency_type, is_idea_client "
+                                + "FROM m_loan_decision WHERE loan_id = ?",
                         loanId);
                 diligence = rows.isEmpty() ? null : rows.get(0);
             }
             return diligence;
+        }
+
+        // ---------------------------------------------------------------- cashflow (CGLT-880)
+
+        /**
+         * Explicit Idea flag from due diligence when set. Null means the flag is not on the decision row yet (scoring
+         * often runs at Review Application before due diligence writes it).
+         */
+        private Boolean ideaClientFlag() {
+            if (!ideaClientLoaded) {
+                ideaClientLoaded = true;
+                final Map<String, Object> d = diligence();
+                if (d == null || d.get("is_idea_client") == null) {
+                    ideaClient = null;
+                } else {
+                    ideaClient = isTrue(d.get("is_idea_client"));
+                }
+            }
+            return ideaClient;
+        }
+
+        private Object financialAssessmentType() {
+            loadCashflow();
+            return cachedAssessmentType;
+        }
+
+        private Object cashflowAmount(final String which) {
+            loadCashflow();
+            if ("sales".equals(which)) {
+                return plain(cachedSales);
+            }
+            if ("expenses".equals(which)) {
+                return plain(cachedExpenses);
+            }
+            // a missing side is not a zero — only return net when both sides were sourced
+            if (cachedSales == null || cachedExpenses == null) {
+                return null;
+            }
+            return plain(cachedSales.subtract(cachedExpenses));
+        }
+
+        /**
+         * Idea-stage uses first projected month amounts; Running uses Month0 actuals from loan_cashflow_information —
+         * same income/expense particular types as the financial-ratio report. When {@code is_idea_client} is not set
+         * yet, projections are used only if projection rows already exist; Month0 is never assumed to mean Actual.
+         */
+        private void loadCashflow() {
+            if (cashflowLoaded) {
+                return;
+            }
+            cashflowLoaded = true;
+            final Boolean flag = ideaClientFlag();
+            final boolean useProjected;
+            if (Boolean.TRUE.equals(flag)) {
+                useProjected = true;
+                cachedAssessmentType = "Projected";
+            } else if (Boolean.FALSE.equals(flag)) {
+                useProjected = false;
+                cachedAssessmentType = "Actual";
+            } else if (hasProjectionRows()) {
+                // flag not written yet (pre-due-diligence send): only Projected when projection rows already exist
+                useProjected = true;
+                cachedAssessmentType = "Projected";
+            } else {
+                // do not invent Actual from Month0 while the Idea/Running flag is unknown
+                cachedAssessmentType = null;
+                return;
+            }
+            if (useProjected) {
+                cachedSales = projectedSum(
+                        "cashFlowT.code_value = 'INCOME' AND particularT.code_value IN ('Sales Income', 'Other Income')");
+                cachedExpenses = projectedSum(
+                        "cashFlowT.code_value = 'EXPENSE' AND particularT.code_value IN ('Purchases', 'Business Expenses', 'Household Expenses')");
+                return;
+            }
+            cachedSales = actualMonth0Sum(
+                    "cashFlowT.code_value = 'INCOME' AND particularT.code_value IN ('Sales Income', 'Other Income')");
+            cachedExpenses = actualMonth0Sum(
+                    "cashFlowT.code_value = 'EXPENSE' AND particularT.code_value IN ('Purchases', 'Business Expenses', 'Household Expenses')");
+        }
+
+        private boolean hasProjectionRows() {
+            final Long count = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM m_loan_cashflow_projection proj "
+                            + "JOIN loan_cashflow_information info ON info.id = proj.cashflow_info_id WHERE info.loan_id = ?",
+                    Long.class, loanId);
+            return count != null && count > 0L;
+        }
+
+        private BigDecimal actualMonth0Sum(final String typeClause) {
+            final List<BigDecimal> rows = jdbc.query(
+                    "SELECT COALESCE(SUM(cf.`Month0`), 0) FROM loan_cashflow_information cf "
+                            + "JOIN m_code_value cashFlowT ON cashFlowT.id = cf.`CashFlowType_cd_CashFlowType` "
+                            + "JOIN m_code_value particularT ON particularT.id = cf.`ParticularType_cd_ParticularType` "
+                            + "WHERE cf.loan_id = ? AND " + typeClause,
+                    (rs, i) -> rs.getBigDecimal(1), loanId);
+            if (rows.isEmpty() || rows.get(0) == null) {
+                return null;
+            }
+            // distinguish "no cashflow rows at all" from a real zero total
+            final Long count = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM loan_cashflow_information cf "
+                            + "JOIN m_code_value cashFlowT ON cashFlowT.id = cf.`CashFlowType_cd_CashFlowType` "
+                            + "JOIN m_code_value particularT ON particularT.id = cf.`ParticularType_cd_ParticularType` "
+                            + "WHERE cf.loan_id = ? AND " + typeClause,
+                    Long.class, loanId);
+            return count == null || count == 0L ? null : rows.get(0);
+        }
+
+        private BigDecimal projectedSum(final String typeClause) {
+            final List<Map<String, Object>> rows = jdbc.queryForList(
+                    "SELECT proj.schedule_id AS installment, COALESCE(SUM(proj.amount), 0) AS total "
+                            + "FROM m_loan_cashflow_projection proj "
+                            + "JOIN loan_cashflow_information info ON info.id = proj.cashflow_info_id "
+                            + "JOIN m_code_value cashFlowT ON cashFlowT.id = info.`CashFlowType_cd_CashFlowType` "
+                            + "JOIN m_code_value particularT ON particularT.id = info.`ParticularType_cd_ParticularType` "
+                            + "WHERE info.loan_id = ? AND " + typeClause + " GROUP BY proj.schedule_id ORDER BY proj.schedule_id ASC LIMIT 1",
+                    loanId);
+            if (rows.isEmpty() || rows.get(0).get("total") == null) {
+                return null;
+            }
+            final Object total = rows.get(0).get("total");
+            return total instanceof BigDecimal ? (BigDecimal) total : new BigDecimal(total.toString());
+        }
+
+        private Object statementReference() {
+            final List<Map<String, Object>> docs = jdbc.queryForList(
+                    "SELECT d.id, d.name, d.file_name, d.location FROM m_document d "
+                            + "LEFT JOIN m_code_value cv ON cv.id = d.document_type_cv_id "
+                            + "WHERE d.parent_entity_type = 'loans' AND d.parent_entity_id = ? "
+                            + "AND (LOWER(COALESCE(d.name, '')) LIKE '%statement%' OR LOWER(COALESCE(d.file_name, '')) LIKE '%statement%' "
+                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%statement%' OR LOWER(COALESCE(d.name, '')) LIKE '%momo%' "
+                            + "OR LOWER(COALESCE(d.name, '')) LIKE '%bank%' OR LOWER(COALESCE(cv.code_value, '')) LIKE '%momo%' "
+                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%bank%') ORDER BY d.id DESC LIMIT 1",
+                    loanId);
+            if (docs.isEmpty()) {
+                return null;
+            }
+            final Map<String, Object> doc = docs.get(0);
+            final Map<String, Object> ref = new LinkedHashMap<>();
+            ref.put("documentId", ((Number) doc.get("id")).longValue());
+            final Object name = doc.get("name");
+            if (name != null && !name.toString().isBlank()) {
+                ref.put("name", name.toString());
+            }
+            final Object fileName = doc.get("file_name");
+            if (fileName != null && !fileName.toString().isBlank()) {
+                ref.put("fileName", fileName.toString());
+            }
+            final Object location = doc.get("location");
+            if (location != null && !location.toString().isBlank()) {
+                ref.put("location", location.toString());
+            }
+            return ref;
+        }
+
+        private Object loanUseNotes() {
+            final Object description = loan().get("description");
+            return description == null || description.toString().isBlank() ? null : description.toString().trim();
         }
 
         private Object dueDiligenceResult() {

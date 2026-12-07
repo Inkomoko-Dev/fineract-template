@@ -40,6 +40,12 @@ public final class CreditDecisionReasonCodes {
     /** The engine recommends full due diligence, which is always manual. */
     public static final String ENGINE_FULL_DD = "ENGINE_FULL_DD";
     public static final String EXCEPTION_OVERRIDE_MANUAL_IC = "EXCEPTION_OVERRIDE_MANUAL_IC";
+    /** Pre-approval revalidation: another active loan appeared for the borrower. */
+    public static final String REVALIDATION_CONCURRENT_LOANS = "REVALIDATION_CONCURRENT_LOANS";
+    /** Pre-approval revalidation: arrears on other open loans exceeded the policy tolerance. */
+    public static final String REVALIDATION_ARREARS = "REVALIDATION_ARREARS";
+    /** Pre-approval revalidation: the application is no longer waiting for approval. */
+    public static final String REVALIDATION_STATUS_CHANGED = "REVALIDATION_STATUS_CHANGED";
     public static final String UNKNOWN = "UNKNOWN";
 
     private CreditDecisionReasonCodes() {}
@@ -66,11 +72,21 @@ public final class CreditDecisionReasonCodes {
         if (text.contains("bureau") || text.contains("crb") || text.contains("credit report")) {
             return BUREAU_MISSING;
         }
-        if (text.contains("missing") || text.contains("held") || text.contains("verify") || text.contains("not sent")) {
-            return POLICY_HOLD;
-        }
         if (text.contains("kill switch")) {
             return KILL_SWITCH;
+        }
+        // revalidation tags before POLICY_HOLD — arrears before "open loan" (arrears messages also say "open loans")
+        if (text.contains("arrears") || text.contains("overdue")) {
+            return REVALIDATION_ARREARS;
+        }
+        if (text.contains("concurrent") || text.contains("open loan")) {
+            return REVALIDATION_CONCURRENT_LOANS;
+        }
+        if (text.contains("no longer waiting for approval") || text.contains("status changed")) {
+            return REVALIDATION_STATUS_CHANGED;
+        }
+        if (text.contains("missing") || text.contains("held") || text.contains("verify") || text.contains("not sent")) {
+            return POLICY_HOLD;
         }
         return UNKNOWN;
     }

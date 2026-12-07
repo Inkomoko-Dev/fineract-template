@@ -41,6 +41,12 @@ class CreditDecisionReasonCodesTest {
                         "The decision engine refused the request with HTTP 400"));
         assertEquals(CreditDecisionReasonCodes.BUREAU_MISSING,
                 CreditDecisionReasonCodes.forException(CreditDecisionLoanData.EXCEPTION_HELD, "Bureau report missing"));
+        assertEquals(CreditDecisionReasonCodes.REVALIDATION_ARREARS,
+                CreditDecisionReasonCodes.forException(CreditDecisionLoanData.EXCEPTION_HELD,
+                        "Pre-approval revalidation failed: arrears on other open loans are 250.00; the policy tolerates at most 0."));
+        assertEquals(CreditDecisionReasonCodes.REVALIDATION_CONCURRENT_LOANS,
+                CreditDecisionReasonCodes.forException(CreditDecisionLoanData.EXCEPTION_HELD,
+                        "Pre-approval revalidation failed: the client has 2 other open loan(s); the policy allows at most 0."));
         assertTrue(CreditDecisionReasonCodes.contains("A,KILL_SWITCH,B", CreditDecisionReasonCodes.KILL_SWITCH));
         assertTrue(CreditDecisionReasonCodes.contains(CreditDecisionReasonCodes.EXCEPTION_OVERRIDE_MANUAL_IC,
                 CreditDecisionReasonCodes.EXCEPTION_OVERRIDE_MANUAL_IC));
