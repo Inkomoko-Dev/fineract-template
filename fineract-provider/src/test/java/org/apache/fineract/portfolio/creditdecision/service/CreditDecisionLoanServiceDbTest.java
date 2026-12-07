@@ -186,6 +186,8 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.execute("CREATE TABLE m_client_other_info (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, strata_cv_id INT)");
         jdbc.execute("CREATE TABLE m_loan_disbursement_detail (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, "
                 + "expected_disburse_date DATE NULL, disbursedon_date DATE NULL, principal DECIMAL(19,6) NULL)");
+        jdbc.execute("CREATE TABLE m_loan_transaction (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, transaction_type_enum INT, "
+                + "transaction_date DATE, is_reversed TINYINT(1) DEFAULT 0, amount DECIMAL(19,6) NULL)");
         jdbc.execute("CREATE TABLE m_loan_repayment_schedule (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, duedate DATE, "
                 + "obligations_met_on_date DATE, completed_derived TINYINT(1), installment INT NULL, principal_amount DECIMAL(19,6) NULL, "
                 + "interest_amount DECIMAL(19,6) NULL)");
@@ -2093,6 +2095,60 @@ class CreditDecisionLoanServiceDbTest {
         final Map<String, Object> values = facts.resolve(loanId, List.of("monthlyRepay", "cfRepay"), TODAY);
         assertEquals(0, new BigDecimal("3400").compareTo((BigDecimal) values.get("monthlyRepay")));
         assertFalse(values.containsKey("cfRepay"));
+    }
+
+    @Test
+    void anOverpaidLoanWithNoClosedOnDateIsPickedByItsLastRepayment() {
+        // QA (CGLT-882 D-01): overpaid loans have no closed-on date, so they were never the most recent paid-off loan
+        final long clientId = client("C-OVER");
+        final long older = loan("L-OLD-PAID", clientId, product, 600, "15000");
+        jdbc.update("UPDATE m_loan SET closedon_date = '2024-07-05', expected_maturedon_date = '2024-07-10' WHERE id = ?", older);
+        final long overpaid = loan("L-OVERPAID", clientId, product, 700, "18000");
+        jdbc.update("UPDATE m_loan SET approved_principal = 18000, expected_maturedon_date = '2026-01-15', closedon_date = NULL WHERE id = ?",
+                overpaid);
+        jdbc.update("INSERT INTO m_loan_transaction (loan_id, transaction_type_enum, transaction_date, is_reversed) VALUES "
+                + "(?, 2, '2025-11-01', 0), (?, 2, '2026-01-09', 0), (?, 2, '2026-02-20', 1)", overpaid, overpaid, overpaid);
+        final long current = loan("L-NOW-OVER", clientId, product, 100, "40000");
+
+        final Map<String, Object> values = facts.resolve(current, List.of("prevId", "prevPay", "prevLate", "prevOnTime"), TODAY);
+        assertEquals(overpaid, values.get("prevId"), "9 January 2026 is later than the 2024 loan's payoff");
+        assertEquals("2026-01-09", values.get("prevPay"), "a reversed repayment is not a payoff");
+        assertEquals(0L, values.get("prevLate"));
+        assertEquals("Yes", values.get("prevOnTime"));
+    }
+
+    @Test
+    void aMigratedLoansPayoffIsItsLastRepaymentNotTheClosedOnDateFromTheMigration() {
+        // QA (CGLT-882 D-02): loan 397446 shows closed 2 May 2022 but was finished 19 Sep 2022, after its maturity
+        final long clientId = client("C-MIG");
+        final long migrated = loan("L-MIGRATED", clientId, product, 600, "12000");
+        jdbc.update("UPDATE m_loan SET closedon_date = '2022-05-02', expected_maturedon_date = '2022-06-30', "
+                + "disbursedon_date = '2021-12-30' WHERE id = ?", migrated);
+        jdbc.update("INSERT INTO m_loan_transaction (loan_id, transaction_type_enum, transaction_date, is_reversed) VALUES (?, 2, '2022-09-19', 0)",
+                migrated);
+        // a loan closed on 1 August 2022 is still earlier than the 19 September payoff of the migrated loan
+        final long other = loan("L-OTHER-AUG", clientId, product, 600, "9000");
+        jdbc.update("UPDATE m_loan SET closedon_date = '2022-08-01', expected_maturedon_date = '2022-08-01' WHERE id = ?", other);
+        final long current = loan("L-NOW-MIG", clientId, product, 100, "40000");
+
+        final Map<String, Object> values = facts.resolve(current, List.of("prevId", "prevPay", "prevLate", "prevOnTime"), TODAY);
+        assertEquals(migrated, values.get("prevId"));
+        assertEquals("2022-09-19", values.get("prevPay"));
+        assertEquals(2L, values.get("prevLate"), "30 June to 19 September is two whole months late");
+        assertEquals("No", values.get("prevOnTime"));
+    }
+
+    @Test
+    void aLoanWithNoRepaymentOnRecordFallsBackToItsClosedOnDate() {
+        final long clientId = client("C-FALL");
+        final long closed = loan("L-NOREPAY", clientId, product, 600, "9000");
+        jdbc.update("UPDATE m_loan SET closedon_date = '2023-03-03', expected_maturedon_date = '2023-04-01' WHERE id = ?", closed);
+        final long current = loan("L-NOW-FALL", clientId, product, 100, "40000");
+
+        final Map<String, Object> values = facts.resolve(current, List.of("prevId", "prevPay", "prevOnTime"), TODAY);
+        assertEquals(closed, values.get("prevId"));
+        assertEquals("2023-03-03", values.get("prevPay"));
+        assertEquals("Yes", values.get("prevOnTime"));
     }
 
     @Test
