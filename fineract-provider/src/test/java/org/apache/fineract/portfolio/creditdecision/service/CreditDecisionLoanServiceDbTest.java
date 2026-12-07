@@ -50,6 +50,7 @@ import org.apache.fineract.infrastructure.security.service.PlatformSecurityConte
 import org.apache.fineract.organisation.office.domain.OfficeAccessScope;
 import org.apache.fineract.portfolio.client.domain.ClientIdentifierStatus;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionCatalogue;
+import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.CreateProfileRequest;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogFilter;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogPageData;
@@ -160,7 +161,7 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.execute("CREATE TABLE m_group (id BIGINT AUTO_INCREMENT PRIMARY KEY, office_id BIGINT)");
         jdbc.execute("CREATE TABLE m_client (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), office_id BIGINT, "
                 + "date_of_birth DATE, submittedon_date DATE, activation_date DATE, client_classification_cv_id BIGINT, "
-                + "image_id BIGINT NULL)");
+                + "image_id BIGINT NULL, display_name VARCHAR(200) NULL)");
         jdbc.execute("CREATE TABLE m_loan (id BIGINT AUTO_INCREMENT PRIMARY KEY, account_no VARCHAR(20), client_id BIGINT, "
                 + "group_id BIGINT, product_id BIGINT, loan_status_id INT, loan_decision_state INT NULL, currency_code VARCHAR(3), "
                 + "principal_amount DECIMAL(19,6), principal_amount_proposed DECIMAL(19,6), disbursedon_date DATE, submittedon_date DATE, "
@@ -232,6 +233,7 @@ class CreditDecisionLoanServiceDbTest {
         new Liquibase("CGLT-849_kill_switch.xml", files, database).update("");
         new Liquibase("CGLT-849_exception_override.xml", files, database).update("");
         new Liquibase("CGLT-849_log_next_step_widen.xml", files, database).update("");
+        new Liquibase("CGLT-849_log_actor.xml", files, database).update("");
         new Liquibase("CGLT-883_decision_log_contract.xml", files, database).update("");
         new Liquibase("CGLT-877_auto_start_outbox.xml", files, database).update("");
         new Liquibase("CGLT-884_assessment_snapshot.xml", files, database).update("");
@@ -262,7 +264,9 @@ class CreditDecisionLoanServiceDbTest {
     private void actAs(final String username) {
         final AppUser current = mock(AppUser.class);
         when(current.getUsername()).thenReturn(username);
+        when(current.getId()).thenReturn(7L);
         when(context.authenticatedUser()).thenReturn(current);
+        when(context.getAuthenticatedUserIfPresent()).thenReturn(current);
     }
 
     // ---------------------------------------------------------------- fixtures
@@ -976,6 +980,160 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.update("UPDATE m_credit_decision_profile SET mode = 'SHADOW'");
         service.assertOutcomeReceived(second);
         assertFalse(service.status(second).isBlocksApproval());
+    }
+
+    // ---------------------------------------------------------------- CGLT-849 QA defects
+
+    private void killSwitchOn(final String scope, final String key) {
+        jdbc.update("INSERT INTO m_credit_decision_kill_switch (scope, scope_key, enabled, reason, updated_by, updated_on) "
+                + "VALUES (?, ?, 1, 'test', 'other.server', NOW())", scope, key);
+    }
+
+    private void logRow(final String applicationRef, final Long loanId, final String status, final String decision, final String mode,
+            final String requestId, final Integer replyMs, final String createdOn, final String riskTier) {
+        final CreditDecisionData.LogEntryData entry = new CreditDecisionData.LogEntryData();
+        entry.setApplicationRef(applicationRef);
+        entry.setLoanId(loanId);
+        entry.setStatus(status);
+        entry.setDecision(decision);
+        entry.setMode(mode);
+        entry.setRequestId(requestId);
+        entry.setReplyMs(replyMs);
+        entry.setRiskTier(riskTier);
+        final Long id = profiles.recordLog(entry);
+        jdbc.update("UPDATE m_credit_decision_log SET created_on = ? WHERE id = ?", java.sql.Timestamp.valueOf(createdOn), id);
+    }
+
+    @Test
+    void aKillSwitchChangedOnAnotherServerIsEnforcedAtOnce() {
+        // D-02: another server writes straight to the table; this one keeps no copy that could go stale
+        assertFalse(killSwitch.evaluate("KES", product).isKilled());
+        killSwitchOn("COUNTRY", "KES");
+        assertTrue(killSwitch.evaluate("KES", product).isKilled());
+        assertFalse(killSwitch.evaluate("RWF", product).isKilled());
+        jdbc.update("UPDATE m_credit_decision_kill_switch SET enabled = 0");
+        assertFalse(killSwitch.evaluate("KES", product).isKilled());
+    }
+
+    @Test
+    void aGoDecidedBeforeTheKillSwitchWasTurnedOnEntersIcLevelOneAtDueDiligence() {
+        // D-01
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720,\"decisionId\":\"GO-K1\"}"));
+        service.send(loanId);
+        assertTrue(service.routesToLastIcReview(loanId));
+        assertFalse(service.forcesIcLevelOne(loanId));
+
+        killSwitchOn("GLOBAL", "*");
+
+        assertFalse(service.routesToLastIcReview(loanId), "a GO decided before the switch is not trusted once the switch is on");
+        assertTrue(service.forcesIcLevelOne(loanId));
+    }
+
+    @Test
+    void aKillSwitchNeverPromotesAnEngineNoGo() {
+        // D-11: a NO-GO whose recommended action contradicts it is held, and the switch must not send it to IC Level 1
+        final long loanId = readyApplication();
+        killSwitchOn("GLOBAL", "*");
+        engine.script.add(
+                reply("{\"recommendation\":\"INELIGIBLE\",\"recommendedAction\":\"proceed\",\"score\":300," + "\"decisionId\":\"NG-K1\"}"));
+        service.send(loanId);
+
+        final String codes = jdbc.queryForObject("SELECT reason_codes FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId);
+        assertFalse(CreditDecisionReasonCodes.contains(codes, CreditDecisionReasonCodes.KILL_SWITCH), codes);
+        assertFalse(service.forcesIcLevelOne(loanId));
+    }
+
+    @Test
+    void theLogRecordsWhoCausedEachEntryAndDoesNotBelieveAnEntryThatNamesSomeoneElse() {
+        // D-05
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720,\"decisionId\":\"GO-A1\"}"));
+        service.send(loanId);
+        assertEquals("credit.analyst",
+                jdbc.queryForObject("SELECT actor_name FROM m_credit_decision_log ORDER BY id DESC LIMIT 1", String.class));
+        assertEquals(7L, jdbc.queryForObject("SELECT actor_id FROM m_credit_decision_log ORDER BY id DESC LIMIT 1", Long.class));
+
+        final CreditDecisionData.LogEntryData forged = new CreditDecisionData.LogEntryData();
+        forged.setApplicationRef("X-1");
+        forged.setStatus("HELD");
+        forged.setActorName("someone.else");
+        forged.setActorId(99L);
+        profiles.recordLog(forged);
+        assertEquals("credit.analyst",
+                jdbc.queryForObject("SELECT actor_name FROM m_credit_decision_log ORDER BY id DESC LIMIT 1", String.class));
+
+        // nobody signed in: the retry job
+        when(context.getAuthenticatedUserIfPresent()).thenReturn(null);
+        final CreditDecisionData.LogEntryData job = new CreditDecisionData.LogEntryData();
+        job.setApplicationRef("X-2");
+        job.setStatus("HELD");
+        profiles.recordLog(job);
+        assertEquals("system", jdbc.queryForObject("SELECT actor_name FROM m_credit_decision_log ORDER BY id DESC LIMIT 1", String.class));
+    }
+
+    @Test
+    void theDashboardCountsApplicationsNotLogRowsAndMeasuresTurnaroundAndDropOff() {
+        // D-15 / D-06
+        final long first = readyApplication();
+        final long second = readyApplication("A-2");
+        final String day = org.apache.fineract.infrastructure.core.service.DateUtils.getLocalDateTimeOfSystem().toLocalDate().toString();
+        // one application: held at 10:00, resent and decided at 10:05 (5 minutes)
+        logRow("A-1", first, "HELD", null, "LIVE", "req-1", null, day + " 10:00:00", null);
+        logRow("A-1", first, "DECIDED", "AUTO_APPROVE", "LIVE", "req-1", 600, day + " 10:05:00", "LOW");
+        // another application that is still held
+        logRow("A-2", second, "HELD", null, "LIVE", "req-2", null, day + " 11:00:00", null);
+        jdbc.update("UPDATE m_loan_credit_decision SET error_message = 'The bureau score is missing' WHERE loan_id = ?", second);
+        // a shadow run and a row posted by hand are not applications
+        logRow("A-1", first, "DECIDED", "AUTO_APPROVE", "SHADOW", "req-1", 500, day + " 12:00:00", "LOW");
+        logRow("MANUAL-1", null, "DECIDED", "AUTO_APPROVE", "LIVE", null, 400, day + " 12:30:00", "LOW");
+
+        final CreditDecisionMetrics.MetricsData m = new CreditDecisionMetrics(jdbc).metrics(day, day, null, null);
+
+        assertEquals(2, m.getThroughput(), "two applications, however many rows they have");
+        assertEquals(5, m.getLogRows());
+        assertEquals(1, m.getShadowRows());
+        assertEquals(1, m.getManualRows());
+        assertEquals(1, m.getResends());
+        assertEquals(1, m.getDecided());
+        assertEquals(1, m.getAutoApprove());
+        assertEquals(1, m.getExceptions());
+        assertEquals(300_000, m.getTatP50Ms().intValue(), "turnaround is first send to decision, not the engine's reply time");
+        assertEquals(600, m.getEngineReplyP50Ms().intValue());
+        assertEquals(1, m.getWithinSla());
+        assertEquals(0, m.getBreachedSla());
+        assertEquals(1, m.getByProduct().size());
+        assertEquals(2, m.getByProduct().get(0).getCount());
+        assertEquals("LOW", m.getByRiskTier().get(0).getKey());
+        assertEquals(1, m.getDropOffReasons().size());
+        assertEquals(CreditDecisionReasonCodes.BUREAU_MISSING, m.getDropOffReasons().get(0).getKey());
+    }
+
+    @Test
+    void theExceptionQueueCanBeNarrowedByWhatTheUserTypesTheKindAndTheReason() {
+        // D-14
+        profile("LIVE", "amount", "bscore");
+        connectEngine();
+        final long failed = applicant("A-1");
+        bureau(failed, "688", 0);
+        service.setRequired(failed, true);
+        service.verify(failed, null);
+        fail(failed);
+        final long held = applicant("A-2");
+        service.setRequired(held, true);
+        service.verify(held, null);
+        assertThrows(GeneralPlatformDomainRuleException.class, () -> service.send(held));
+
+        assertEquals(2, service.exceptions().size());
+        assertEquals(1, service.exceptions("A-2", null, null, null).size());
+        assertEquals(held, service.exceptions("A-2", null, null, null).get(0).getLoanId());
+        assertEquals(1, service.exceptions(null, "FAILED", null, null).size());
+        assertEquals(failed, service.exceptions(null, "failed", null, null).get(0).getLoanId());
+        assertEquals(1, service.exceptions(null, null, CreditDecisionReasonCodes.BUREAU_MISSING, null).size());
+        assertEquals(2, service.exceptions(null, null, null, product).size());
+        assertEquals(0, service.exceptions(null, null, null, product + 1000).size());
+        assertEquals(0, service.exceptions("no-such-application", null, null, null).size());
+        assertThrows(GeneralPlatformDomainRuleException.class, () -> service.exceptions(null, "BOGUS", null, null));
     }
 
     @Test

@@ -625,13 +625,14 @@ public class CreditDecisionService {
         }
 
         final ConnectionData conn = connection();
+        final Actor actor = actor();
         return insert(
                 "INSERT INTO m_credit_decision_log (application_ref, loan_id, customer_ref, profile_id, profile_name, version_no, mode, "
                         + "provider, status, decision, score, reason_codes, reply_ms, next_step, request_json, reply_json, created_on, "
                         + "risk_tier, max_exposure, model_version, request_id, request_hash, reply_hash, decision_id, decision_scenario, "
                         + "tranche_number, recommended_action, failed_rules_json, passed_rules_json, not_applicable_rules_json, "
                         + "deferred_rules_json, failure_reasons_json, missing_fields_json, policy_version, decision_timestamp, "
-                        + "assessment_status, workflow_state, duplicate_conflict, decision_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        + "assessment_status, workflow_state, duplicate_conflict, decision_date, actor_id, actor_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 entry.getApplicationRef().trim(), entry.getLoanId(), entry.getCustomerRef(), entry.getProfileId(), entry.getProfileName(),
                 entry.getVersionNo(), entry.getMode(),
                 entry.getProvider() == null || entry.getProvider().isBlank() ? conn.getProvider() : entry.getProvider(), status,
@@ -641,7 +642,26 @@ public class CreditDecisionService {
                 entry.getDecisionScenario(), entry.getTrancheNumber(), entry.getRecommendedAction(), entry.getFailedRulesJson(),
                 entry.getPassedRulesJson(), entry.getNotApplicableRulesJson(), entry.getDeferredRulesJson(), entry.getFailureReasonsJson(),
                 entry.getMissingFieldsJson(), entry.getPolicyVersion(), entry.getDecisionTimestamp(), entry.getAssessmentStatus(),
-                workflowState, duplicateConflict, sqlDate(entry.getDecisionDate()));
+                workflowState, duplicateConflict, sqlDate(entry.getDecisionDate()), actor.getId(), actor.getName());
+    }
+
+    /**
+     * Who an audit entry is attributed to: the signed-in user, or the system when nobody is signed in (the retry job).
+     * Never taken from the entry itself, so a caller cannot write someone else's name into the audit trail.
+     */
+    private Actor actor() {
+        final org.apache.fineract.useradministration.domain.AppUser user = context.getAuthenticatedUserIfPresent();
+        if (user == null) {
+            return new Actor(null, "system");
+        }
+        return new Actor(user.getId(), user.getUsername());
+    }
+
+    @lombok.Value
+    private static class Actor {
+
+        Long id;
+        String name;
     }
 
     /** The engine's decision date as a date, or null when it is missing or not a yyyy-MM-dd day. */
