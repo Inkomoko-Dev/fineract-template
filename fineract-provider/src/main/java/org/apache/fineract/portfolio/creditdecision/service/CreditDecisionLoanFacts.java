@@ -61,6 +61,8 @@ public class CreditDecisionLoanFacts {
     private static final String CLOSED_STATUSES = "600, 601, 602, 700";
     /** Paid-off for Loan History: obligations met or overpaid — not written off or rescheduled. */
     private static final String PAID_OFF_STATUSES = "600, 700";
+    /** LoanTransactionType.REPAYMENT as stored in m_loan_transaction.transaction_type_enum. */
+    private static final int REPAYMENT_TRANSACTION = 2;
 
     private final JdbcTemplate jdbc;
 
@@ -193,7 +195,7 @@ public class CreditDecisionLoanFacts {
                 case "prevMat":
                     return paidOffDate("expected_maturedon_date");
                 case "prevPay":
-                    return paidOffDate("closedon_date");
+                    return paidOffDate("payoff_date");
                 case "prevLate":
                     return paidOffMonthsLate();
                 case "prevOnTime":
@@ -629,8 +631,10 @@ public class CreditDecisionLoanFacts {
         }
 
         /**
-         * Most recent paid-off loan for this client (status 600/700), excluding the application under review — latest
-         * closedon_date, then highest id when dates tie or are missing.
+         * Most recent paid-off loan for this client (status 600/700), excluding the application under review. "Most
+         * recent" is by payoff date: the date of the loan's last repayment, or its closed-on date when no repayment is
+         * recorded. Overpaid loans are often never given a closed-on date, and migrated loans can carry a closed-on date
+         * from the migration, so the closed-on date alone is not reliable. Ties go to the higher id.
          */
         private Map<String, Object> paidOffLoan() {
             if (paidOffLoaded) {
@@ -641,13 +645,49 @@ public class CreditDecisionLoanFacts {
                 return null;
             }
             final List<Map<String, Object>> rows = jdbc.queryForList(
-                    "SELECT id, approved_principal, principal_amount_proposed, term_frequency, term_period_frequency_enum, "
-                            + "currency_code, disbursedon_date, expected_maturedon_date, closedon_date FROM m_loan "
-                            + "WHERE client_id = ? AND id <> ? AND loan_status_id IN (" + PAID_OFF_STATUSES + ") "
-                            + "ORDER BY (closedon_date IS NULL), closedon_date DESC, id DESC LIMIT 1",
+                    "SELECT m_loan.id, approved_principal, principal_amount_proposed, term_frequency, term_period_frequency_enum, "
+                            + "currency_code, disbursedon_date, expected_maturedon_date, closedon_date, "
+                            + "(SELECT MAX(t.transaction_date) FROM m_loan_transaction t WHERE t.loan_id = m_loan.id "
+                            + "AND t.transaction_type_enum = " + REPAYMENT_TRANSACTION + " AND t.is_reversed = 0) AS last_repayment_date "
+                            + "FROM m_loan WHERE client_id = ? AND id <> ? AND loan_status_id IN (" + PAID_OFF_STATUSES + ")",
                     clientId(), loanId);
-            paidOffLoan = rows.isEmpty() ? null : rows.get(0);
+            Map<String, Object> latest = null;
+            LocalDate latestDate = null;
+            for (final Map<String, Object> row : rows) {
+                final LocalDate payoff = payoffDate(row);
+                if (latest == null || isLaterPayoff(payoff, latestDate, row, latest)) {
+                    latest = row;
+                    latestDate = payoff;
+                }
+            }
+            if (latest != null) {
+                latest.put("payoff_date", latestDate);
+            }
+            paidOffLoan = latest;
             return paidOffLoan;
+        }
+
+        /** Last repayment date, or the closed-on date when the loan has no repayment on record. */
+        private LocalDate payoffDate(final Map<String, Object> row) {
+            final LocalDate lastRepayment = date(row.get("last_repayment_date"));
+            return lastRepayment != null ? lastRepayment : date(row.get("closedon_date"));
+        }
+
+        /** Later payoff wins; a loan with no payoff date loses to one that has one; equal dates go to the higher id. */
+        private static boolean isLaterPayoff(final LocalDate candidate, final LocalDate current, final Map<String, Object> candidateRow,
+                final Map<String, Object> currentRow) {
+            if (candidate == null) {
+                return current == null && idOf(candidateRow) > idOf(currentRow);
+            }
+            if (current == null) {
+                return true;
+            }
+            final int byDate = candidate.compareTo(current);
+            return byDate != 0 ? byDate > 0 : idOf(candidateRow) > idOf(currentRow);
+        }
+
+        private static long idOf(final Map<String, Object> row) {
+            return ((Number) row.get("id")).longValue();
         }
 
         private Object paidOffField(final String column) {
@@ -691,7 +731,7 @@ public class CreditDecisionLoanFacts {
                 return null;
             }
             final LocalDate maturity = date(row.get("expected_maturedon_date"));
-            final LocalDate payoff = date(row.get("closedon_date"));
+            final LocalDate payoff = date(row.get("payoff_date"));
             if (maturity == null || payoff == null) {
                 return null;
             }
@@ -707,7 +747,7 @@ public class CreditDecisionLoanFacts {
                 return null;
             }
             final LocalDate maturity = date(row.get("expected_maturedon_date"));
-            final LocalDate payoff = date(row.get("closedon_date"));
+            final LocalDate payoff = date(row.get("payoff_date"));
             if (maturity == null || payoff == null) {
                 return null;
             }
