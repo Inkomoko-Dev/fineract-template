@@ -52,6 +52,8 @@ public class CreditDecisionLoanFacts {
     private static final String YES = "Yes";
     private static final String NO = "No";
 
+    /** loan_status_id 200 is approved; lower values are still submitted and pending approval. */
+    private static final int LOAN_STATUS_APPROVED = 200;
     // loan_status_id values: 300 active, 600 closed (obligations met), 601 written off, 602 closed (rescheduled), 700 overpaid
     private static final String HISTORY_STATUSES = "300, 600, 601, 700";
     private static final String CLOSED_STATUSES = "600, 601, 602, 700";
@@ -156,9 +158,9 @@ public class CreditDecisionLoanFacts {
                 case "tranche":
                     return trancheNumber();
                 case "selLimit":
-                    return plain(loan().get("approved_principal"));
+                    return selectedLoanLimit();
                 case "monthlyRepay":
-                    return plain(loan().get("fixed_emi_amount"));
+                    return monthlyRepaymentAmount();
                 case "age":
                     return age();
                 case "tenure":
@@ -235,7 +237,7 @@ public class CreditDecisionLoanFacts {
                 case "cfLimit":
                     return plain(loan().get("approved_principal"));
                 case "cfRepay":
-                    return plain(loan().get("fixed_emi_amount"));
+                    return monthlyRepaymentAmount();
                 case "idType":
                     return identifierField("idType");
                 case "idNo":
@@ -267,7 +269,7 @@ public class CreditDecisionLoanFacts {
         private Map<String, Object> loan() {
             if (loan == null) {
                 final List<Map<String, Object>> rows = jdbc.queryForList(
-                        "SELECT client_id, currency_code, principal_amount_proposed, approved_principal, fixed_emi_amount, "
+                        "SELECT client_id, loan_status_id, currency_code, principal_amount_proposed, approved_principal, fixed_emi_amount, "
                                 + "term_frequency, term_period_frequency_enum, loanpurpose_cv_id, loan_counter, "
                                 + "generic_loan_counter, description FROM m_loan WHERE id = ?",
                         loanId);
@@ -310,25 +312,65 @@ public class CreditDecisionLoanFacts {
         }
 
         /**
-         * Running / Idea from m_loan_decision.is_idea_client when a decision row exists. Does not invent a stage when the
-         * flag has never been captured.
+         * Running / Idea. The Due Diligence idea-client flag (m_loan_decision.is_idea_client) is authoritative once it has
+         * been captured. The request is sent at Review Application, before Due Diligence, so until then the stage is read
+         * from the client's business records: a business start date that is today or earlier is a Running business, a
+         * start date still in the future is an Idea-stage business. Omitted when neither source has a value.
          */
         private Object businessStage() {
             final Map<String, Object> d = diligence();
-            if (d == null || !d.containsKey("is_idea_client") || d.get("is_idea_client") == null) {
+            if (d != null && d.containsKey("is_idea_client") && d.get("is_idea_client") != null) {
+                return isTrue(d.get("is_idea_client")) ? "Idea" : "Running";
+            }
+            final LocalDate started = businessStartDate();
+            if (started == null) {
                 return null;
             }
-            return isTrue(d.get("is_idea_client")) ? "Idea" : "Running";
+            return started.isAfter(today) ? "Idea" : "Running";
         }
 
-        /** Prefer product loan_counter; fall back to generic_loan_counter. Never invents zero for a blank counter. */
+        /**
+         * The cycle this application is for. loan_counter / generic_loan_counter are only filled when a loan is
+         * disbursed, so a pending application has none; its cycle is then the client's completed cycles plus one (a first
+         * loan is cycle 1). Omitted only when the application has no client.
+         */
         private Object loanCycle() {
             final Object counter = loan().get("loan_counter");
             if (counter != null) {
                 return ((Number) counter).intValue();
             }
             final Object generic = loan().get("generic_loan_counter");
-            return generic == null ? null : ((Number) generic).intValue();
+            if (generic != null) {
+                return ((Number) generic).intValue();
+            }
+            return clientId() == null ? null : (Object) (int) (count("loan_status_id IN (600, 700)") + 1);
+        }
+
+        /**
+         * Approved principal, but only once the application has been approved. CBS copies the requested amount into
+         * approved_principal when the application is submitted, so before approval it is not a selected limit.
+         */
+        private Object selectedLoanLimit() {
+            final Object status = loan().get("loan_status_id");
+            if (status == null || ((Number) status).intValue() < LOAN_STATUS_APPROVED) {
+                return null;
+            }
+            return plain(loan().get("approved_principal"));
+        }
+
+        /**
+         * Fixed EMI amount when the loan has one, otherwise the instalment on the repayment schedule (principal plus
+         * interest of the first instalment that repays principal). Omitted when neither exists.
+         */
+        private Object monthlyRepaymentAmount() {
+            final Object fixed = loan().get("fixed_emi_amount");
+            if (fixed != null) {
+                return plain(fixed);
+            }
+            final List<BigDecimal> rows = jdbc.queryForList("SELECT COALESCE(principal_amount, 0) + COALESCE(interest_amount, 0) "
+                    + "FROM m_loan_repayment_schedule WHERE loan_id = ? AND installment > 0 AND COALESCE(principal_amount, 0) > 0 "
+                    + "ORDER BY installment LIMIT 1", BigDecimal.class, loanId);
+            return rows.isEmpty() || rows.get(0) == null ? null : plain(rows.get(0));
         }
 
         /**
@@ -383,6 +425,12 @@ public class CreditDecisionLoanFacts {
          * a business entity the "in business since" date.
          */
         private Object monthsInBusiness() {
+            final LocalDate since = businessStartDate();
+            return since == null || since.isAfter(today) ? null : (Object) ChronoUnit.MONTHS.between(since, today);
+        }
+
+        /** Earliest business start date held on the client's business records, or null when none is recorded. */
+        private LocalDate businessStartDate() {
             final Long id = clientId();
             if (id == null) {
                 return null;
@@ -390,8 +438,7 @@ public class CreditDecisionLoanFacts {
             final List<Date> rows = jdbc.queryForList("SELECT MIN(started) FROM (SELECT business_creation_date AS started FROM "
                     + "m_business_detail WHERE client_id = ? UNION ALL SELECT in_business_since FROM m_client_non_person WHERE client_id = ?) b",
                     Date.class, id, id);
-            final LocalDate since = rows.isEmpty() || rows.get(0) == null ? null : rows.get(0).toLocalDate();
-            return since == null || since.isAfter(today) ? null : (Object) ChronoUnit.MONTHS.between(since, today);
+            return rows.isEmpty() || rows.get(0) == null ? null : rows.get(0).toLocalDate();
         }
 
         /**

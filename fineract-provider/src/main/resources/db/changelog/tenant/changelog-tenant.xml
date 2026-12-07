@@ -190,4 +190,5 @@
     <include file="parts/CGLT-883_decision_log_contract.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-877_auto_start_outbox.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-884_assessment_snapshot.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-878_application_channel_field_name.xml" relativeToChangelogFile="true"/>
 </databaseChangeLog>
