@@ -103,7 +103,7 @@ public final class CreditDecisionLoanData {
     }
 
     @Getter
-    @Builder
+    @Builder(toBuilder = true)
     public static class LoanDecisionData {
 
         private final Long loanId;
@@ -135,6 +135,11 @@ public final class CreditDecisionLoanData {
         private final String requestedBy;
         private final String requestedOn;
         private final String decision;
+        /**
+         * What the engine itself recommended (AUTO_APPROVE, IC_REVIEW_REQUIRED or INELIGIBLE), read from the stored reply. The
+         * decision above is where CBS routed it, which can differ (full DD is held for IC). Null when the reply cannot be read.
+         */
+        private final String engineDecision;
         private final BigDecimal score;
         private final String reasonCodes;
         /** What the engine reported besides the decision: the risk tier, the largest exposure it allows, and the model that scored. */

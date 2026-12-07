@@ -153,7 +153,7 @@ public class CreditDecisionLoanService {
                 .verificationNote(row == null ? null : row.verificationNote)
                 .requestStatus(row == null ? CreditDecisionLoanData.NOT_SENT : row.requestStatus)
                 .requestedBy(row == null ? null : row.requestedBy).requestedOn(row == null ? null : row.requestedOn)
-                .decision(row == null ? null : row.decision).score(row == null ? null : row.score)
+                .decision(row == null ? null : row.decision).engineDecision(engineDecisionOf(row)).score(row == null ? null : row.score)
                 .riskTier(row == null ? null : row.riskTier).maxExposure(row == null ? null : row.maxExposure)
                 .modelVersion(row == null ? null : row.modelVersion).reasonCodes(row == null ? null : row.reasonCodes).replyMs(row == null ? null : row.replyMs)
                 .errorMessage(row == null ? null : row.errorMessage).requestId(row == null ? null : row.requestId)
@@ -184,6 +184,14 @@ public class CreditDecisionLoanService {
                 .attemptState(attemptState)
                 .priorCompleted(priorCompleted)
                 .build();
+    }
+
+    /** The engine's own recommendation from the stored reply (CGLT-884 D-01); the routed decision can be a hold for IC. */
+    private static String engineDecisionOf(final DecisionRow row) {
+        if (row == null || row.replyJson == null) {
+            return null;
+        }
+        return CreditDecisionEngineReply.parse(row.replyJson).getDecision();
     }
 
     /**
