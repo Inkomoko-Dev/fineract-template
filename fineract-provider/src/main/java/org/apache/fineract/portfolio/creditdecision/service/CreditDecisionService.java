@@ -287,6 +287,7 @@ public class CreditDecisionService {
     public ProfileData saveDraft(final Long profileId, final int versionNo, final SaveDraftRequest request) {
         final VersionRow version = version(profileId, versionNo);
         requireStatus(version, DRAFT, "Only a draft can be changed");
+        requireReturnedDraftOwner(profileId, version);
         // leaving the parameters out keeps them as they are, so the policy can be saved on its own
         final List<ParamData> params = request.getParams() == null ? paramsOf(version.id) : CreditDecisionRules.complete(request.getParams());
         CreditDecisionRules.throwIfAny(CreditDecisionRules.validateParams(request.getParams()));
@@ -333,6 +334,7 @@ public class CreditDecisionService {
     public ProfileData submit(final Long profileId, final int versionNo, final String reason) {
         final VersionRow version = version(profileId, versionNo);
         requireStatus(version, DRAFT, "Only a draft can be submitted for approval");
+        requireReturnedDraftOwner(profileId, version);
         final List<ParamData> params = paramsOf(version.id);
         final List<Long> productIds = productIdsOf(version.id);
         final Map<String, String> problems = new LinkedHashMap<>(CreditDecisionRules.submitProblems(params, productIds, reason));
@@ -868,6 +870,26 @@ public class CreditDecisionService {
             throw new CreditDecisionProfileNotFoundException(profileId);
         }
         return rows.get(0);
+    }
+
+    /**
+     * A version an approver sent back is changed and sent again by the person who prepared it, not by the approver.
+     * Otherwise the approver who returned it would resubmit it and then, as one of its submitters, could no longer
+     * approve it. A draft that has not been returned (decided_by empty) is not restricted here.
+     */
+    private void requireReturnedDraftOwner(final Long profileId, final VersionRow version) {
+        final List<String> returnedBy = jdbcTemplate.queryForList("SELECT decided_by FROM m_credit_decision_profile_version WHERE id = ?",
+                String.class, version.id);
+        final String by = returnedBy.isEmpty() ? null : returnedBy.get(0);
+        if (by == null || by.isBlank()) {
+            return;
+        }
+        final String user = username();
+        if (version.preparedBy == null || !version.preparedBy.equalsIgnoreCase(user)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.returned.draft.owner",
+                    "This version was returned by " + by + ". Only " + version.preparedBy
+                            + ", who prepared it, can change it and send it again.");
+        }
     }
 
     private static void requireStatus(final VersionRow version, final String expected, final String message) {
