@@ -166,7 +166,8 @@ class CreditDecisionLoanServiceDbTest {
                 + "principal_amount DECIMAL(19,6), principal_amount_proposed DECIMAL(19,6), disbursedon_date DATE, submittedon_date DATE, "
                 + "approved_principal DECIMAL(19,6) NULL, fixed_emi_amount DECIMAL(19,6) NULL, "
                 + "term_frequency INT, term_period_frequency_enum INT, loanpurpose_cv_id BIGINT, writtenoffon_date DATE, "
-                + "loan_counter INT NULL, generic_loan_counter INT NULL, office_id BIGINT NULL, "
+                + "loan_counter INT NULL, generic_loan_counter INT NULL, repay_every INT NULL, repayment_period_frequency_enum INT NULL, "
+                + "office_id BIGINT NULL, "
                 + "expected_maturedon_date DATE NULL, closedon_date DATE NULL, description VARCHAR(500) NULL)");
         jdbc.execute("CREATE TABLE loan_cashflow_information (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, "
                 + "`CashFlowType_cd_CashFlowType` INT, `ParticularType_cd_ParticularType` INT, `Name` VARCHAR(100), "
@@ -1875,6 +1876,51 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(0L, firstValues.get("doneCycles"));
         assertFalse(firstValues.containsKey("bizStage"));
         assertFalse(firstValues.containsKey("monthlyRepay"));
+    }
+
+    @Test
+    void aRepeatClientsCycleFollowsTheHighestCycleTheyAlreadyHaveActiveLoansIncluded() {
+        final long loanId = applicant("A-CYC");
+        final Long clientId = jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, loanId);
+        final long done = loan("A-CYC-1", clientId, product, 600, "10000");
+        final long active = loan("A-CYC-2", clientId, product, 300, "12000");
+        jdbc.update("UPDATE m_loan SET loan_counter = 1 WHERE id = ?", done);
+        jdbc.update("UPDATE m_loan SET loan_counter = 2 WHERE id = ?", active);
+
+        // one loan completed, one active in cycle 2: CBS would number this application cycle 3, not completed + 1 = 2
+        assertEquals(3, facts.resolve(loanId, List.of("loanCycle"), TODAY).get("loanCycle"));
+        assertEquals(1L, facts.resolve(loanId, List.of("doneCycles"), TODAY).get("doneCycles"));
+    }
+
+    @Test
+    void theMonthlyRepaymentIsTheRegularInstalmentNotTheFirstOne() {
+        final long loanId = applicant("A-REG");
+        // a smaller first instalment, then the regular one, then a smaller closing instalment
+        jdbc.update("INSERT INTO m_loan_repayment_schedule (loan_id, installment, principal_amount, interest_amount) VALUES "
+                + "(?, 0, 0, 0), (?, 1, 45000, 5000), (?, 2, 60000, 4000), (?, 3, 60000, 4000), (?, 4, 60000, 4000), "
+                + "(?, 5, 20000, 1000)", loanId, loanId, loanId, loanId, loanId, loanId);
+        assertEquals(0, new BigDecimal("64000").compareTo((BigDecimal) facts.resolve(loanId, List.of("monthlyRepay"), TODAY).get("monthlyRepay")));
+
+        // a loan that repays every three months has no monthly repayment amount, fixed EMI or not
+        jdbc.update("UPDATE m_loan SET repay_every = 3, repayment_period_frequency_enum = 2 WHERE id = ?", loanId);
+        assertFalse(facts.resolve(loanId, List.of("monthlyRepay"), TODAY).containsKey("monthlyRepay"));
+        jdbc.update("UPDATE m_loan SET fixed_emi_amount = 9000 WHERE id = ?", loanId);
+        assertFalse(facts.resolve(loanId, List.of("monthlyRepay"), TODAY).containsKey("monthlyRepay"));
+
+        // every one month is monthly
+        jdbc.update("UPDATE m_loan SET repay_every = 1 WHERE id = ?", loanId);
+        assertEquals(0, new BigDecimal("9000").compareTo((BigDecimal) facts.resolve(loanId, List.of("monthlyRepay"), TODAY).get("monthlyRepay")));
+    }
+
+    @Test
+    void theCashflowRepaymentStaysOnTheFixedEmiAsItWasBefore() {
+        final long loanId = applicant("A-CF");
+        jdbc.update("INSERT INTO m_loan_repayment_schedule (loan_id, installment, principal_amount, interest_amount) VALUES (?, 1, 3000, 400)",
+                loanId);
+        // no fixed EMI: the Application field falls back to the schedule, the Cashflow field is not touched by that rule
+        final Map<String, Object> values = facts.resolve(loanId, List.of("monthlyRepay", "cfRepay"), TODAY);
+        assertEquals(0, new BigDecimal("3400").compareTo((BigDecimal) values.get("monthlyRepay")));
+        assertFalse(values.containsKey("cfRepay"));
     }
 
     @Test
