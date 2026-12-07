@@ -270,6 +270,11 @@ public final class CreditDecisionLoanData {
         private final String requestId;
         /** Stable reason tag such as ENGINE_TIMEOUT or MISSING_KYC. */
         private final String reasonCode;
+        /**
+         * Every reason tag that applies, the primary one first; a held application missing several kinds of detail has
+         * several.
+         */
+        private final java.util.List<String> reasonCodes;
         /** Pending maker-checker override id, when one exists. */
         private final Long pendingOverrideId;
         private final String pendingOverrideAction;

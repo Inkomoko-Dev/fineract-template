@@ -67,7 +67,7 @@ public class CreditDecisionLogReader {
     private static final String LIST_COLUMNS = "id, application_ref, loan_id, customer_ref, profile_id, profile_name, version_no, mode, "
             + "provider, status, decision, score, reason_codes, reply_ms, next_step, created_on, risk_tier, max_exposure, model_version, "
             + "request_id, request_hash, reply_hash, decision_id, decision_scenario, tranche_number, recommended_action, policy_version, "
-            + "decision_timestamp, assessment_status, workflow_state, duplicate_conflict";
+            + "decision_timestamp, assessment_status, workflow_state, duplicate_conflict, actor_id, actor_name";
 
     private final JdbcTemplate jdbcTemplate;
     private final PlatformSecurityContext context;
@@ -288,7 +288,7 @@ public class CreditDecisionLogReader {
                 withDetail ? rs.getString("deferred_rules_json") : null, withDetail ? rs.getString("failure_reasons_json") : null,
                 withDetail ? rs.getString("missing_fields_json") : null, rs.getString("policy_version"),
                 rs.getString("decision_timestamp"), rs.getString("assessment_status"), rs.getString("workflow_state"),
-                rs.getBoolean("duplicate_conflict"), null, false);
+                rs.getBoolean("duplicate_conflict"), null, (Long) rs.getObject("actor_id"), rs.getString("actor_name"), false);
     }
 
     /** INTACT when every stored body still hashes to its stored value, CHANGED when one does not, null without hashes. */
