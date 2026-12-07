@@ -69,7 +69,7 @@ public final class CreditDecisionCatalogue {
                 item("selLimit", "selectedLoanLimit", "Selected loan limit",
                         "Approved principal once the application is approved; omitted before approval", MISSING_OMIT),
                 item("monthlyRepay", "monthlyRepaymentAmount", "Monthly loan repayment amount",
-                        "Fixed EMI amount when set, otherwise the first instalment (principal plus interest) on the repayment schedule",
+                        "Fixed EMI amount when set, otherwise the regular instalment (principal plus interest) on the repayment schedule; omitted for loans that do not repay monthly",
                         MISSING_OMIT)));
         groups.add(group("Applicant", "CBS client record", item("age", "applicantAge", "Age", "In completed years", MISSING_NULL),
                 item("tenure", "customerTenureMonths", "Months as a customer", "Since the client was first registered", MISSING_NULL),
@@ -168,7 +168,7 @@ public final class CreditDecisionCatalogue {
                 item("cfUseNote", "loanUseReconfirmationNotes", "Loan-use reconfirmation notes",
                         "Free-text description on the loan when held; otherwise omitted", MISSING_OMIT),
                 item("cfLimit", "selectedLoanLimit", "Selected loan limit", "Approved principal when set on the loan", MISSING_OMIT),
-                item("cfRepay", "monthlyRepaymentAmount", "Monthly repayment amount", "Fixed EMI amount when set, otherwise the first scheduled instalment",
+                item("cfRepay", "monthlyRepaymentAmount", "Monthly repayment amount", "Fixed EMI amount on the loan when set",
                         MISSING_OMIT)));
         groups.add(group("Due diligence", "IMS and SurveyCTO",
                 item("ddDone", "dueDiligenceCompleted", "Due diligence completed", "Yes or no", MISSING_BLOCK),
