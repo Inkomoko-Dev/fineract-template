@@ -1137,6 +1137,20 @@ class CreditDecisionLoanServiceDbTest {
     }
 
     @Test
+    void theEngineOutcomeIsKeptApartFromWhereCbsRoutedIt() {
+        // D-01: the engine recommended AUTO_APPROVE but asked for full DD, which CBS holds for IC review
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":\"FULL_DD\",\"score\":909,\"decisionId\":\"FD-1\"}"));
+        final LoanDecisionData decided = service.send(loanId);
+
+        assertEquals("IC_REVIEW_REQUIRED", decided.getDecision(), "CBS routing");
+        assertEquals("AUTO_APPROVE", decided.getEngineDecision(), "what the engine said");
+        assertEquals("AUTO_APPROVE", service.status(loanId).getEngineDecision());
+        // an application that was never sent has no engine outcome to show
+        assertNull(service.status(applicant("A-9")).getEngineDecision());
+    }
+
+    @Test
     void aLiveGoOutcomeRoutesToLastIcReviewRatherThanStraightToContract() {
         final long loanId = readyApplication();
         engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720,\"decisionId\":\"GO-1\"}"));
