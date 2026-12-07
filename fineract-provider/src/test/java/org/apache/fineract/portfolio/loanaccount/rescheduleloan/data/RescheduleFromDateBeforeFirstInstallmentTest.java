@@ -66,6 +66,7 @@ class RescheduleFromDateBeforeFirstInstallmentTest {
         PlatformApiDataValidationException e = assertThrows(PlatformApiDataValidationException.class,
                 () -> validateCreate(loan, rescheduleFrom, "\"newInterestRate\":\"15\"", true));
         assertHasCode(e, "repayment.schedule.installment.does.not.exist");
+        assertTrue(e.getErrors().stream().anyMatch(error -> "Select a reschedule date on or before the last installment".equals(error.getDefaultUserMessage())));
     }
 
     @Test
@@ -76,6 +77,33 @@ class RescheduleFromDateBeforeFirstInstallmentTest {
         PlatformApiDataValidationException e = assertThrows(PlatformApiDataValidationException.class,
                 () -> validateCreate(loan, rescheduleFrom, "\"newInterestRate\":\"15\"", true));
         assertHasCode(e, "before.loan.disbursement.date");
+        assertTrue(e.getErrors().stream().anyMatch(error -> "Reschedule from date cannot be before the loan disbursement date".equals(error.getDefaultUserMessage())));
+    }
+
+    @Test
+    void explainsWhyAnAdjustedDateOnDisbursementIsRejected() {
+        LocalDate due = LocalDate.of(2027, 1, 1);
+        var first = installment(1, due);
+        Loan loan = loanWithSchedule(List.of(first), first, new ArrayList<>());
+        when(loan.getRepaymentScheduleInstallment(eq(due))).thenReturn(first);
+        var error = assertThrows(PlatformApiDataValidationException.class,
+                () -> validateCreate(loan, due, "\"adjustedDueDate\":\"01 December 2025\"", true));
+        assertHasCode(error, "adjustedDueDate.not.after.disbursement");
+        assertTrue(error.getErrors().stream()
+                .anyMatch(item -> "Adjusted due date must be after disbursement".equals(item.getDefaultUserMessage())));
+    }
+
+    @Test
+    void explainsWhyALaterInstallmentCannotMoveBeforeItsAnchor() {
+        LocalDate due = LocalDate.of(2027, 2, 1);
+        var second = installment(2, due);
+        Loan loan = loanWithSchedule(List.of(installment(1, due.minusMonths(1)), second), second, new ArrayList<>());
+        when(loan.getRepaymentScheduleInstallment(eq(due))).thenReturn(second);
+        var error = assertThrows(PlatformApiDataValidationException.class,
+                () -> validateCreate(loan, due, "\"adjustedDueDate\":\"15 January 2027\"", true));
+        assertHasCode(error, "adjustedDueDate.before.rescheduleFromDate");
+        assertTrue(error.getErrors().stream()
+                .anyMatch(item -> "Adjusted due date cannot be before the reschedule from date".equals(item.getDefaultUserMessage())));
     }
 
     @Test

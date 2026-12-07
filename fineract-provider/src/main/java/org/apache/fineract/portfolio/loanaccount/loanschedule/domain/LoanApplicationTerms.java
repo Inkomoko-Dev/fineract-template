@@ -208,6 +208,7 @@ public final class LoanApplicationTerms {
     private Money totalPrincipalAccounted;
     private Money totalInterestAccounted;
     private int periodsCompleted = 0;
+    private boolean flatInterestRecalculatedForCadence;
     private int extraPeriods = 0;
     private boolean isEqualAmortization;
     private Money interestTobeApproppriated;
@@ -800,6 +801,9 @@ public final class LoanApplicationTerms {
      */
     private Money calculateTotalFlatInterestDueWithoutGrace(final PaymentPeriodsInOneYearCalculator calculator, final MathContext mc) {
 
+        if (this.flatInterestRecalculatedForCadence) {
+            return this.totalInterestDue.minus(this.totalInterestAccounted);
+        }
         Money totalInterestDue = this.principal.zero();
 
         switch (this.interestMethod) {
@@ -1904,6 +1908,11 @@ public final class LoanApplicationTerms {
         this.totalPrincipalAccounted = totalPrincipalAccounted;
         this.totalInterestAccounted = totalInterestAccounted;
         this.extraPeriods = this.extraPeriods + extendPeriods;
+    }
+
+    /** Uses the recalculated balance of flat interest for installment allocation after a cadence change. */
+    public void useRecalculatedFlatInterestForCadence() {
+        this.flatInterestRecalculatedForCadence = true;
     }
 
     public void updateTotalInterestAccounted(Money totalInterestAccounted) {

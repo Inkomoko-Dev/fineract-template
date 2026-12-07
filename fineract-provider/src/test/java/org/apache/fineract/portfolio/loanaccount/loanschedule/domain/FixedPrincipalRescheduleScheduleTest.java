@@ -299,6 +299,81 @@ class FixedPrincipalRescheduleScheduleTest {
                 amount, due, true);
     }
 
+    @Test
+    void flatInterestIsSpreadAfterMovingFirstYearlyDueDateAndSwitchingToMonthly() throws Exception {
+        final LocalDate disbursement = LocalDate.of(2026, 10, 1);
+        final LocalDate originalFirst = disbursement.plusYears(1);
+        final LocalDate adjustedFirst = LocalDate.of(2026, 12, 1);
+        final List<LoanTermVariationsData> variations = new ArrayList<>(List.of(
+                new LoanTermVariationsData(LoanEnumerations.loanvariationType(LoanTermVariationType.DUE_DATE),
+                        originalFirst, null, adjustedFirst, false),
+                new LoanTermVariationsData(LoanEnumerations.loanvariationType(LoanTermVariationType.REPAYMENT_FREQUENCY),
+                        adjustedFirst, BigDecimal.valueOf(PeriodFrequencyType.MONTHS.getValue()), null, false)));
+        ThreadLocalContextUtil.setTenant(new FineractPlatformTenant(1L, "default", "Default", "Africa/Nairobi", null));
+        ThreadLocalContextUtil.setBusinessDates(new HashMap<>(Map.of(BusinessDateType.BUSINESS_DATE, disbursement)));
+        try {
+            final var terms = terms(InterestMethod.FLAT, variations, 6, 1, PeriodFrequencyType.YEARS, disbursement, originalFirst);
+            terms.setPrincipal(Money.of(terms.getPrincipal().getCurrency(), new BigDecimal("4000000")));
+            final var schedule = new FlatInterestLoanScheduleGenerator().generate(new MathContext(8, RoundingMode.HALF_EVEN), terms,
+                    new HashSet<>(), terms.getHolidayDetailDTO());
+            final var payments = schedule.getPeriods().stream().filter(LoanScheduleModelPeriod::isRepaymentPeriod).toList();
+            assertEquals(6, payments.size());
+            for (int i = 0; i < payments.size(); i++) {
+                assertEquals(adjustedFirst.plusMonths(i), payments.get(i).periodDueDate());
+                assertMoney(i == 5 ? "33333.35" : "33333.33", payments.get(i).interestDue());
+            }
+            assertMoney("200000.00", totalInterest(payments));
+        } finally {
+            ThreadLocalContextUtil.clear();
+        }
+    }
+
+    @Test
+    void dateChangeAfterCadenceChangeUsesRetainedMonthlyInstallment() throws Exception {
+        final LocalDate disbursement = LocalDate.of(2026, 10, 1);
+        final LocalDate first = LocalDate.of(2026, 12, 1);
+        final LocalDate second = first.plusMonths(1);
+        final LocalDate third = first.plusMonths(2);
+        final LocalDate adjusted = third.plusDays(10);
+        final MathContext mc = new MathContext(8, RoundingMode.HALF_EVEN);
+        ThreadLocalContextUtil.setTenant(new FineractPlatformTenant(1L, "default", "Default", "Africa/Nairobi", null));
+        ThreadLocalContextUtil.setBusinessDates(new HashMap<>(Map.of(BusinessDateType.BUSINESS_DATE, disbursement)));
+        try {
+            final var generator = new FlatInterestLoanScheduleGenerator();
+            final var original = terms(InterestMethod.FLAT, new ArrayList<>(), 6, 1, PeriodFrequencyType.MONTHS, disbursement, first);
+            final var model = generator.generate(mc, original, new HashSet<>(), original.getHolidayDetailDTO());
+            final Loan loan = mock(Loan.class);
+            final var installments = model.getPeriods().stream().filter(LoanScheduleModelPeriod::isRepaymentPeriod)
+                    .map(period -> new LoanRepaymentScheduleInstallment(loan, period.periodNumber(), period.periodFromDate(),
+                            period.periodDueDate(), period.principalDue(), period.interestDue(), period.feeChargesDue(),
+                            period.penaltyChargesDue(), false, period.getLoanCompoundingDetails(), period.rescheduleInterestPortion()))
+                    .toList();
+            when(loan.getRepaymentScheduleInstallments()).thenReturn(installments);
+            when(loan.getCurrency()).thenReturn(original.getPrincipal().getCurrency());
+            final LoanSummary summary = LoanSummary.create(BigDecimal.ZERO);
+            ReflectionTestUtils.setField(summary, "totalInterestCharged", original.getTotalInterestDue().getAmount());
+            when(loan.getLoanSummary()).thenReturn(summary);
+
+            for (LocalDate anchor : List.of(second.plusDays(14), third)) {
+                final var variations = new ArrayList<>(List.of(
+                        new LoanTermVariationsData(LoanEnumerations.loanvariationType(LoanTermVariationType.DUE_DATE),
+                                disbursement.plusYears(1), null, first, false),
+                        new LoanTermVariationsData(LoanEnumerations.loanvariationType(LoanTermVariationType.REPAYMENT_FREQUENCY),
+                                first, BigDecimal.valueOf(PeriodFrequencyType.MONTHS.getValue()), null, false),
+                        new LoanTermVariationsData(LoanEnumerations.loanvariationType(LoanTermVariationType.DUE_DATE),
+                                third, null, adjusted, false)));
+                final var terms = terms(InterestMethod.FLAT, variations, 6, 1, PeriodFrequencyType.MONTHS, disbursement,
+                        disbursement.plusYears(1));
+                final var resumed = generator.rescheduleNextInstallments(mc, terms, loan, terms.getHolidayDetailDTO(), null, anchor);
+                final var dates = dueDates(resumed.getInstallments());
+                assertEquals(List.of(first, second, adjusted, adjusted.plusMonths(1), adjusted.plusMonths(2), adjusted.plusMonths(3)),
+                        dates);
+            }
+        } finally {
+            ThreadLocalContextUtil.clear();
+        }
+    }
+
     private static List<LoanScheduleModelPeriod> generate(InterestMethod interestMethod, List<LoanTermVariationsData> variations)
             throws Exception {
         ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
