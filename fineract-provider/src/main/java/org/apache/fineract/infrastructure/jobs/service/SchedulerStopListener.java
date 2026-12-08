@@ -60,14 +60,10 @@ public class SchedulerStopListener implements JobListener {
     public void jobWasExecuted(final JobExecutionContext context, @SuppressWarnings("unused") final JobExecutionException jobException) {
         final String schedulerName = context.getTrigger().getJobDataMap().getString(SchedulerServiceConstants.SCHEDULER_NAME);
         if (schedulerName != null) {
-            final Thread newThread = new Thread(new Runnable() {
-
-                @Override
-                public void run() {
-                    SchedulerStopListener.this.jobRegisterService.stopScheduler(schedulerName);
-                }
-            });
-            newThread.run();
+            final Thread newThread = new Thread(() -> SchedulerStopListener.this.jobRegisterService.stopScheduler(schedulerName),
+                    "scheduler-stop-" + schedulerName);
+            // Must start asynchronously — Thread.run() would shut down the scheduler on the Quartz worker thread.
+            newThread.start();
         }
     }
 
