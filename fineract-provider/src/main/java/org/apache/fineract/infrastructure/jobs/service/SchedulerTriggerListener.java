@@ -77,10 +77,13 @@ public class SchedulerTriggerListener implements TriggerListener {
         Integer maxNumberOfRetries = ThreadLocalContextUtil.getTenant().getConnection().getMaxRetriesOnDeadlock();
         Integer maxIntervalBetweenRetries = ThreadLocalContextUtil.getTenant().getConnection().getMaxIntervalBetweenRetries();
         Integer numberOfRetries = 0;
-        boolean vetoJob = false;
+        // Fail closed: never allow execution unless the DB lock path succeeds.
+        boolean vetoJob = true;
+        boolean lockAcquired = false;
         while (numberOfRetries <= maxNumberOfRetries) {
             try {
                 vetoJob = this.schedularService.processJobDetailForExecution(jobKey, triggerType);
+                lockAcquired = true;
                 numberOfRetries = maxNumberOfRetries + 1;
             } catch (Exception exception) { // Adding generic exception as it
                                             // depends on JPA provider
@@ -92,8 +95,18 @@ public class SchedulerTriggerListener implements TriggerListener {
                     numberOfRetries = numberOfRetries + 1;
                 } catch (InterruptedException e) {
                     LOG.error("vetoJobExecution() caught an InterruptedException", e);
+                    Thread.currentThread().interrupt();
+                    break;
                 }
             }
+        }
+        if (!lockAcquired) {
+            LOG.error(
+                    "vetoJobExecution() WILL veto the execution after lock acquisition failure "
+                            + "(returning vetoJob == true; the job's execute method will NOT be called); "
+                            + "maxNumberOfRetries={}, tenant={}, jobKey={}, triggerType={}, trigger={}, context={}",
+                    maxNumberOfRetries, tenantIdentifier, jobKey, triggerType, trigger, context);
+            return true;
         }
         if (vetoJob) {
             LOG.warn(
