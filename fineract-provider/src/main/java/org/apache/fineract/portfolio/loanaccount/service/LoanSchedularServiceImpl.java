@@ -135,7 +135,8 @@ public class LoanSchedularServiceImpl implements LoanSchedularService {
     }
 
     private void applyChargeForOverdueLoans(List<Long> overdueLoanIds, Queue<List<Long>> queue, int threadPoolSize,
-            ExecutorService executorService, int pageSize, Long maxLoanIdInList, Long penaltyWaitPeriodValue, Boolean backdatePenalties) {
+            ExecutorService executorService, int pageSize, Long maxLoanIdInList, Long penaltyWaitPeriodValue, Boolean backdatePenalties)
+            throws JobExecutionException {
         List<Callable<Void>> posters = new ArrayList<>();
         int fromIndex = 0;
         int size = overdueLoanIds.size();
@@ -218,29 +219,41 @@ public class LoanSchedularServiceImpl implements LoanSchedularService {
             LOG.info("Queue size {}", queue.size());
         } catch (InterruptedException e1) {
             LOG.error("Interrupted while AddPenalty", e1);
+            Thread.currentThread().interrupt();
+            throw new JobExecutionException(List.of(e1));
         }
     }
 
-    private void checkTaskCompletion(List<Future<Void>> responses) {
-        try {
-            for (Future<Void> f : responses) {
+    private void checkTaskCompletion(List<Future<Void>> responses) throws JobExecutionException {
+        final List<Throwable> errors = new ArrayList<>();
+        for (Future<Void> f : responses) {
+            try {
                 f.get();
+            } catch (InterruptedException e1) {
+                LOG.error("Interrupted while applying overdue loan charges", e1);
+                Thread.currentThread().interrupt();
+                errors.add(e1);
+                break;
+            } catch (ExecutionException e2) {
+                LOG.error("Worker failed while applying overdue loan charges", e2);
+                final Throwable cause = e2.getCause() != null ? e2.getCause() : e2;
+                errors.add(cause);
             }
-            boolean allThreadsExecuted;
-            int noOfThreadsExecuted = 0;
-            for (Future<Void> future : responses) {
-                if (future.isDone()) {
-                    noOfThreadsExecuted++;
-                }
+        }
+        int noOfThreadsExecuted = 0;
+        for (Future<Void> future : responses) {
+            if (future.isDone()) {
+                noOfThreadsExecuted++;
             }
-            allThreadsExecuted = noOfThreadsExecuted == responses.size();
-            if (!allThreadsExecuted) {
-                LOG.error("All threads could not execute.");
-            }
-        } catch (InterruptedException e1) {
-            LOG.error("Interrupted while interest posting entries", e1);
-        } catch (ExecutionException e2) {
-            LOG.error("Execution exception while interest posting entries", e2);
+        }
+        if (noOfThreadsExecuted != responses.size()) {
+            final String message = "All overdue-charge worker threads could not execute (" + noOfThreadsExecuted + "/" + responses.size()
+                    + ").";
+            LOG.error(message);
+            errors.add(new IllegalStateException(message));
+        }
+        if (!errors.isEmpty()) {
+            throw new JobExecutionException(errors);
         }
     }
 
