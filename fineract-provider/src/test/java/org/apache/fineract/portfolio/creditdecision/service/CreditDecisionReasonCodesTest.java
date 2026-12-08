@@ -74,4 +74,14 @@ class CreditDecisionReasonCodesTest {
         assertEquals("CHANGED", CreditDecisionLogReader.integrity(body, hash, "{}", hash));
         assertEquals("INTACT", CreditDecisionLogReader.integrity(body, hash, body, CreditDecisionHash.sha256(body)));
     }
+
+    @Test
+    void anEntityMismatchAndAnHttpAddressEachGetTheirOwnTag() {
+        assertEquals(CreditDecisionReasonCodes.ENTITY_MISMATCH,
+                CreditDecisionReasonCodes.forException(CreditDecisionLoanData.EXCEPTION_HELD,
+                        "The loan currency RWF does not match the office entity currency KES (entityId 12)."));
+        assertEquals(CreditDecisionReasonCodes.CONFIG_HTTPS,
+                CreditDecisionReasonCodes.forException(CreditDecisionLoanData.EXCEPTION_FAILED,
+                        "The decision engine address must use https://. Update the connection settings"));
+    }
 }

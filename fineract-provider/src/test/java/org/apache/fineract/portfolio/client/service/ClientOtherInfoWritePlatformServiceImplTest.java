@@ -48,7 +48,7 @@ class ClientOtherInfoWritePlatformServiceImplTest {
 
     @BeforeEach
     void setUp() {
-        this.writeService = new ClientOtherInfoWritePlatformServiceImpl(null, this.codeValueRepository, null, null, null, null, null);
+        this.writeService = new ClientOtherInfoWritePlatformServiceImpl(null, this.codeValueRepository, null, null, null, null, null, null);
     }
 
     @Test

@@ -52,6 +52,10 @@ public final class CreditDecisionReasonCodes {
     public static final String REVALIDATION_ARREARS = "REVALIDATION_ARREARS";
     /** Pre-approval revalidation: the application is no longer waiting for approval. */
     public static final String REVALIDATION_STATUS_CHANGED = "REVALIDATION_STATUS_CHANGED";
+    /** Loan currency/country does not match the office entity context (CGLT-877 D-10). */
+    public static final String ENTITY_MISMATCH = "ENTITY_MISMATCH";
+    /** Engine endpoint is configured with plain http instead of https (CGLT-877 D-09). */
+    public static final String CONFIG_HTTPS = "CONFIG_HTTPS";
     public static final String UNKNOWN = "UNKNOWN";
 
     private CreditDecisionReasonCodes() {}
@@ -90,6 +94,12 @@ public final class CreditDecisionReasonCodes {
         }
         if (text.contains("kill switch")) {
             return KILL_SWITCH;
+        }
+        if (text.contains("does not match the office") || text.contains("entity currency") || text.contains("entityid")) {
+            return ENTITY_MISMATCH;
+        }
+        if (text.contains("must start with https") || text.contains("must use https")) {
+            return CONFIG_HTTPS;
         }
         if (text.contains("missing") || text.contains("held") || text.contains("verify") || text.contains("not sent")) {
             return POLICY_HOLD;
