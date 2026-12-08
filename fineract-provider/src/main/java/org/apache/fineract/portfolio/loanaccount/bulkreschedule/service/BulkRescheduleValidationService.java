@@ -23,15 +23,22 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
+import org.apache.fineract.organisation.office.domain.Office;
+import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.BulkRescheduleFilterDto;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.ReschedulingDetailsDto;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanStatus;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanTermVariationType;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanTermVariations;
 import org.apache.fineract.portfolio.loanaccount.rescheduleloan.domain.LoanRescheduleRequestRepository;
 import org.apache.fineract.portfolio.loanproduct.domain.InterestMethod;
 import org.apache.fineract.portfolio.loanproduct.domain.LoanProductRelatedDetail;
+import org.apache.fineract.useradministration.domain.AppUser;
 import org.springframework.stereotype.Service;
 
 /** Pre-reschedule checks so ineligible loans fail with a review reason instead of being auto-processed. */
@@ -42,7 +49,100 @@ public class BulkRescheduleValidationService {
 
     public static final String SKIP_ALREADY_AT_TARGET_RATE = "Loan already at target interest rate";
 
+    public static final String SKIP_CUSTOM_SCHEDULE = "Loan has an active schedule override and requires manual review";
+    public static final String SKIP_INTEREST_METHOD_MISMATCH = "Loan interest method does not match the selected interest method";
+    public static final String SKIP_CURRENT_RATE_MISMATCH = "Loan current interest rate does not match the selected current interest rate";
+    private static final BigDecimal MAX_NEW_INTEREST_RATE = BigDecimal.valueOf(100);
+
     private final LoanRescheduleRequestRepository loanRescheduleRequestRepository;
+    private final OfficeHierarchyService officeHierarchyService;
+
+    public List<Long> resolveOfficeIds(final AppUser user, final Long selectedOfficeId) {
+        if (selectedOfficeId == null) {
+            throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.office.required",
+                    "Select an entity or branch for bulk rescheduling");
+        }
+        final List<Long> accessibleOfficeIds = officeHierarchyService.getUserAccessibleOffices(user);
+        if (!accessibleOfficeIds.contains(selectedOfficeId)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.office.access.denied",
+                    "User does not have access to office: " + selectedOfficeId);
+        }
+        final Office userOffice = user.getOffice();
+        if (selectedOfficeId.equals(userOffice.getId())) {
+            if (userOffice.getParent() == null) {
+                throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.head.office.not.allowed",
+                        "Select an entity or branch below the head office for bulk rescheduling");
+            }
+            return accessibleOfficeIds;
+        }
+        return officeHierarchyService.getOfficeAndChildBranches(selectedOfficeId).stream().filter(accessibleOfficeIds::contains).toList();
+    }
+
+    public boolean isLoanInOfficeScope(final Loan loan, final List<Long> officeIds) {
+        final Office loanOffice = loan.getOffice();
+        return loanOffice != null && officeIds.contains(loanOffice.getId());
+    }
+
+    public Optional<String> findCustomScheduleSkipReason(final Loan loan, final ReschedulingDetailsDto details) {
+        final Set<LoanTermVariations> variations = loan.getActiveLoanTermVariations();
+        if (variations != null && variations.stream().map(LoanTermVariations::getTermType)
+                .anyMatch(type -> type != LoanTermVariationType.INVALID && type != LoanTermVariationType.INTEREST_RATE_FROM_INSTALLMENT
+                        && !(type == LoanTermVariationType.DUE_DATE && isRateOnly(details)))) {
+            return Optional.of(SKIP_CUSTOM_SCHEDULE);
+        }
+        return Optional.empty();
+    }
+
+    static boolean shouldPreserveApprovedDueDates(final Loan loan, final ReschedulingDetailsDto details) {
+        final Set<LoanTermVariations> variations = loan.getActiveLoanTermVariations();
+        return isRateOnly(details) && variations != null
+                && variations.stream().anyMatch(variation -> variation.getTermType() == LoanTermVariationType.DUE_DATE);
+    }
+
+    private static boolean isRateOnly(final ReschedulingDetailsDto details) {
+        return details != null && details.getNewInterestRate() != null && details.getAdjustedDueDate() == null
+                && details.getRepaymentEvery() == null && details.getRepaymentFrequencyType() == null
+                && details.getEmi() == null && details.getNewPrincipalDueFixedAmount() == null && details.getEndDate() == null
+                && details.getCarryForwardChargeId() == null && details.getCarryForwardChargeDueDate() == null
+                && isZeroOrAbsent(details.getExtraTerms()) && isZeroOrAbsent(details.getExtraDays())
+                && isZeroOrAbsent(details.getExceptionDays()) && isZeroOrAbsent(details.getGraceOnPrincipal())
+                && isZeroOrAbsent(details.getGraceOnInterest());
+    }
+
+    private static boolean isZeroOrAbsent(final Integer value) {
+        return value == null || value == 0;
+    }
+
+    public Optional<String> findMatchingMismatchReason(final Loan loan, final BulkRescheduleFilterDto filters) {
+        if (filters == null) {
+            return Optional.empty();
+        }
+        final LoanProductRelatedDetail detail = loan.getLoanRepaymentScheduleDetail();
+        final InterestMethod expectedMethod = LoanBulkRescheduleSpecification.parseInterestMethod(filters.getInterestMethod());
+        final InterestMethod actualMethod = detail == null ? null : detail.getInterestMethod();
+        final Optional<String> methodMismatch = findInterestMethodMismatchReason(expectedMethod, actualMethod);
+        if (methodMismatch.isPresent()) {
+            return methodMismatch;
+        }
+        final BigDecimal expectedRate = filters.getCurrentInterestRate();
+        final BigDecimal actualRate = detail == null ? null : detail.getNominalInterestRatePerPeriod();
+        if (expectedRate != null && (actualRate == null || expectedRate.compareTo(actualRate) != 0)) {
+            return Optional.of(SKIP_CURRENT_RATE_MISMATCH);
+        }
+        return Optional.empty();
+    }
+
+    static Optional<String> findInterestMethodMismatchReason(final InterestMethod expectedMethod, final InterestMethod actualMethod) {
+        return expectedMethod != null && expectedMethod != InterestMethod.INVALID && expectedMethod != actualMethod
+                ? Optional.of(SKIP_INTEREST_METHOD_MISMATCH) : Optional.empty();
+    }
+
+    public void validateTargetInterestRate(final BigDecimal newInterestRate) {
+        if (newInterestRate != null && newInterestRate.compareTo(MAX_NEW_INTEREST_RATE) > 0) {
+            throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.new.interest.rate.maximum",
+                    "New interest rate must be 100% or less");
+        }
+    }
 
     public List<String> validateLoanEligibilityForReschedule(final Loan loan) {
         final List<String> errors = new ArrayList<>();
@@ -86,8 +186,7 @@ public class BulkRescheduleValidationService {
         if (detail.getNominalInterestRatePerPeriod().compareTo(newInterestRate) != 0) {
             return Optional.empty();
         }
-        if (interestMethod != null && interestMethod != InterestMethod.INVALID && detail.getInterestMethod() != null
-                && detail.getInterestMethod() != interestMethod) {
+        if (findInterestMethodMismatchReason(interestMethod, detail.getInterestMethod()).isPresent()) {
             return Optional.empty();
         }
         return Optional.of(SKIP_ALREADY_AT_TARGET_RATE);
@@ -110,6 +209,7 @@ public class BulkRescheduleValidationService {
         if (details == null) {
             throw new IllegalArgumentException("Reschedule details cannot be null");
         }
+        validateTargetInterestRate(details.getNewInterestRate());
         final LocalDate today = DateUtils.getLocalDateTimeOfSystem().toLocalDate();
         if (details.getExtraTerms() != null && details.getExtraTerms() < 0) {
             throw new IllegalArgumentException("Extra terms cannot be negative");

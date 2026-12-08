@@ -220,6 +220,55 @@ class FixedPrincipalRescheduleScheduleTest {
         assertEquals(List.of(LocalDate.of(2026, 10, 30), LocalDate.of(2026, 11, 30)), dates);
     }
 
+    @Test
+    void rateChangePreservesTheExistingIrregularDueDates() throws Exception {
+        final LocalDate disbursement = LocalDate.of(2026, 9, 30);
+        final List<LocalDate> approvedDueDates = List.of(LocalDate.of(2026, 10, 30), LocalDate.of(2026, 12, 9),
+                LocalDate.of(2027, 1, 19));
+        final LocalDate boundary = approvedDueDates.get(1);
+        final MathContext mc = new MathContext(8, RoundingMode.HALF_EVEN);
+        ThreadLocalContextUtil.setTenant(new FineractPlatformTenant(1L, "default", "Default", "Africa/Nairobi", null));
+        ThreadLocalContextUtil.setBusinessDates(new HashMap<>(Map.of(BusinessDateType.BUSINESS_DATE, disbursement)));
+        try {
+            final Loan loan = mock(Loan.class);
+            final List<LoanRepaymentScheduleInstallment> installments = List.of(
+                    new LoanRepaymentScheduleInstallment(loan, 1, disbursement, approvedDueDates.get(0),
+                            new BigDecimal("233333.33"), new BigDecimal("9000"), BigDecimal.ZERO, BigDecimal.ZERO, false, null),
+                    new LoanRepaymentScheduleInstallment(loan, 2, approvedDueDates.get(0), boundary,
+                            new BigDecimal("233333.33"), new BigDecimal("9000"), BigDecimal.ZERO, BigDecimal.ZERO, false, null),
+                    new LoanRepaymentScheduleInstallment(loan, 3, boundary, approvedDueDates.get(2),
+                            new BigDecimal("233333.34"), new BigDecimal("9000"), BigDecimal.ZERO, BigDecimal.ZERO, false, null));
+            installments.get(0).setPrincipalCompleted(new BigDecimal("12000"));
+            installments.get(0).setPenaltyChargesPaid(new BigDecimal("250"));
+            final var oldDate = new LoanTermVariationsData(LoanEnumerations.loanvariationType(LoanTermVariationType.DUE_DATE),
+                    LocalDate.of(2026, 11, 30), null, boundary, false);
+            final var newRate = new LoanTermVariationsData(
+                    LoanEnumerations.loanvariationType(LoanTermVariationType.INTEREST_RATE_FROM_INSTALLMENT), boundary,
+                    BigDecimal.valueOf(5), null, false);
+            final LoanApplicationTerms terms = terms(InterestMethod.FLAT, new ArrayList<>(List.of(oldDate, newRate)), 3, 1,
+                    PeriodFrequencyType.MONTHS, disbursement, null);
+            terms.preserveRepaymentDueDates(approvedDueDates);
+            when(loan.getRepaymentScheduleInstallments()).thenReturn(installments);
+            when(loan.getCurrency()).thenReturn(terms.getPrincipal().getCurrency());
+            final LoanSummary summary = LoanSummary.create(BigDecimal.ZERO);
+            ReflectionTestUtils.setField(summary, "totalInterestCharged", new BigDecimal("27000"));
+            when(loan.getLoanSummary()).thenReturn(summary);
+
+            final var rebuilt = new FlatInterestLoanScheduleGenerator().rescheduleNextInstallments(mc, terms, loan,
+                    terms.getHolidayDetailDTO(), null, boundary).getInstallments();
+
+            assertEquals(approvedDueDates, dueDates(rebuilt));
+            assertMoney("12000", installments.get(0).getPrincipalCompleted());
+            assertMoney("250", installments.get(0).getPenaltyChargesPaid());
+            assertMoney("9000", rebuilt.get(0).getInterestCharged());
+            assertTrue(rebuilt.get(1).getInterestCharged().compareTo(new BigDecimal("9000")) < 0);
+            assertMoney(PRINCIPAL.toPlainString(), rebuilt.stream().map(LoanRepaymentScheduleInstallment::getPrincipal)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add));
+        } finally {
+            ThreadLocalContextUtil.clear();
+        }
+    }
+
     private static List<LocalDate> dueDates(final List<LoanRepaymentScheduleInstallment> installments) {
         return installments.stream().map(LoanRepaymentScheduleInstallment::getDueDate).toList();
     }

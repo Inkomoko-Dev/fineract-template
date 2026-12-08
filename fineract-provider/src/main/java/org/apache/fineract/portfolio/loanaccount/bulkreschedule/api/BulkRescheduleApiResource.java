@@ -230,6 +230,8 @@ public class BulkRescheduleApiResource {
                 BulkRescheduleResultStatus.SUCCEEDED));
         response.addProperty("totalExcluded", resultRepository.countByExecutionIdAndStatus(executionId,
                 BulkRescheduleResultStatus.EXCLUDED));
+        response.addProperty("totalSkipped", resultRepository.countByExecutionIdAndStatus(executionId,
+                BulkRescheduleResultStatus.SKIPPED));
         response.addProperty("totalFailed", resultRepository.countByExecutionIdAndStatus(executionId,
                 BulkRescheduleResultStatus.FAILED));
         response.add("pageItems", gson.toJsonTree(resultPage.getContent().stream().map(BulkRescheduleLoanPreviewDto::fromResult).toList()));
@@ -502,15 +504,16 @@ public class BulkRescheduleApiResource {
         final BulkRescheduleExecution execution = findAccessibleExecution(executionId, user);
         validateCanViewExecution(user, execution);
         final String officeName = officeRepository.findById(execution.getOfficeId()).map(Office::getName).orElse(null);
-        final BulkRescheduleExecutionDto response = BulkRescheduleExecutionDto.toExecutionDto(execution, officeName);
-        applyLiveResultCounts(response, executionId);
+        final BulkRescheduleExecutionDto response = BulkRescheduleExecutionDto.toExecutionDto(execution, officeName, false);
+        applyLiveResultCounts(response, execution);
 
         final ApiRequestJsonSerializationSettings settings = apiRequestParameterHelper
                 .process(uriInfo.getQueryParameters());
         return apiJsonSerializer.serialize(settings, response);
     }
 
-    private void applyLiveResultCounts(final BulkRescheduleExecutionDto response, final Long executionId) {
+    private void applyLiveResultCounts(final BulkRescheduleExecutionDto response, final BulkRescheduleExecution execution) {
+        final Long executionId = execution.getId();
         final int succeeded = (int) resultRepository.countByExecutionIdAndStatus(executionId,
                 BulkRescheduleResultStatus.SUCCEEDED);
         final int failed = (int) resultRepository.countByExecutionIdAndStatus(executionId,
@@ -554,9 +557,7 @@ public class BulkRescheduleApiResource {
         response.setTotalFailed(failed);
         response.setTotalProcessed(succeeded + failed + skipped);
         response.setTotalRemaining(remaining);
-        if ("PARTIAL_SUCCESS".equals(response.getStatus()) || "COMPLETED".equals(response.getStatus())) {
-            response.setRollbackAvailable(remaining == 0);
-        }
+        response.setRollbackAvailable(BulkRescheduleExecutionService.isRollbackEligible(execution.getStatus(), succeeded, remaining));
         if (Boolean.TRUE.equals(response.getRecoveryAvailable())) {
             response.setRecoveryAvailable(remaining > 0);
         }
@@ -706,7 +707,8 @@ public class BulkRescheduleApiResource {
                             .map(execution ->
                                     BulkRescheduleExecutionDto.toExecutionDto(
                                             execution,
-                                            officeNames.get(execution.getOfficeId())))
+                                            officeNames.get(execution.getOfficeId()),
+                                            bulkRescheduleExecutionService.isRollbackAvailable(execution)))
                             .collect(Collectors.toList());
 
             response.add(

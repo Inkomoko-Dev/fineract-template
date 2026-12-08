@@ -109,6 +109,15 @@ public class LoanRescheduleRequest extends AbstractPersistableCustom {
     @Column(name = "carry_forward_charge_due_date")
     private LocalDate carryForwardChargeDueDate;
 
+    @Column(name = "carried_overdue_charge_ids", columnDefinition = "TEXT")
+    private String carriedOverdueChargeIds;
+
+    @Column(name = "created_carry_forward_charge_id")
+    private Long createdCarryForwardChargeId;
+
+    @Column(name = "preserved_payment_allocations")
+    private Boolean preservedPaymentAllocations;
+
     @Column(name = "repayment_every")
     private Integer repaymentEvery;
 
