@@ -1799,6 +1799,23 @@ class CreditDecisionLoanServiceDbTest {
         assertFalse(values.containsKey("bbank"));
     }
 
+
+    @Test
+    void aBankGuaranteeLetterIsNotSentAsTheStatementReference() {
+        // CGLT-880 D-05
+        final long loanId = applicant("A-CF-STMT");
+        jdbc.update("INSERT INTO m_code_value (code_value) VALUES ('Guarantee')");
+        final long guarantee = jdbc.queryForObject("SELECT id FROM m_code_value WHERE code_value = 'Guarantee'", Long.class);
+        jdbc.update("INSERT INTO m_document (parent_entity_type, parent_entity_id, name, file_name, location, document_type_cv_id) "
+                + "VALUES ('loans', ?, 'QA Bank guarantee letter', 'guarantee.pdf', 'docs/guarantee.pdf', ?)", loanId, guarantee);
+        assertFalse(facts.resolve(loanId, List.of("cfStmt"), TODAY).containsKey("cfStmt"));
+        jdbc.update("INSERT INTO m_document (parent_entity_type, parent_entity_id, name, file_name, location) "
+                + "VALUES ('loans', ?, 'Bank statement March', 'stmt.pdf', 'docs/stmt.pdf')", loanId);
+        @SuppressWarnings("unchecked")
+        final Map<String, Object> stmt = (Map<String, Object>) facts.resolve(loanId, List.of("cfStmt"), TODAY).get("cfStmt");
+        assertEquals("Bank statement March", stmt.get("name"));
+    }
+
     @Test
     void cashflowFieldsUseActualsForRunningAndProjectionsForIdeaStage() {
         assertEquals("monthlyBusinessSales", CreditDecisionCatalogue.find("cfSales").getDefaultField());
@@ -1838,8 +1855,11 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(0, new BigDecimal("4500").compareTo((BigDecimal) actual.get("cfNet")));
         assertEquals("Stock purchase", actual.get("cfUse"));
         assertEquals("Restock inventory", actual.get("cfUseNote"));
-        assertEquals(0, new BigDecimal("50000").compareTo((BigDecimal) actual.get("cfLimit")));
+        assertFalse(actual.containsKey("cfLimit"), "cfLimit waits for approval (CGLT-880 D-06)");
         assertEquals(0, new BigDecimal("4200").compareTo((BigDecimal) actual.get("cfRepay")));
+        jdbc.update("UPDATE m_loan SET loan_status_id = 200 WHERE id = ?", running);
+        assertEquals(0, new BigDecimal("50000").compareTo(
+                (BigDecimal) facts.resolve(running, List.of("cfLimit"), TODAY).get("cfLimit")));
         @SuppressWarnings("unchecked")
         final Map<String, Object> stmt = (Map<String, Object>) actual.get("cfStmt");
         assertEquals("MoMo statement March", stmt.get("name"));
@@ -1864,16 +1884,18 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(0, new BigDecimal("7000").compareTo((BigDecimal) projected.get("cfExp")));
         assertEquals(0, new BigDecimal("5000").compareTo((BigDecimal) projected.get("cfNet")));
 
-        // flag unset at Review Application: Month0 alone must not invent Actual
+        // CGLT-880 D-01: flag unset at Review Application, Month0 actuals present → Actual
         final long unknown = applicant("A-CF-NULL");
         jdbc.update("INSERT INTO loan_cashflow_information (loan_id, `CashFlowType_cd_CashFlowType`, `ParticularType_cd_ParticularType`, "
-                + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES (?, ?, ?, 'Sales', 0, 0, 9000)", unknown, income, sales);
+                + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES (?, ?, ?, 'Sales', 0, 0, 9000), "
+                + "(?, ?, ?, 'Buy', 0, 0, 3000)", unknown, income, sales, unknown, expense, purchases);
         final Map<String, Object> unset = facts.resolve(unknown, List.of("cfSales", "cfExp", "cfNet", "cfType"), TODAY);
-        assertFalse(unset.containsKey("cfType"), "null is_idea_client must not invent Actual from Month0");
-        assertFalse(unset.containsKey("cfSales"));
-        assertFalse(unset.containsKey("cfNet"));
+        assertEquals("Actual", unset.get("cfType"), "null is_idea_client with Month0 sends Actual");
+        assertEquals(0, new BigDecimal("9000").compareTo((BigDecimal) unset.get("cfSales")));
+        assertEquals(0, new BigDecimal("3000").compareTo((BigDecimal) unset.get("cfExp")));
+        assertEquals(0, new BigDecimal("6000").compareTo((BigDecimal) unset.get("cfNet")));
 
-        // flag still null, but projection rows already stored → Projected (pre-DD idea path)
+        // CGLT-880 D-04: flag still null with projection rows must not label as Projected — Month0 Actual wins
         final long preDdIdea = applicant("A-CF-PRE");
         jdbc.update("INSERT INTO loan_cashflow_information (loan_id, `CashFlowType_cd_CashFlowType`, `ParticularType_cd_ParticularType`, "
                 + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES (?, ?, ?, 'Sales', 0, 0, 1000), (?, ?, ?, 'Buy', 0, 0, 200)",
@@ -1887,10 +1909,10 @@ class CreditDecisionLoanServiceDbTest {
         jdbc.update("INSERT INTO m_loan_cashflow_projection (schedule_id, cashflow_info_id, projection_rate, amount) VALUES "
                 + "(1, ?, 10, 15000), (1, ?, 10, 9000)", preSalesInfo, preBuyInfo);
         final Map<String, Object> preDd = facts.resolve(preDdIdea, List.of("cfSales", "cfExp", "cfNet", "cfType"), TODAY);
-        assertEquals("Projected", preDd.get("cfType"), "null is_idea_client with projection rows uses Projected");
-        assertEquals(0, new BigDecimal("15000").compareTo((BigDecimal) preDd.get("cfSales")));
-        assertEquals(0, new BigDecimal("9000").compareTo((BigDecimal) preDd.get("cfExp")));
-        assertEquals(0, new BigDecimal("6000").compareTo((BigDecimal) preDd.get("cfNet")));
+        assertEquals("Actual", preDd.get("cfType"), "null is_idea_client must not use Projected just because projections exist");
+        assertEquals(0, new BigDecimal("1000").compareTo((BigDecimal) preDd.get("cfSales")));
+        assertEquals(0, new BigDecimal("200").compareTo((BigDecimal) preDd.get("cfExp")));
+        assertEquals(0, new BigDecimal("800").compareTo((BigDecimal) preDd.get("cfNet")));
 
         // one-sided cashflow: present side is kept, net is omitted (missing side is not zero)
         final long oneSide = applicant("A-CF-ONE");
@@ -2087,14 +2109,14 @@ class CreditDecisionLoanServiceDbTest {
     }
 
     @Test
-    void theCashflowRepaymentStaysOnTheFixedEmiAsItWasBefore() {
+    void cashflowRepaymentUsesTheSameRegularInstalmentAsTheApplicationField() {
+        // CGLT-880 D-03: cfRepay must reach the engine; reuse the regular instalment (not fixed EMI only)
         final long loanId = applicant("A-CF");
         jdbc.update("INSERT INTO m_loan_repayment_schedule (loan_id, installment, principal_amount, interest_amount) VALUES (?, 1, 3000, 400)",
                 loanId);
-        // no fixed EMI: the Application field falls back to the schedule, the Cashflow field is not touched by that rule
         final Map<String, Object> values = facts.resolve(loanId, List.of("monthlyRepay", "cfRepay"), TODAY);
         assertEquals(0, new BigDecimal("3400").compareTo((BigDecimal) values.get("monthlyRepay")));
-        assertFalse(values.containsKey("cfRepay"));
+        assertEquals(0, new BigDecimal("3400").compareTo((BigDecimal) values.get("cfRepay")));
     }
 
     @Test

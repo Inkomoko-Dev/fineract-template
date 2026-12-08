@@ -239,9 +239,9 @@ public class CreditDecisionLoanFacts {
                 case "cfUseNote":
                     return loanUseNotes();
                 case "cfLimit":
-                    return plain(loan().get("approved_principal"));
+                    return selectedLoanLimit();
                 case "cfRepay":
-                    return plain(loan().get("fixed_emi_amount"));
+                    return monthlyRepaymentAmount();
                 case "idType":
                     return identifierField("idType");
                 case "idNo":
@@ -1066,9 +1066,9 @@ public class CreditDecisionLoanFacts {
         }
 
         /**
-         * Idea-stage uses first projected month amounts; Running uses Month0 actuals from loan_cashflow_information —
-         * same income/expense particular types as the financial-ratio report. When {@code is_idea_client} is not set
-         * yet, projections are used only if projection rows already exist; Month0 is never assumed to mean Actual.
+         * Idea-stage ({@code is_idea_client = true}) uses first projected month amounts. Running ({@code false}) uses
+         * Month0 actuals. Before Due Diligence the flag is unset: send Month0 Actual when those rows exist (CGLT-880
+         * D-01), and never label the assessment Projected just because projection rows were generated (D-04).
          */
         private void loadCashflow() {
             if (cashflowLoaded) {
@@ -1083,14 +1083,14 @@ public class CreditDecisionLoanFacts {
             } else if (Boolean.FALSE.equals(flag)) {
                 useProjected = false;
                 cachedAssessmentType = "Actual";
-            } else if (hasProjectionRows()) {
-                // flag not written yet (pre-due-diligence send): only Projected when projection rows already exist
-                useProjected = true;
-                cachedAssessmentType = "Projected";
             } else {
-                // do not invent Actual from Month0 while the Idea/Running flag is unknown
-                cachedAssessmentType = null;
-                return;
+                // Flag not written yet (Review Application send). Prefer Actual Month0; omit when none exist.
+                useProjected = false;
+                if (!hasActualMonth0Rows()) {
+                    cachedAssessmentType = null;
+                    return;
+                }
+                cachedAssessmentType = "Actual";
             }
             if (useProjected) {
                 cachedSales = projectedSum(
@@ -1105,10 +1105,14 @@ public class CreditDecisionLoanFacts {
                     "cashFlowT.code_value = 'EXPENSE' AND particularT.code_value IN ('Purchases', 'Business Expenses', 'Household Expenses')");
         }
 
-        private boolean hasProjectionRows() {
+        private boolean hasActualMonth0Rows() {
             final Long count = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM m_loan_cashflow_projection proj "
-                            + "JOIN loan_cashflow_information info ON info.id = proj.cashflow_info_id WHERE info.loan_id = ?",
+                    "SELECT COUNT(*) FROM loan_cashflow_information cf "
+                            + "JOIN m_code_value cashFlowT ON cashFlowT.id = cf.`CashFlowType_cd_CashFlowType` "
+                            + "JOIN m_code_value particularT ON particularT.id = cf.`ParticularType_cd_ParticularType` "
+                            + "WHERE cf.loan_id = ? AND (("
+                            + "cashFlowT.code_value = 'INCOME' AND particularT.code_value IN ('Sales Income', 'Other Income')) OR ("
+                            + "cashFlowT.code_value = 'EXPENSE' AND particularT.code_value IN ('Purchases', 'Business Expenses', 'Household Expenses')))",
                     Long.class, loanId);
             return count != null && count > 0L;
         }
@@ -1149,15 +1153,23 @@ public class CreditDecisionLoanFacts {
             return total instanceof BigDecimal ? (BigDecimal) total : new BigDecimal(total.toString());
         }
 
+        /**
+         * Bank / MoMo / statement evidence on the loan. Matches statement or momo in the name/type, or "bank statement"
+         * (not a bare "bank", so a bank guarantee letter is not picked — CGLT-880 D-05).
+         */
         private Object statementReference() {
             final List<Map<String, Object>> docs = jdbc.queryForList(
                     "SELECT d.id, d.name, d.file_name, d.location FROM m_document d "
                             + "LEFT JOIN m_code_value cv ON cv.id = d.document_type_cv_id "
-                            + "WHERE d.parent_entity_type = 'loans' AND d.parent_entity_id = ? "
-                            + "AND (LOWER(COALESCE(d.name, '')) LIKE '%statement%' OR LOWER(COALESCE(d.file_name, '')) LIKE '%statement%' "
-                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%statement%' OR LOWER(COALESCE(d.name, '')) LIKE '%momo%' "
-                            + "OR LOWER(COALESCE(d.name, '')) LIKE '%bank%' OR LOWER(COALESCE(cv.code_value, '')) LIKE '%momo%' "
-                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%bank%') ORDER BY d.id DESC LIMIT 1",
+                            + "WHERE d.parent_entity_type = 'loans' AND d.parent_entity_id = ? AND ("
+                            + "LOWER(COALESCE(d.name, '')) LIKE '%statement%' OR LOWER(COALESCE(d.file_name, '')) LIKE '%statement%' "
+                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%statement%' "
+                            + "OR LOWER(COALESCE(d.name, '')) LIKE '%momo%' OR LOWER(COALESCE(d.file_name, '')) LIKE '%momo%' "
+                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%momo%' "
+                            + "OR LOWER(COALESCE(d.name, '')) LIKE '%bank statement%' "
+                            + "OR LOWER(COALESCE(d.file_name, '')) LIKE '%bank statement%' "
+                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%bank statement%') "
+                            + "ORDER BY d.id DESC LIMIT 1",
                     loanId);
             if (docs.isEmpty()) {
                 return null;
