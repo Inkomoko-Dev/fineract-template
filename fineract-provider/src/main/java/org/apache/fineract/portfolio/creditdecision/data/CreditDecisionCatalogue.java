@@ -167,9 +167,10 @@ public final class CreditDecisionCatalogue {
                 item("cfUse", "intendedLoanUse", "Intended use of loan funds", "Loan purpose on the application", MISSING_OMIT),
                 item("cfUseNote", "loanUseReconfirmationNotes", "Loan-use reconfirmation notes",
                         "Free-text description on the loan when held; otherwise omitted", MISSING_OMIT),
-                item("cfLimit", "selectedLoanLimit", "Selected loan limit", "Approved principal when set on the loan", MISSING_OMIT),
-                item("cfRepay", "monthlyRepaymentAmount", "Monthly repayment amount", "Fixed EMI amount on the loan when set",
-                        MISSING_OMIT)));
+                item("cfLimit", "selectedLoanLimit", "Selected loan limit",
+                        "Approved principal once the application is approved; omitted before approval", MISSING_OMIT),
+                item("cfRepay", "monthlyRepaymentAmount", "Monthly repayment amount",
+                        "Fixed EMI when set, otherwise the regular instalment on the repayment schedule", MISSING_OMIT)));
         groups.add(group("Due diligence", "IMS and SurveyCTO",
                 item("ddDone", "dueDiligenceCompleted", "Due diligence completed", "Yes or no", MISSING_BLOCK),
                 item("ddRes", "dueDiligenceResult", "Due diligence result", "Recommended amount and finding", MISSING_NULL)));
