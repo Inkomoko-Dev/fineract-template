@@ -52,6 +52,7 @@ import org.apache.fineract.infrastructure.jobs.exception.JobExecutionException;
 import org.apache.fineract.infrastructure.jobs.service.JobExecuter;
 import org.apache.fineract.infrastructure.jobs.service.JobName;
 import org.apache.fineract.infrastructure.jobs.service.JobRegisterService;
+import org.apache.fineract.infrastructure.jobs.service.SchedularWritePlatformService;
 import org.apache.fineract.portfolio.savings.DepositAccountUtils;
 import org.apache.fineract.portfolio.savings.WithdrawalFrequency;
 import org.apache.fineract.portfolio.savings.data.DepositAccountData;
@@ -91,6 +92,7 @@ public class ScheduledJobRunnerServiceImpl implements ScheduledJobRunnerService 
     private final TrialBalanceRepositoryWrapper trialBalanceRepositoryWrapper;
     private final JobRegisterService jobRegisterService;
     private final ScheduledJobDetailRepository scheduledJobDetailsRepository;
+    private final SchedularWritePlatformService schedularWritePlatformService;
     private final FineractProperties fineractProperties;
     private final DatabaseSpecificSQLGenerator sqlGenerator;
     private final DatabaseTypeResolver databaseTypeResolver;
@@ -108,7 +110,8 @@ public class ScheduledJobRunnerServiceImpl implements ScheduledJobRunnerService 
             final ShareAccountDividendReadPlatformService shareAccountDividendReadPlatformService,
             final ShareAccountSchedularService shareAccountSchedularService,
             final TrialBalanceRepositoryWrapper trialBalanceRepositoryWrapper, @Lazy final JobRegisterService jobRegisterService,
-            final ScheduledJobDetailRepository scheduledJobDetailsRepository, final FineractProperties fineractProperties,
+            final ScheduledJobDetailRepository scheduledJobDetailsRepository,
+            final SchedularWritePlatformService schedularWritePlatformService, final FineractProperties fineractProperties,
             DatabaseSpecificSQLGenerator sqlGenerator, DatabaseTypeResolver databaseTypeResolver,
             final SavingsAccountReadPlatformService savingsAccountReadPlatformService, final JobExecuter jobExecuter,
             SavingsAccountRepositoryWrapper savingAccountRepositoryWrapper, final ApplicationContext applicationContext) {
@@ -122,6 +125,7 @@ public class ScheduledJobRunnerServiceImpl implements ScheduledJobRunnerService 
         this.trialBalanceRepositoryWrapper = trialBalanceRepositoryWrapper;
         this.jobRegisterService = jobRegisterService;
         this.scheduledJobDetailsRepository = scheduledJobDetailsRepository;
+        this.schedularWritePlatformService = schedularWritePlatformService;
         this.fineractProperties = fineractProperties;
         this.sqlGenerator = sqlGenerator;
         this.databaseTypeResolver = databaseTypeResolver;
@@ -407,6 +411,9 @@ public class ScheduledJobRunnerServiceImpl implements ScheduledJobRunnerService 
     @Override
     @CronTarget(jobName = JobName.EXECUTE_DIRTY_JOBS)
     public void executeMissMatchedJobs() throws JobExecutionException {
+        // Opportunistic watchdog: clear abandoned currently_running locks before recovery fires.
+        this.schedularWritePlatformService.clearStaleCurrentlyRunningJobs();
+
         List<ScheduledJobDetail> jobDetails = this.scheduledJobDetailsRepository.findAllMismatchedJobs(true);
 
         for (ScheduledJobDetail scheduledJobDetail : jobDetails) {

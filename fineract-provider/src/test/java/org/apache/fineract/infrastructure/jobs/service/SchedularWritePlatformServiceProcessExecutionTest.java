@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import org.apache.fineract.infrastructure.ingestion.LogReporter;
 import org.apache.fineract.infrastructure.jobs.data.JobDetailDataValidator;
 import org.apache.fineract.infrastructure.jobs.domain.ScheduledJobDetail;
 import org.apache.fineract.infrastructure.jobs.domain.ScheduledJobDetailRepository;
@@ -46,6 +47,8 @@ class SchedularWritePlatformServiceProcessExecutionTest {
     @Mock
     private SchedulerDetailRepository schedulerDetailRepository;
     @Mock
+    private LogReporter logReporter;
+    @Mock
     private ScheduledJobDetail scheduledJobDetail;
     @Mock
     private SchedulerDetail schedulerDetail;
@@ -55,7 +58,7 @@ class SchedularWritePlatformServiceProcessExecutionTest {
     @BeforeEach
     void setUp() {
         service = new SchedularWritePlatformServiceJpaRepositoryImpl(scheduledJobDetailsRepository, scheduledJobRunHistoryRepository,
-                dataValidator, schedulerDetailRepository);
+                dataValidator, schedulerDetailRepository, logReporter);
     }
 
     @Test
@@ -80,5 +83,27 @@ class SchedularWritePlatformServiceProcessExecutionTest {
         boolean stop = service.processJobDetailForExecution("missing", SchedulerServiceConstants.TRIGGER_TYPE_CRON);
 
         assertThat(stop).isTrue();
+    }
+
+    @Test
+    void clearsStaleCurrentlyRunningLockAndAllowsNewRun() {
+        when(scheduledJobDetailsRepository.findByJobKeyWithLock("jobKey")).thenReturn(scheduledJobDetail);
+        when(scheduledJobDetail.isCurrentlyRunning()).thenReturn(true);
+        when(scheduledJobDetail.getPreviousRunStartTime())
+                .thenReturn(new java.util.Date(System.currentTimeMillis() - SchedulerServiceConstants.STALE_RUNNING_JOB_TTL_MS - 1));
+        when(scheduledJobDetail.getNextRunTime()).thenReturn(null);
+        when(scheduledJobDetail.getJobKey()).thenReturn("jobKey");
+        when(scheduledJobDetail.getJobName()).thenReturn("Sample Job");
+        when(scheduledJobRunHistoryRepository.findMaxVersionByJobKey("jobKey")).thenReturn(3L);
+        when(schedulerDetailRepository.findAll()).thenReturn(java.util.List.of(schedulerDetail));
+        when(schedulerDetail.isSuspended()).thenReturn(false);
+
+        boolean stop = service.processJobDetailForExecution("jobKey", SchedulerServiceConstants.TRIGGER_TYPE_CRON);
+
+        assertThat(stop).isFalse();
+        verify(scheduledJobDetail).updateCurrentlyRunningStatus(false);
+        verify(scheduledJobDetail).updateCurrentlyRunningStatus(true);
+        verify(scheduledJobRunHistoryRepository).save(org.mockito.ArgumentMatchers.any());
+        verify(logReporter).jobFailed(org.mockito.ArgumentMatchers.eq("Sample Job"), org.mockito.ArgumentMatchers.any());
     }
 }

@@ -24,6 +24,7 @@ import java.util.Map;
 import org.apache.fineract.infrastructure.core.api.JsonCommand;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResultBuilder;
+import org.apache.fineract.infrastructure.ingestion.LogReporter;
 import org.apache.fineract.infrastructure.jobs.data.JobDetailDataValidator;
 import org.apache.fineract.infrastructure.jobs.domain.ScheduledJobDetail;
 import org.apache.fineract.infrastructure.jobs.domain.ScheduledJobDetailRepository;
@@ -32,12 +33,16 @@ import org.apache.fineract.infrastructure.jobs.domain.ScheduledJobRunHistoryRepo
 import org.apache.fineract.infrastructure.jobs.domain.SchedulerDetail;
 import org.apache.fineract.infrastructure.jobs.domain.SchedulerDetailRepository;
 import org.apache.fineract.infrastructure.jobs.exception.JobNotFoundException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class SchedularWritePlatformServiceJpaRepositoryImpl implements SchedularWritePlatformService {
+
+    private static final Logger LOG = LoggerFactory.getLogger(SchedularWritePlatformServiceJpaRepositoryImpl.class);
 
     private final ScheduledJobDetailRepository scheduledJobDetailsRepository;
 
@@ -47,14 +52,17 @@ public class SchedularWritePlatformServiceJpaRepositoryImpl implements Schedular
 
     private final JobDetailDataValidator dataValidator;
 
+    private final LogReporter logReporter;
+
     @Autowired
     public SchedularWritePlatformServiceJpaRepositoryImpl(final ScheduledJobDetailRepository scheduledJobDetailsRepository,
             final ScheduledJobRunHistoryRepository scheduledJobRunHistoryRepository, final JobDetailDataValidator dataValidator,
-            final SchedulerDetailRepository schedulerDetailRepository) {
+            final SchedulerDetailRepository schedulerDetailRepository, final LogReporter logReporter) {
         this.scheduledJobDetailsRepository = scheduledJobDetailsRepository;
         this.scheduledJobRunHistoryRepository = scheduledJobRunHistoryRepository;
         this.schedulerDetailRepository = schedulerDetailRepository;
         this.dataValidator = dataValidator;
+        this.logReporter = logReporter;
     }
 
     @Override
@@ -141,8 +149,15 @@ public class SchedularWritePlatformServiceJpaRepositoryImpl implements Schedular
             return true;
         }
         final Date nextRunTime = scheduledJobDetail.getNextRunTime();
-        if (scheduledJobDetail.isCurrentlyRunning() || (triggerType.equals(SchedulerServiceConstants.TRIGGER_TYPE_CRON)
-                && nextRunTime != null && nextRunTime.after(new Date()))) {
+        if (scheduledJobDetail.isCurrentlyRunning()) {
+            if (isStaleCurrentlyRunning(scheduledJobDetail)) {
+                clearStaleRunningJob(scheduledJobDetail, "cleared before next fire");
+            } else {
+                isStopExecution = true;
+            }
+        }
+        if (!isStopExecution && triggerType.equals(SchedulerServiceConstants.TRIGGER_TYPE_CRON) && nextRunTime != null
+                && nextRunTime.after(new Date())) {
             isStopExecution = true;
         }
         final SchedulerDetail schedulerDetail = retriveSchedulerDetail();
@@ -154,6 +169,44 @@ public class SchedularWritePlatformServiceJpaRepositoryImpl implements Schedular
         }
         this.scheduledJobDetailsRepository.save(scheduledJobDetail);
         return isStopExecution;
+    }
+
+    @Transactional
+    @Override
+    public int clearStaleCurrentlyRunningJobs() {
+        int cleared = 0;
+        final List<ScheduledJobDetail> runningJobs = this.scheduledJobDetailsRepository.findAllCurrentlyRunning();
+        for (final ScheduledJobDetail jobDetail : runningJobs) {
+            if (isStaleCurrentlyRunning(jobDetail)) {
+                clearStaleRunningJob(jobDetail, "cleared by watchdog sweep");
+                this.scheduledJobDetailsRepository.save(jobDetail);
+                cleared++;
+            }
+        }
+        return cleared;
+    }
+
+    private boolean isStaleCurrentlyRunning(final ScheduledJobDetail jobDetail) {
+        final Date previousRunStartTime = jobDetail.getPreviousRunStartTime();
+        if (previousRunStartTime == null) {
+            // No start marker — treat as stale so a crash before jobWasExecuted cannot block forever.
+            return true;
+        }
+        final long ageMs = System.currentTimeMillis() - previousRunStartTime.getTime();
+        return ageMs >= SchedulerServiceConstants.STALE_RUNNING_JOB_TTL_MS;
+    }
+
+    private void clearStaleRunningJob(final ScheduledJobDetail jobDetail, final String reason) {
+        final String message = "Stale currently_running flag " + reason + " for job '" + jobDetail.getJobName() + "' after TTL "
+                + SchedulerServiceConstants.STALE_RUNNING_JOB_TTL_MS + "ms";
+        LOG.error(message);
+        final Date start = jobDetail.getPreviousRunStartTime() != null ? jobDetail.getPreviousRunStartTime() : new Date();
+        final Long version = fetchMaxVersionBy(jobDetail.getJobKey()) + 1;
+        final ScheduledJobRunHistory history = new ScheduledJobRunHistory(jobDetail, version, start, new Date(),
+                SchedulerServiceConstants.STATUS_FAILED, message, SchedulerServiceConstants.TRIGGER_TYPE_APPLICATION, message);
+        jobDetail.updateCurrentlyRunningStatus(false);
+        this.scheduledJobRunHistoryRepository.save(history);
+        this.logReporter.jobFailed(jobDetail.getJobName(), new IllegalStateException(message));
     }
 
 }

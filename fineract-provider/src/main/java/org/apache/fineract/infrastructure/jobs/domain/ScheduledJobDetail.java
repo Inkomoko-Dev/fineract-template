@@ -129,6 +129,10 @@ public class ScheduledJobDetail extends AbstractPersistableCustom {
         this.previousRunStartTime = previousRunStartTime;
     }
 
+    public Date getPreviousRunStartTime() {
+        return this.previousRunStartTime;
+    }
+
     public Date getNextRunTime() {
         return this.nextRunTime;
     }

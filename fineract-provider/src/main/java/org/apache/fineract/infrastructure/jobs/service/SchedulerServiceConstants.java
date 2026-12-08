@@ -39,4 +39,7 @@ public interface SchedulerServiceConstants {
     int GROUP_THREAD_COUNT = 1;
     String SCHEDULER_NAME = "schedulerName";
 
+    /** Jobs marked currently_running longer than this are treated as abandoned after a crash. */
+    long STALE_RUNNING_JOB_TTL_MS = 2L * 60L * 60L * 1000L;
+
 }

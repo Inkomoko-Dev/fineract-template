@@ -107,6 +107,11 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
         final List<FineractPlatformTenant> allTenants = this.tenantDetailsService.findAllTenants();
         for (final FineractPlatformTenant tenant : allTenants) {
             ThreadLocalContextUtil.setTenant(tenant);
+            final int cleared = this.schedularWritePlatformService.clearStaleCurrentlyRunningJobs();
+            if (cleared > 0) {
+                LOG.warn("Cleared {} stale currently_running job lock(s) during scheduler boot for tenant {}", cleared,
+                        tenant.getTenantIdentifier());
+            }
             final List<ScheduledJobDetail> scheduledJobDetails = this.schedularWritePlatformService
                     .retrieveAllJobs(fineractProperties.getNodeId());
             for (final ScheduledJobDetail jobDetails : scheduledJobDetails) {

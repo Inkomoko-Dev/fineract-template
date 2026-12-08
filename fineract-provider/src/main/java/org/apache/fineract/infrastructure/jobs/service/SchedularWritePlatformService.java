@@ -47,4 +47,11 @@ public interface SchedularWritePlatformService {
 
     boolean processJobDetailForExecution(String jobKey, String triggerType);
 
+    /**
+     * Clears currently_running flags that appear abandoned (stuck beyond TTL) and records a failed history row.
+     *
+     * @return number of jobs cleared
+     */
+    int clearStaleCurrentlyRunningJobs();
+
 }
