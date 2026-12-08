@@ -23,14 +23,19 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLoanService;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionOutcomeRecorded;
-import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * CGLT-876: when a LIVE GO or REVIEW outcome is recorded, complete Due Diligence and route to the applicable IC level
  * without requiring a manual Due Diligence form submit.
+ *
+ * <p>Runs after the scoring transaction commits so the DECIDED row is visible, and in a fresh transaction so a DD
+ * failure cannot leave the send half-applied or get swallowed inside the scoring unit of work (CGLT-876 D-01).
  */
 @Slf4j
 @Component
@@ -41,7 +46,7 @@ public class CreditDecisionRoutingListener {
     private final CreditDecisionLoanService creditDecisionLoanService;
     private final PlatformTransactionManager transactionManager;
 
-    @EventListener
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onOutcome(final CreditDecisionOutcomeRecorded event) {
         if (!event.isLive()) {
             return;
@@ -52,14 +57,19 @@ public class CreditDecisionRoutingListener {
         }
         final Long loanId = event.getLoanId();
         try {
-            new TransactionTemplate(transactionManager)
-                    .executeWithoutResult(status -> loanDecisionWritePlatformService.completeDueDiligenceFromCreditDecision(loanId));
+            final TransactionTemplate independent = new TransactionTemplate(transactionManager);
+            independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            independent.executeWithoutResult(status -> loanDecisionWritePlatformService.completeDueDiligenceFromCreditDecision(loanId));
         } catch (final RuntimeException e) {
-            log.warn("Could not auto-complete Due Diligence / route loan {} after {}: {}", loanId, decision, e.getMessage());
-            creditDecisionLoanService.recordRouting(loanId,
-                    "Could not complete Due Diligence automatically after " + decision + "; submit Due Diligence by hand: "
-                            + e.getMessage(),
-                    decision);
+            log.warn("Could not auto-complete Due Diligence / route loan {} after {}: {}", loanId, decision, e.getMessage(), e);
+            try {
+                creditDecisionLoanService.recordRouting(loanId,
+                        "Could not complete Due Diligence automatically after " + decision + "; submit Due Diligence by hand: "
+                                + e.getMessage(),
+                        decision);
+            } catch (final RuntimeException recordFailed) {
+                log.warn("Also failed to record the auto-Due-Diligence failure for loan {}: {}", loanId, recordFailed.getMessage());
+            }
         }
     }
 }

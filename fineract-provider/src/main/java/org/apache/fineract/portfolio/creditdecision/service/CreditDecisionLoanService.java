@@ -1225,9 +1225,13 @@ public class CreditDecisionLoanService {
     /**
      * True when a LIVE AUTO_APPROVE (GO) outcome should enter at the last configured IC review level after Due Diligence
      * (CGLT-876). Shadow mode never routes this way. Does not approve the loan — the last IC review remains mandatory.
+     * Revalidates first so a failed FR-03 recheck cannot still look like GO routing (CGLT-876 D-11).
      */
-    @Transactional(readOnly = true)
+    @Transactional
     public boolean routesToLastIcReview(final Long loanId) {
+        if (!revalidateAutomation(loanId)) {
+            return false;
+        }
         final DecisionRow row = decision(loanId);
         return row != null && row.required && CreditDecisionLoanData.DECIDED.equals(row.requestStatus)
                 && CreditDecisionOutcome.AUTO_APPROVE.equals(row.decision) && live(loanId) && !killSwitchOn(loanId);
