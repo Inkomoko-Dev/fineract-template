@@ -504,9 +504,18 @@ public class CreditDecisionLoanService {
             if (logged.isDuplicateConflict()) {
                 final String note = "The engine sent a different reply for decision " + reply.getDecisionId()
                         + " from the one already recorded. Both are kept in the log for investigation, and the first reply still stands.";
-                jdbc.update("UPDATE m_loan_credit_decision SET error_message = ?, last_attempt_on = ? WHERE loan_id = ?",
-                        truncate(note, MAX_NOTE), now, loanId);
+                // markSentWaiting already flipped the row to SENT — put a prior DECIDED outcome back so the loan is not
+                // left "waiting for a decision" with the old decision still attached (CGLT-876 D-11).
+                restorePriorDecisionAfterUnusableReply(loanId, earlier, now, note);
                 event(loanId, CreditDecisionLoanData.EVENT_ROUTED, truncate(note, MAX_NOTE), null, null, logId);
+                return status(loanId);
+            }
+            if (logged.isReplay()) {
+                // Same reply again: restore DECIDED if markSentWaiting cleared it, and do not announce or act twice.
+                restorePriorDecisionAfterUnusableReply(loanId, earlier, now, null);
+                event(loanId, CreditDecisionLoanData.EVENT_ROUTED,
+                        "The engine's reply for decision " + reply.getDecisionId() + " was already recorded, so nothing was acted on again",
+                        null, null, logId);
                 return status(loanId);
             }
             jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, profile_id = ?, profile_name = ?, version_no = ?, "
@@ -526,13 +535,6 @@ public class CreditDecisionLoanService {
                     reply.getDeferredRulesJson(), reply.getFailureReasonsJson(), reply.getMissingFieldsJson(), reply.getPolicyVersion(),
                     reply.getDecisionTimestamp(), reply.getAssessmentStatus(), workflowState, loan.currencyCode, loan.principalAmount,
                     assessedPreviousLoanAmount, loanId);
-            if (logged.isReplay()) {
-                // the same reply again: the loan shows it, but nothing is announced or acted on a second time
-                event(loanId, CreditDecisionLoanData.EVENT_ROUTED,
-                        "The engine's reply for decision " + reply.getDecisionId() + " was already recorded, so nothing was acted on again",
-                        null, null, logId);
-                return status(loanId);
-            }
             if (routing.isHeld() && liveMode && !killForcedIc) {
                 event(loanId, CreditDecisionLoanData.EVENT_ROUTED, truncate(CreditDecisionHandoff.holdNote(routing.getHoldReason()), MAX_NOTE),
                         decision, reply.getScore(), logId);
@@ -613,12 +615,17 @@ public class CreditDecisionLoanService {
     }
 
     /**
-     * CGLT-877 TC-15: keep the previous requestId when the scoring content fingerprint is unchanged; otherwise issue a
-     * new id so changed application data is distinguishable from a duplicate resend.
+     * CGLT-877 TC-15: keep the previous requestId when the scoring content fingerprint is unchanged on a retry (FAILED /
+     * SENT / NOT_SENT); otherwise issue a new id so changed application data is distinguishable from a duplicate resend.
+     * CGLT-876 D-11: after DECIDED, every Send is a new assessment attempt — never reuse the prior requestId (reusing it
+     * makes a different stub/engine reply collide on decisionId and leave the loan stuck as SENT).
      */
     private static String resolveRequestId(final DecisionRow earlier, final LoanRow loan, final String profileLabel,
             final CreditDecisionRequestBuilder.Built built) {
         if (earlier == null || earlier.requestId == null || earlier.requestId.isBlank()) {
+            return newRequestId();
+        }
+        if (CreditDecisionLoanData.DECIDED.equals(earlier.requestStatus)) {
             return newRequestId();
         }
         final String candidate = payload(earlier.requestId, loan, profileLabel, built);
@@ -626,6 +633,34 @@ public class CreditDecisionLoanService {
             return earlier.requestId;
         }
         return newRequestId();
+    }
+
+    /**
+     * After {@link #markSentWaiting} flipped the row to SENT, put a prior DECIDED outcome back when the new reply cannot
+     * be applied (conflict or replay). Otherwise only record the note.
+     */
+    private void restorePriorDecisionAfterUnusableReply(final Long loanId, final DecisionRow earlier, final Timestamp now,
+            final String errorMessage) {
+        if (earlier == null || !CreditDecisionLoanData.DECIDED.equals(earlier.requestStatus)) {
+            jdbc.update("UPDATE m_loan_credit_decision SET error_message = ?, last_attempt_on = ? WHERE loan_id = ?",
+                    errorMessage == null ? null : truncate(errorMessage, MAX_NOTE), now, loanId);
+            return;
+        }
+        jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, decision = ?, score = ?, reason_codes = ?, risk_tier = ?, "
+                + "max_exposure = ?, model_version = ?, reply_ms = ?, error_message = ?, request_json = ?, reply_json = ?, "
+                + "request_id = ?, last_attempt_on = ?, decision_id = ?, decision_scenario = ?, tranche_number = ?, "
+                + "recommended_action = ?, failed_rules_json = ?, passed_rules_json = ?, not_applicable_rules_json = ?, "
+                + "deferred_rules_json = ?, failure_reasons_json = ?, missing_fields_json = ?, policy_version = ?, "
+                + "decision_timestamp = ?, assessment_status = ?, workflow_state = ?, assessed_currency_code = ?, "
+                + "assessed_requested_amount = ?, assessed_previous_loan_amount = ? WHERE loan_id = ?",
+                CreditDecisionLoanData.DECIDED, earlier.decision, earlier.score, earlier.reasonCodes, earlier.riskTier,
+                earlier.maxExposure, earlier.modelVersion, earlier.replyMs,
+                errorMessage == null ? null : truncate(errorMessage, MAX_NOTE), earlier.requestJson, earlier.replyJson, earlier.requestId,
+                now, earlier.decisionId, earlier.decisionScenario, earlier.trancheNumber, earlier.recommendedAction,
+                earlier.failedRulesJson, earlier.passedRulesJson, earlier.notApplicableRulesJson, earlier.deferredRulesJson,
+                earlier.failureReasonsJson, earlier.missingFieldsJson, earlier.policyVersion, earlier.decisionTimestamp,
+                earlier.assessmentStatus, earlier.workflowState, earlier.assessedCurrencyCode, earlier.assessedRequestedAmount,
+                earlier.assessedPreviousLoanAmount, loanId);
     }
 
     /** Scoring content without the requestId field, so identical payloads compare equal across resends. */

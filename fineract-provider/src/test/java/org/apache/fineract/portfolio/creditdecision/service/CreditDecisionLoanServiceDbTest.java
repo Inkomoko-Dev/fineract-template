@@ -21,6 +21,7 @@ package org.apache.fineract.portfolio.creditdecision.service;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -716,6 +717,43 @@ class CreditDecisionLoanServiceDbTest {
                 "SELECT workflow_state FROM m_credit_decision_log WHERE loan_id = ? AND duplicate_conflict = TRUE", String.class, second),
                 "the conflicting reply is kept in the log for investigation");
         assertEquals("AUTO_APPROVE", service.status(first).getDecision(), "the first reply still stands");
+    }
+
+    @Test
+    void aResendAfterDecidedUsesAFreshRequestIdAndKeepsThePriorDecisionOnConflict() {
+        // CGLT-876 D-11: Send on an already-decided REVIEW loan must not reuse requestId (stub conflict → stuck SENT).
+        // Only IC_REVIEW_REQUIRED may be sent again after DECIDED.
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"decisionId\":\"dec_prior\",\"recommendation\":\"IC_REVIEW_REQUIRED\",\"recommendedAction\":\"review\","
+                + "\"score\":500}"));
+        final LoanDecisionData first = service.send(loanId);
+        assertEquals(CreditDecisionLoanData.DECIDED, first.getRequestStatus());
+        assertEquals("IC_REVIEW_REQUIRED", first.getDecision());
+        final String firstRequestId = first.getRequestId();
+        assertNotNull(firstRequestId);
+
+        // Conflicting reply for the same decisionId — with a fresh requestId the send still reaches the engine, but the
+        // prior DECIDED outcome must be restored (not left as SENT / "waiting for a decision").
+        engine.script.add(reply("{\"decisionId\":\"dec_prior\",\"recommendation\":\"INELIGIBLE\",\"recommendedAction\":\"reject\","
+                + "\"score\":300}"));
+        final LoanDecisionData conflicted = service.send(loanId);
+        final String conflictRequestJson = engine.bodies.get(engine.bodies.size() - 1);
+        assertFalse(conflictRequestJson.contains("\"requestId\":\"" + firstRequestId + "\""),
+                "DECIDED resend must mint a new requestId: " + conflictRequestJson);
+        assertEquals(CreditDecisionLoanData.DECIDED, conflicted.getRequestStatus(), "must not stay SENT after conflict");
+        assertEquals("IC_REVIEW_REQUIRED", conflicted.getDecision(), "first reply still stands");
+        assertEquals(firstRequestId, conflicted.getRequestId(), "restored prior decision keeps its requestId");
+        assertTrue(conflicted.getErrorMessage().contains("different reply"), conflicted.getErrorMessage());
+        assertNotEquals(CreditDecisionLoanData.SENT, conflicted.getRequestStatus());
+
+        // A non-conflicting resend with a new decisionId replaces the outcome cleanly.
+        engine.script.add(reply("{\"decisionId\":\"dec_new\",\"recommendation\":\"IC_REVIEW_REQUIRED\",\"recommendedAction\":\"review\","
+                + "\"score\":510}"));
+        final LoanDecisionData replaced = service.send(loanId);
+        assertNotEquals(firstRequestId, replaced.getRequestId());
+        assertEquals(CreditDecisionLoanData.DECIDED, replaced.getRequestStatus());
+        assertEquals("IC_REVIEW_REQUIRED", replaced.getDecision());
+        assertNull(replaced.getErrorMessage());
     }
 
     // ---------------------------------------------------------------- send
