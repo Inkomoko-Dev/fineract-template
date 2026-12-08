@@ -268,7 +268,10 @@ import org.springframework.core.env.Environment;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.orm.jpa.JpaSystemException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 @Slf4j
@@ -337,6 +340,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
     private final ResidualLoanAdjustmentAuditRepository residualLoanAdjustmentAuditRepository;
     private final ClientAddressLocationValidator clientAddressLocationValidator;
     private final ExcessRefundDirectCbrGuard excessRefundDirectCbrGuard;
+    private final PlatformTransactionManager transactionManager;
 
     @Autowired
     private ActiveMqNotificationDomainServiceImpl activeMqNotificationDomainService;
@@ -3557,27 +3561,43 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         this.holidayRepository.save(holidays);
     }
 
-    @Transactional
     @CronTarget(jobName = JobName.PROCESS_RESIDUAL_LOAN_CLOSURES)
-    public void processResidualLoanClosures() {
+    public void processResidualLoanClosures() throws JobExecutionException {
         final LocalDate transactionDate = DateUtils.getBusinessLocalDate();
-        for (final Long loanId : this.loanRepository.findResidualClosureCandidateIds()) {
-            final Loan loan = this.loanAssembler.assembleFrom(loanId);
-            final List<Long> existingTransactionIds = new ArrayList<>(loan.findExistingTransactionIds());
-            final List<Long> existingReversedTransactionIds = new ArrayList<>(loan.findExistingReversedTransactionIds());
-            final BigDecimal signedResidualBefore = loan.getSignedResidualBalance();
-            final LoanTransaction adjustment = loan.applyResidualBalanceAdjustment(transactionDate);
-            if (adjustment == null) {
-                continue;
-            }
+        final TransactionTemplate perLoanTx = new TransactionTemplate(this.transactionManager);
+        perLoanTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        final List<Throwable> errors = new ArrayList<>();
 
-            this.loanTransactionRepository.saveAndFlush(adjustment);
-            saveLoanWithDataIntegrityViolationChecks(loan);
-            this.residualLoanAdjustmentAuditRepository.save(ResidualLoanAdjustmentAudit.automatic(loan, adjustment, signedResidualBefore,
-                    loan.getLoanProduct().getResidualClosureThreshold(), DateUtils.getOffsetDateTimeOfTenant()));
-            postJournalEntries(loan, existingTransactionIds, existingReversedTransactionIds);
-            this.loanAccountDomainService.recalculateAccruals(loan);
+        for (final Long loanId : this.loanRepository.findResidualClosureCandidateIds()) {
+            try {
+                perLoanTx.executeWithoutResult(status -> processOneResidualLoanClosure(loanId, transactionDate));
+            } catch (final RuntimeException ex) {
+                LOG.error("Residual loan closure failed for loanId={}", loanId, ex);
+                errors.add(ex);
+            }
         }
+
+        if (!errors.isEmpty()) {
+            throw new JobExecutionException(errors);
+        }
+    }
+
+    private void processOneResidualLoanClosure(final Long loanId, final LocalDate transactionDate) {
+        final Loan loan = this.loanAssembler.assembleFrom(loanId);
+        final List<Long> existingTransactionIds = new ArrayList<>(loan.findExistingTransactionIds());
+        final List<Long> existingReversedTransactionIds = new ArrayList<>(loan.findExistingReversedTransactionIds());
+        final BigDecimal signedResidualBefore = loan.getSignedResidualBalance();
+        final LoanTransaction adjustment = loan.applyResidualBalanceAdjustment(transactionDate);
+        if (adjustment == null) {
+            return;
+        }
+
+        this.loanTransactionRepository.saveAndFlush(adjustment);
+        saveLoanWithDataIntegrityViolationChecks(loan);
+        this.residualLoanAdjustmentAuditRepository.save(ResidualLoanAdjustmentAudit.automatic(loan, adjustment, signedResidualBefore,
+                loan.getLoanProduct().getResidualClosureThreshold(), DateUtils.getOffsetDateTimeOfTenant()));
+        postJournalEntries(loan, existingTransactionIds, existingReversedTransactionIds);
+        this.loanAccountDomainService.recalculateAccruals(loan);
     }
 
     private void checkClientOrGroupActive(final Loan loan) {
