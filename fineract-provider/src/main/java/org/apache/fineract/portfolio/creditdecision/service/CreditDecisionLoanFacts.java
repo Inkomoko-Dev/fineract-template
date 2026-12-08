@@ -471,8 +471,8 @@ public class CreditDecisionLoanFacts {
         }
 
         /**
-         * Prefer the identifier marked active ({@link ClientIdentifierStatus#ACTIVE} on {@code m_client_identifier.active}),
-         * otherwise the newest row. Returns only type/number held on the row; never invents a verification status.
+         * The client's active identifier only ({@link ClientIdentifierStatus#ACTIVE} on {@code m_client_identifier.active}).
+         * Inactive rows are never used (CGLT-879 D-02). Returns null when the client has none active.
          */
         private Map<String, Object> identifier() {
             if (!identifierLoaded) {
@@ -481,8 +481,8 @@ public class CreditDecisionLoanFacts {
                 if (id != null) {
                     final List<Map<String, Object>> rows = jdbc.queryForList(
                             "SELECT ci.id, ci.document_key, cv.code_value AS document_type FROM m_client_identifier ci "
-                                    + "JOIN m_code_value cv ON cv.id = ci.document_type_id WHERE ci.client_id = ? "
-                                    + "ORDER BY CASE WHEN ci.active = ? THEN 0 ELSE 1 END, ci.id DESC LIMIT 1",
+                                    + "JOIN m_code_value cv ON cv.id = ci.document_type_id WHERE ci.client_id = ? AND ci.active = ? "
+                                    + "ORDER BY ci.id DESC LIMIT 1",
                             id, ClientIdentifierStatus.ACTIVE.getValue());
                     identifier = rows.isEmpty() ? null : rows.get(0);
                 }
@@ -490,16 +490,39 @@ public class CreditDecisionLoanFacts {
             return identifier;
         }
 
+        /**
+         * ID type / number from the active client identifier when one exists. Most real clients have no identifier row
+         * and keep the national ID on Client Other Info instead (CGLT-879 D-01); that number is used when there is no
+         * active identifier, with type "National ID".
+         */
         private Object identifierField(final String which) {
             final Map<String, Object> row = identifier();
-            if (row == null) {
+            if (row != null) {
+                if ("idType".equals(which)) {
+                    return row.get("document_type");
+                }
+                final Object key = row.get("document_key");
+                return key == null || key.toString().isBlank() ? null : key.toString();
+            }
+            final String nationalId = otherInfoNationalId();
+            if (nationalId == null) {
                 return null;
             }
-            if ("idType".equals(which)) {
-                return row.get("document_type");
+            return "idType".equals(which) ? "National ID" : nationalId;
+        }
+
+        /** National identification number from Client Other Info, or null when blank / absent. */
+        private String otherInfoNationalId() {
+            final Long id = clientId();
+            if (id == null) {
+                return null;
             }
-            final Object key = row.get("document_key");
-            return key == null || key.toString().isBlank() ? null : key.toString();
+            final List<String> rows = jdbc.queryForList(
+                    "SELECT national_identification_number FROM m_client_other_info WHERE client_id = ? "
+                            + "AND national_identification_number IS NOT NULL AND TRIM(national_identification_number) <> '' "
+                            + "ORDER BY id DESC LIMIT 1",
+                    String.class, id);
+            return rows.isEmpty() ? null : rows.get(0).trim();
         }
 
         /**

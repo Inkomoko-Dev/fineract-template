@@ -183,7 +183,8 @@ class CreditDecisionLoanServiceDbTest {
                 + "document_type_cv_id BIGINT NULL)");
         jdbc.execute("CREATE TABLE m_business_owners (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, ownership DECIMAL(5,2), "
                 + "image_id BIGINT NULL, is_active TINYINT(1) DEFAULT 1)");
-        jdbc.execute("CREATE TABLE m_client_other_info (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, strata_cv_id INT)");
+        jdbc.execute("CREATE TABLE m_client_other_info (id BIGINT AUTO_INCREMENT PRIMARY KEY, client_id BIGINT, strata_cv_id INT, "
+                + "national_identification_number VARCHAR(100) NULL)");
         jdbc.execute("CREATE TABLE m_loan_disbursement_detail (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, "
                 + "expected_disburse_date DATE NULL, disbursedon_date DATE NULL, principal DECIMAL(19,6) NULL)");
         jdbc.execute("CREATE TABLE m_loan_transaction (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT, transaction_type_enum INT, "
@@ -1962,6 +1963,41 @@ class CreditDecisionLoanServiceDbTest {
         @SuppressWarnings("unchecked")
         final Map<String, Object> ownerPhoto = (Map<String, Object>) values.get("ownerPhoto");
         assertEquals("owners/owner.jpg", ownerPhoto.get("location"));
+    }
+
+
+    @Test
+    void anInactiveIdentifierIsNotSentAndOtherInfoNationalIdIsUsedWhenThereIsNoActiveOne() {
+        // CGLT-879 D-02: inactive identifiers are never current. D-01: real clients keep the national ID on Other Info.
+        jdbc.update("INSERT INTO m_code_value (code_value) VALUES ('Drivers Licence')");
+        final long licence = jdbc.queryForObject("SELECT id FROM m_code_value WHERE code_value = 'Drivers Licence'", Long.class);
+        final long loanId = applicant("A-INACTIVE-ID");
+        final Long clientId = jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, loanId);
+        final int inactive = ClientIdentifierStatus.INACTIVE.getValue();
+        jdbc.update("INSERT INTO m_client_identifier (client_id, document_type_id, document_key, status, active) VALUES (?, ?, 'DL-999', ?, ?)",
+                clientId, licence, inactive, inactive);
+        jdbc.update("INSERT INTO m_client_other_info (client_id, national_identification_number) VALUES (?, '11998877665544')", clientId);
+
+        final Map<String, Object> values = facts.resolve(loanId, List.of("idType", "idNo", "idFront", "idBack"), TODAY);
+        assertEquals("National ID", values.get("idType"));
+        assertEquals("11998877665544", values.get("idNo"));
+        assertFalse(values.containsKey("idFront"), "photos stay on the active identifier; Other Info has none");
+        assertFalse(values.containsKey("idBack"));
+    }
+
+    @Test
+    void onlyAnInactiveIdentifierWithNoOtherInfoLeavesIdFieldsOut() {
+        jdbc.update("INSERT INTO m_code_value (code_value) VALUES ('Passport')");
+        final long passport = jdbc.queryForObject("SELECT id FROM m_code_value WHERE code_value = 'Passport'", Long.class);
+        final long loanId = applicant("A-ONLY-INACTIVE");
+        final Long clientId = jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, loanId);
+        final int inactive = ClientIdentifierStatus.INACTIVE.getValue();
+        jdbc.update("INSERT INTO m_client_identifier (client_id, document_type_id, document_key, status, active) VALUES (?, ?, 'P-1', ?, NULL)",
+                clientId, passport, inactive);
+
+        final Map<String, Object> values = facts.resolve(loanId, List.of("idType", "idNo"), TODAY);
+        assertFalse(values.containsKey("idType"));
+        assertFalse(values.containsKey("idNo"));
     }
 
     @Test
