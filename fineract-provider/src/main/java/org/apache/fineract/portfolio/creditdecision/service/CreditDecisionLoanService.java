@@ -435,10 +435,10 @@ public class CreditDecisionLoanService {
                 }
             } catch (final IOException e) {
                 final String detail = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                // CGLT-877 D-09: a plain http address is a configuration error, not a temporary outage — do not retry it.
-                if (detail.toLowerCase(Locale.ROOT).contains("must start with https")) {
+                // Invalid scheme (not http/https) is a configuration error, not a temporary outage — do not retry it.
+                if (detail.toLowerCase(Locale.ROOT).contains("must start with http")) {
                     breaker.success();
-                    failure = "The decision engine address must use https://. Update the connection settings; this request will not be sent again automatically.";
+                    failure = "The decision engine address must start with http:// or https://. Update the connection settings; this request will not be sent again automatically.";
                     break;
                 }
                 breaker.failure();

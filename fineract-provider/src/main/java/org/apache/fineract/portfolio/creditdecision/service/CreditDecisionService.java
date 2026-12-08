@@ -557,9 +557,9 @@ public class CreditDecisionService {
             problems.put("retries", "Retries must be between 0 and 10");
         }
         final String url = request.getEndpointUrl() == null ? "" : request.getEndpointUrl().trim();
-        // CGLT-877 TC-20: credentials and scoring data in transit require TLS — plain HTTP is refused.
-        if (!url.isEmpty() && !url.matches("^https://\\S+$")) {
-            problems.put("endpointUrl", "Enter a secure web address starting with https://");
+        // Temporarily allow http:// as well as https:// so test/QA engines without TLS can be configured.
+        if (!url.isEmpty() && !url.matches("^https?://\\S+$")) {
+            problems.put("endpointUrl", "Enter a web address starting with http:// or https://");
         }
         if (request.isEnabled() && url.isEmpty()) {
             problems.put("endpointUrl", "Set the endpoint before switching sending on");

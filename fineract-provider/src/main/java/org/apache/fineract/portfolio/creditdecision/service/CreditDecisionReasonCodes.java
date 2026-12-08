@@ -98,7 +98,7 @@ public final class CreditDecisionReasonCodes {
         if (text.contains("does not match the office") || text.contains("entity currency") || text.contains("entityid")) {
             return ENTITY_MISMATCH;
         }
-        if (text.contains("must start with https") || text.contains("must use https")) {
+        if (text.contains("must start with http") || text.contains("must use https")) {
             return CONFIG_HTTPS;
         }
         if (text.contains("missing") || text.contains("held") || text.contains("verify") || text.contains("not sent")) {

@@ -19,6 +19,7 @@
 package org.apache.fineract.portfolio.creditdecision.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.sun.net.httpserver.HttpServer;
@@ -109,9 +110,13 @@ class HttpCreditDecisionEngineTransportTest {
     }
 
     @Test
-    void plainHttpToARemoteEngineIsRefused() {
-        // CGLT-877 TC-20: only https:// (or loopback http for tests) is allowed.
+    void nonHttpSchemesRemainRefusedWhileHttpIsAllowed() {
         final HttpCreditDecisionEngineTransport transport = new HttpCreditDecisionEngineTransport();
-        assertThrows(IOException.class, () -> transport.post("http://engine.example/decide", "{}", 5, null));
+        assertThrows(IOException.class, () -> transport.post("ftp://engine.example/decide", "{}", 5, null));
+        // http:// is allowed again for test/QA engines without TLS; only the scheme is checked here.
+        final IOException unreachable = assertThrows(IOException.class,
+                () -> transport.post("http://127.0.0.1:1/decide", "{}", 1, null));
+        assertFalse(unreachable.getMessage() != null && unreachable.getMessage().contains("must start with"),
+                unreachable.getMessage());
     }
 }
