@@ -275,8 +275,9 @@ class AgingDetailReportSqlTest {
         jdbc.update("UPDATE m_loan_repayment_schedule SET fee_charges_amount = 50 WHERE id = 271");
         payment(27, REPAYMENT, "2026-01-31", 1000, 100, 271);
         final long chargePayment = transaction(27, CHARGE_PAYMENT, "2026-02-10", 50, 0, 0, false, null, null);
-        jdbc.update("INSERT INTO m_loan_transaction_repayment_schedule_mapping (loan_transaction_id, loan_repayment_schedule_id,"
-                + " principal_portion_derived, interest_portion_derived, fee_charges_portion_derived) VALUES (?, 271, 0, 0, 50)",
+        jdbc.update(
+                "INSERT INTO m_loan_transaction_repayment_schedule_mapping (loan_transaction_id, loan_repayment_schedule_id,"
+                        + " principal_portion_derived, interest_portion_derived, fee_charges_portion_derived) VALUES (?, 271, 0, 0, 50)",
                 chargePayment);
 
         loan(28, 300, ORIGINAL_SCHEDULE_PRODUCT);
@@ -291,6 +292,13 @@ class AgingDetailReportSqlTest {
         for (final String due : new String[] { "2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30" }) {
             history(28, 2, "2026-04-10", due, 1000, 100);
         }
+
+        loan(40, 300);
+        schedule(40, "2025-10-31");
+
+        loan(41, 300);
+        jdbc.update("UPDATE m_loan SET disbursedon_date = '2023-12-31' WHERE id = 41");
+        schedule(41, "2024-01-31");
 
         loadChangelogSql(BACKFILL_CHANGELOG, "sql").forEach(jdbc::execute);
 
@@ -500,6 +508,42 @@ class AgingDetailReportSqlTest {
         watch.values().forEach(row -> assertEquals("Watch", row.get("PAR Category")));
         final Map<String, Map<String, Object>> doubtful = run(AS_AT, 4);
         assertEquals(List.of("L12"), List.copyOf(doubtful.keySet()));
+    }
+
+    @Test
+    @DisplayName("AC2/AC5: each band edge maps to exactly one PAR Category, and the filter agrees with the column")
+    void bandEdgesMapToOneCategoryAndTheFilterAgrees() {
+        final LocalDate overdueSince = LocalDate.parse("2025-10-31");
+        final Map<Integer, String> expected = new LinkedHashMap<>();
+        expected.put(30, "Normal");
+        expected.put(31, "Watch");
+        expected.put(90, "Watch");
+        expected.put(91, "Substandard");
+        expected.put(180, "Substandard");
+        expected.put(181, "Doubtful");
+        expected.put(365, "Doubtful");
+        expected.put(366, "Loss");
+        final List<String> categories = List.of("Normal", "Watch", "Substandard", "Doubtful", "Loss");
+        expected.forEach((dpd, category) -> {
+            final String asAt = overdueSince.plusDays(dpd).toString();
+            final Map<String, Object> row = run(asAt, -1).get("L40");
+            assertNotNull(row, "L40 missing at " + asAt);
+            assertEquals(dpd.longValue(), ((Number) row.get("Days in Arrears")).longValue());
+            assertEquals(category, row.get("PAR Category"), "DPD " + dpd);
+            for (int id = 1; id <= categories.size(); id++) {
+                assertEquals(categories.get(id - 1).equals(category), run(asAt, id).containsKey("L40"), "DPD " + dpd + " filter " + id);
+            }
+        });
+    }
+
+    @Test
+    @DisplayName("AC1: days past due count 29 February and stay right at period ends")
+    void daysInArrearsCountLeapDaysAndPeriodEnds() {
+        assertEquals(30L, ((Number) run("2024-03-01", -1).get("L41").get("Days in Arrears")).longValue());
+        assertEquals("Normal", run("2024-03-01", -1).get("L41").get("PAR Category"));
+        assertEquals("Watch", run("2024-03-02", -1).get("L41").get("PAR Category"));
+        assertEquals(335L, ((Number) run("2024-12-31", -1).get("L41").get("Days in Arrears")).longValue());
+        assertEquals(61L, ((Number) run("2025-12-31", -1).get("L40").get("Days in Arrears")).longValue());
     }
 
     @Test
