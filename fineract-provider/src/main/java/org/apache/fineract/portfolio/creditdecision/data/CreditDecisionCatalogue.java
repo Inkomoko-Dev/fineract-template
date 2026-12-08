@@ -79,8 +79,12 @@ public final class CreditDecisionCatalogue {
                 item("bizMonths", "monthsInBusiness", "Months in business", "Since the business was started", MISSING_NULL)));
         // CGLT-879: identity (KYC) and business (KYB) evidence for the Applicant section of data sent
         groups.add(group("Applicant KYC", "CBS client identity",
-                item("idType", "idType", "Client identification type", "Document type on the client's active identifier", MISSING_NULL),
-                item("idNo", "idNumber", "Client identification number", "Document number on the client's active identifier", MISSING_NULL),
+                item("idType", "idType", "Client identification type",
+                        "Document type on the client's active identifier; National ID when only Client Other Info holds the number",
+                        MISSING_NULL),
+                item("idNo", "idNumber", "Client identification number",
+                        "Document number on the client's active identifier; otherwise the national ID on Client Other Info",
+                        MISSING_NULL),
                 item("idFront", "idFrontPhoto", "ID front photo", "Evidence reference for the front of the identity document",
                         MISSING_OMIT),
                 item("idBack", "idBackPhoto", "ID back photo", "Evidence reference for the back of the identity document", MISSING_OMIT),
