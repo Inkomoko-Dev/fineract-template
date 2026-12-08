@@ -50,6 +50,7 @@ import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.LogF
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.ModeRequest;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.NewDraftRequest;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionData.SaveDraftRequest;
+import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.FlagRequest;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionPolicy;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionLoanData.VerifyRequest;
@@ -277,7 +278,7 @@ public class CreditDecisionApiResource {
     @Operation(summary = "Whether a loan application needs an automated credit decision, its verification and the engine outcome")
     public String loanDecision(@PathParam("loanId") final Long loanId) {
         context.authenticatedUser().validateHasReadPermission(LOAN_RESOURCE);
-        return toApiJsonSerializer.serialize(loanService.read(loanId));
+        return loanDecisionJson(loanService.read(loanId));
     }
 
     @GET
@@ -323,9 +324,10 @@ public class CreditDecisionApiResource {
     @Path("exceptions")
     @Produces({ MediaType.APPLICATION_JSON })
     @Operation(summary = "Applications whose scoring failed, is held for missing details, or got stuck, oldest first")
-    public String exceptions() {
+    public String exceptions(@QueryParam("search") final String search, @QueryParam("kind") final String kind,
+            @QueryParam("reason") final String reason, @QueryParam("productId") final Long productId) {
         context.authenticatedUser().validateHasReadPermission(LOAN_RESOURCE);
-        return toApiJsonSerializer.serialize(loanService.exceptions());
+        return toApiJsonSerializer.serialize(loanService.exceptions(search, kind, reason, productId));
     }
 
     @POST
@@ -404,7 +406,7 @@ public class CreditDecisionApiResource {
     public String flagLoan(@PathParam("loanId") final Long loanId, final String body) {
         context.authenticatedUser().validateHasPermissionTo("UPDATE_CREDITDECISIONLOAN");
         loanService.assertAccess(loanId);
-        return toApiJsonSerializer.serialize(loanService.setRequired(loanId, parse(body, FlagRequest.class).isRequired()));
+        return loanDecisionJson(loanService.setRequired(loanId, parse(body, FlagRequest.class).isRequired()));
     }
 
     @POST
@@ -419,13 +421,13 @@ public class CreditDecisionApiResource {
         switch (command) {
             case "verify":
                 context.authenticatedUser().validateHasPermissionTo("VERIFY_CREDITDECISIONLOAN");
-                return toApiJsonSerializer.serialize(loanService.verify(loanId, parse(body, VerifyRequest.class).getNote()));
+                return loanDecisionJson(loanService.verify(loanId, parse(body, VerifyRequest.class).getNote()));
             case "unverify":
                 context.authenticatedUser().validateHasPermissionTo("VERIFY_CREDITDECISIONLOAN");
-                return toApiJsonSerializer.serialize(loanService.unverify(loanId));
+                return loanDecisionJson(loanService.unverify(loanId));
             case "send":
                 context.authenticatedUser().validateHasPermissionTo("SEND_CREDITDECISIONLOAN");
-                return toApiJsonSerializer.serialize(loanService.send(loanId));
+                return loanDecisionJson(loanService.send(loanId));
             default:
                 throw new UnrecognizedQueryParamException("command", command, "verify", "unverify", "send");
         }
@@ -547,6 +549,20 @@ public class CreditDecisionApiResource {
 
     /** The raw request and reply sent to and received from the engine. Granted to the super user only, by default. */
     static final String PAYLOAD_PERMISSION = "READ_CREDITDECISIONPAYLOAD";
+
+    /** The loan's decision as JSON. The raw request and reply go only to users with payload access (CGLT-884 D-02). */
+    private String loanDecisionJson(final CreditDecisionLoanData.LoanDecisionData data) {
+        final boolean payloads = context.authenticatedUser().hasAnyPermission(PAYLOAD_PERMISSION);
+        return toApiJsonSerializer.serialize(withPayloads(data, payloads));
+    }
+
+    static CreditDecisionLoanData.LoanDecisionData withPayloads(final CreditDecisionLoanData.LoanDecisionData data,
+            final boolean payloads) {
+        if (payloads || data == null) {
+            return data;
+        }
+        return data.toBuilder().requestJson(null).replyJson(null).build();
+    }
     private static final java.util.List<String> READ_PERMISSIONS = java.util.List.of("READ_CREDITDECISION", "CREATE_CREDITDECISION",
             "APPROVE_CREDITDECISION", "ACTIVATE_CREDITDECISION_CHECKER", "ALL_FUNCTIONS_READ");
     private static final java.util.List<String> APPROVE_PERMISSIONS = java.util.List.of("APPROVE_CREDITDECISION",

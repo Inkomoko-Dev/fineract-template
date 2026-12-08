@@ -22,6 +22,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.security.SecureRandom;
+import java.sql.SQLException;
 import java.time.ZonedDateTime;
 import java.util.Optional;
 import lombok.RequiredArgsConstructor;
@@ -49,12 +50,14 @@ import org.apache.fineract.portfolio.group.domain.Group;
 import org.apache.fineract.portfolio.group.domain.GroupRepositoryWrapper;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanRepositoryWrapper;
+import org.apache.fineract.portfolio.loanaccount.rescheduleloan.RescheduleLoansApiConstants;
 import org.apache.fineract.portfolio.note.domain.Note;
 import org.apache.fineract.portfolio.note.domain.NoteRepository;
 import org.apache.fineract.portfolio.savings.domain.SavingsAccount;
 import org.apache.fineract.portfolio.savings.domain.SavingsAccountRepositoryWrapper;
 import org.apache.fineract.useradministration.domain.AppUser;
 import org.springframework.dao.CannotAcquireLockException;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -65,6 +68,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class PortfolioCommandSourceWritePlatformServiceImpl implements PortfolioCommandSourceWritePlatformService {
 
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final int MARIADB_RECORD_CHANGED = 1020;
 
     private final PlatformSecurityContext context;
     private final CommandSourceRepository commandSourceRepository;
@@ -117,7 +121,7 @@ public class PortfolioCommandSourceWritePlatformServiceImpl implements Portfolio
                 wrapper.getOrganisationCreditBureauId());
         while (numberOfRetries <= maxNumberOfRetries) {
             try {
-                result = this.processAndLogCommandService.processAndLogCommand(wrapper, command, isApprovedByChecker);
+                result = processCommand(wrapper, command, isApprovedByChecker);
                 numberOfRetries = maxNumberOfRetries + 1;
             } catch (CannotAcquireLockException | ObjectOptimisticLockingFailureException exception) {
                 log.info("The following command {} has been retried  {} time(s)", command.json(), numberOfRetries);
@@ -146,6 +150,20 @@ public class PortfolioCommandSourceWritePlatformServiceImpl implements Portfolio
         }
 
         return result;
+    }
+
+    private CommandProcessingResult processCommand(final CommandWrapper wrapper, final JsonCommand command,
+            final boolean isApprovedByChecker) {
+        try {
+            return this.processAndLogCommandService.processAndLogCommand(wrapper, command, isApprovedByChecker);
+        } catch (final PessimisticLockingFailureException exception) {
+            if (RescheduleLoansApiConstants.ENTITY_NAME.equals(wrapper.entityName()) && !wrapper.isBulkRescheduleResource()
+                    && exception.getMostSpecificCause() instanceof SQLException sqlException
+                    && sqlException.getErrorCode() == MARIADB_RECORD_CHANGED) {
+                return this.processAndLogCommandService.processAndLogCommand(wrapper, command, isApprovedByChecker);
+            }
+            throw exception;
+        }
     }
 
     private boolean isMakerCheckerEnabled(CommandWrapper wrapper) {
@@ -194,8 +212,7 @@ public class PortfolioCommandSourceWritePlatformServiceImpl implements Portfolio
         final boolean makerCheckerApproval = true;
         // Notify only after the command succeeds. Approving before processAndLogCommand told the maker
         // "approved" when activation was refused (e.g. maker approving their own CGLT-846 policy task) — WP1-TC-38.
-        final CommandProcessingResult result = this.processAndLogCommandService.processAndLogCommand(wrapper, command,
-                makerCheckerApproval);
+        final CommandProcessingResult result = processCommand(wrapper, command, makerCheckerApproval);
         this.notificationService.notifyMaker(commandSourceInput, CommandProcessingResultType.PROCESSED, noteText);
         return result;
     }

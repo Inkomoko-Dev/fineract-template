@@ -24,7 +24,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicReference;
 import lombok.Builder;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -38,7 +37,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 /**
  * Emergency kill switch (CGLT-849 FR-03). GLOBAL / COUNTRY (currency) / PRODUCT. When killed, auto-approval is suppressed
- * and the application enters manual IC Level 1. Cache is cleared immediately on change.
+ * and the application enters manual IC Level 1. The switches are read from the database on every evaluation, so a change is
+ * enforced by every server at once (CGLT-849 D-02); there is deliberately no per-server cache.
  */
 @Service
 @RequiredArgsConstructor
@@ -53,8 +53,6 @@ public class CreditDecisionKillSwitch {
     private final JdbcTemplate jdbc;
     private final PlatformSecurityContext context;
     private final CreditDecisionService profiles;
-    /** Snapshot for hot-path evaluate(); null means reload from DB. */
-    private final AtomicReference<List<SwitchData>> cache = new AtomicReference<>();
 
     @Getter
     @Builder
@@ -133,10 +131,10 @@ public class CreditDecisionKillSwitch {
                 .orElseThrow(() -> new IllegalStateException("Kill switch row missing after upsert"));
     }
 
-    /** First matching enabled switch by precedence GLOBAL > COUNTRY > PRODUCT. Uses in-process cache. */
+    /** First matching enabled switch by precedence GLOBAL > COUNTRY > PRODUCT. Always read from the database. */
     @Transactional(readOnly = true)
     public KillHit evaluate(final String currency, final Long productId) {
-        final List<SwitchData> enabled = snapshot().stream().filter(SwitchData::isEnabled).toList();
+        final List<SwitchData> enabled = loadFromDb().stream().filter(SwitchData::isEnabled).toList();
         for (final SwitchData s : enabled) {
             if (SCOPE_GLOBAL.equals(s.getScope())) {
                 return hit(s);
@@ -162,17 +160,7 @@ public class CreditDecisionKillSwitch {
     }
 
     void invalidateCaches() {
-        cache.set(null);
         profiles.invalidateActiveProfileCache();
-    }
-
-    private List<SwitchData> snapshot() {
-        List<SwitchData> snap = cache.get();
-        if (snap == null) {
-            snap = loadFromDb();
-            cache.set(snap);
-        }
-        return snap;
     }
 
     private List<SwitchData> loadFromDb() {

@@ -184,6 +184,7 @@
     <include file="parts/CGLT-849_kill_switch.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-849_exception_override.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-849_log_next_step_widen.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-849_log_actor.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-849_qa_permission_grants.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-825_posted_mfi_reporting.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-540_pmr_term_units.xml" relativeToChangelogFile="true"/>
@@ -191,4 +192,5 @@
     <include file="parts/CGLT-877_auto_start_outbox.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-884_assessment_snapshot.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-878_application_channel_field_name.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-882_loan_count_field_names.xml" relativeToChangelogFile="true"/>
 </databaseChangeLog>

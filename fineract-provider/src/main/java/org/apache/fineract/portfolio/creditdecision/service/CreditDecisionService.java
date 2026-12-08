@@ -287,6 +287,7 @@ public class CreditDecisionService {
     public ProfileData saveDraft(final Long profileId, final int versionNo, final SaveDraftRequest request) {
         final VersionRow version = version(profileId, versionNo);
         requireStatus(version, DRAFT, "Only a draft can be changed");
+        requireReturnedDraftOwner(profileId, version);
         // leaving the parameters out keeps them as they are, so the policy can be saved on its own
         final List<ParamData> params = request.getParams() == null ? paramsOf(version.id) : CreditDecisionRules.complete(request.getParams());
         CreditDecisionRules.throwIfAny(CreditDecisionRules.validateParams(request.getParams()));
@@ -333,6 +334,7 @@ public class CreditDecisionService {
     public ProfileData submit(final Long profileId, final int versionNo, final String reason) {
         final VersionRow version = version(profileId, versionNo);
         requireStatus(version, DRAFT, "Only a draft can be submitted for approval");
+        requireReturnedDraftOwner(profileId, version);
         final List<ParamData> params = paramsOf(version.id);
         final List<Long> productIds = productIdsOf(version.id);
         final Map<String, String> problems = new LinkedHashMap<>(CreditDecisionRules.submitProblems(params, productIds, reason));
@@ -625,13 +627,14 @@ public class CreditDecisionService {
         }
 
         final ConnectionData conn = connection();
+        final Actor actor = actor();
         return insert(
                 "INSERT INTO m_credit_decision_log (application_ref, loan_id, customer_ref, profile_id, profile_name, version_no, mode, "
                         + "provider, status, decision, score, reason_codes, reply_ms, next_step, request_json, reply_json, created_on, "
                         + "risk_tier, max_exposure, model_version, request_id, request_hash, reply_hash, decision_id, decision_scenario, "
                         + "tranche_number, recommended_action, failed_rules_json, passed_rules_json, not_applicable_rules_json, "
                         + "deferred_rules_json, failure_reasons_json, missing_fields_json, policy_version, decision_timestamp, "
-                        + "assessment_status, workflow_state, duplicate_conflict, decision_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        + "assessment_status, workflow_state, duplicate_conflict, decision_date, actor_id, actor_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 entry.getApplicationRef().trim(), entry.getLoanId(), entry.getCustomerRef(), entry.getProfileId(), entry.getProfileName(),
                 entry.getVersionNo(), entry.getMode(),
                 entry.getProvider() == null || entry.getProvider().isBlank() ? conn.getProvider() : entry.getProvider(), status,
@@ -641,7 +644,26 @@ public class CreditDecisionService {
                 entry.getDecisionScenario(), entry.getTrancheNumber(), entry.getRecommendedAction(), entry.getFailedRulesJson(),
                 entry.getPassedRulesJson(), entry.getNotApplicableRulesJson(), entry.getDeferredRulesJson(), entry.getFailureReasonsJson(),
                 entry.getMissingFieldsJson(), entry.getPolicyVersion(), entry.getDecisionTimestamp(), entry.getAssessmentStatus(),
-                workflowState, duplicateConflict, sqlDate(entry.getDecisionDate()));
+                workflowState, duplicateConflict, sqlDate(entry.getDecisionDate()), actor.getId(), actor.getName());
+    }
+
+    /**
+     * Who an audit entry is attributed to: the signed-in user, or the system when nobody is signed in (the retry job).
+     * Never taken from the entry itself, so a caller cannot write someone else's name into the audit trail.
+     */
+    private Actor actor() {
+        final org.apache.fineract.useradministration.domain.AppUser user = context.getAuthenticatedUserIfPresent();
+        if (user == null) {
+            return new Actor(null, "system");
+        }
+        return new Actor(user.getId(), user.getUsername());
+    }
+
+    @lombok.Value
+    private static class Actor {
+
+        Long id;
+        String name;
     }
 
     /** The engine's decision date as a date, or null when it is missing or not a yyyy-MM-dd day. */
@@ -848,6 +870,26 @@ public class CreditDecisionService {
             throw new CreditDecisionProfileNotFoundException(profileId);
         }
         return rows.get(0);
+    }
+
+    /**
+     * A version an approver sent back is changed and sent again by the person who prepared it, not by the approver.
+     * Otherwise the approver who returned it would resubmit it and then, as one of its submitters, could no longer
+     * approve it. A draft that has not been returned (decided_by empty) is not restricted here.
+     */
+    private void requireReturnedDraftOwner(final Long profileId, final VersionRow version) {
+        final List<String> returnedBy = jdbcTemplate.queryForList("SELECT decided_by FROM m_credit_decision_profile_version WHERE id = ?",
+                String.class, version.id);
+        final String by = returnedBy.isEmpty() ? null : returnedBy.get(0);
+        if (by == null || by.isBlank()) {
+            return;
+        }
+        final String user = username();
+        if (version.preparedBy == null || !version.preparedBy.equalsIgnoreCase(user)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.returned.draft.owner",
+                    "This version was returned by " + by + ". Only " + version.preparedBy
+                            + ", who prepared it, can change it and send it again.");
+        }
     }
 
     private static void requireStatus(final VersionRow version, final String expected, final String message) {

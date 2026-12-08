@@ -44,6 +44,7 @@ import org.apache.fineract.portfolio.common.domain.PeriodFrequencyType;
 import org.apache.fineract.portfolio.loanaccount.data.DisbursementData;
 import org.apache.fineract.portfolio.loanaccount.data.HolidayDetailDTO;
 import org.apache.fineract.portfolio.loanaccount.data.LoanTermVariationsData;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanTermVariationType;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanCharge;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanInterestRecalcualtionAdditionalDetails;
@@ -183,7 +184,8 @@ public abstract class AbstractLoanScheduleGenerator implements LoanScheduleGener
 
             applyLoanVariationsForPartialScheduleGenerate(loanApplicationTerms, scheduleParams, interestRates,
                     interestRatesForInstallments);
-            if (!firstRepaymentdate.isAfter(scheduleParams.getActualRepaymentDate())) {
+            // The original first due date can be later than an already retained installment.
+            if (scheduleParams.getPeriodNumber() > 1 || !firstRepaymentdate.isAfter(scheduleParams.getActualRepaymentDate())) {
                 isFirstRepayment = false;
             }
         }
@@ -1104,9 +1106,10 @@ public abstract class AbstractLoanScheduleGenerator implements LoanScheduleGener
         ArrayList<LoanTermVariationsData> variationsData = null;
 
         // due date changes should be applied only for that dueDate
-        if (loanApplicationTerms.getLoanTermVariations().hasDueDateVariation(scheduledDueDate)) {
+        while (loanApplicationTerms.getLoanTermVariations().hasDueDateVariation(scheduledDueDate)) {
             LoanTermVariationsData loanTermVariationsData = loanApplicationTerms.getLoanTermVariations().nextDueDateVariation();
-            if (loanTermVariationsData.getTermApplicableFrom().isEqual(modifiedScheduledDueDate)) {
+            if (!loanTermVariationsData.isProcessed()
+                    && loanTermVariationsData.getTermApplicableFrom().isEqual(modifiedScheduledDueDate)) {
                 modifiedScheduledDueDate = loanTermVariationsData.getDateValue();
                 if (!loanTermVariationsData.isSpecificToInstallment()) {
                     scheduleParams.setActualRepaymentDate(modifiedScheduledDueDate);
@@ -1215,61 +1218,14 @@ public abstract class AbstractLoanScheduleGenerator implements LoanScheduleGener
                     loanApplicationTerms.updateTotalInterestAccounted(scheduleParams.getTotalCumulativeInterest());
                     loanTermVariationsData.setProcessed(true);
                 break;
-                case REPAYMENT_FREQUENCY: {
-                    PeriodFrequencyType newFrequency = PeriodFrequencyType.fromInt(loanTermVariationsData.getDecimalValue().intValue());
-                    loanApplicationTerms.updateRepaymentPeriodFrequencyType(newFrequency);
-                    loanEndDate = this.scheduledDateGenerator.getLastRepaymentDate(loanApplicationTerms,
-                            loanApplicationTerms.getHolidayDetailDTO());
-                    loanApplicationTerms.updateLoanEndDate(loanEndDate);
-                    adjustInstallmentOrPrincipalAmount(loanApplicationTerms, scheduleParams.getTotalCumulativePrincipal(),
-                            scheduleParams.getPeriodNumber(), mc);
-                    if (!loanApplicationTerms.getInterestMethod().isDecliningBalnce()) {
-                        loanApplicationTerms.updateAccountedTillPeriod(scheduleParams.getPeriodNumber() - 1,
-                                scheduleParams.getTotalCumulativePrincipal(), scheduleParams.getTotalCumulativeInterest(), 0);
-                        
-                        final BigDecimal divisor = BigDecimal.valueOf(100.0);
-                        final long loanTermPeriodsInOneYear = loanApplicationTerms.calculatePeriodsInOneYear(this.paymentPeriodsInOneYearCalculator);
-                        final BigDecimal loanTermPeriodsInYearBigDecimal = BigDecimal.valueOf(loanTermPeriodsInOneYear);
-                        
-                        BigDecimal remainingPeriods;
-                        BigDecimal multiplier;
-                        if (loanApplicationTerms.getPreservedMaturity() != null) {
-                            remainingPeriods = loanApplicationTerms.calculatePreservedTermInterestPeriods(
-                                    scheduleParams.getPeriodStartDate(), mc);
-                            multiplier = BigDecimal.ONE;
-                        } else if (loanApplicationTerms.getInterestCalculationPeriodMethod().isDaily()) {
-                            final LocalDate remainingStartDate = scheduleParams.getPeriodStartDate();
-                            final int remainingDays = Math.toIntExact(ChronoUnit.DAYS.between(remainingStartDate, loanEndDate));
-                            remainingPeriods = BigDecimal.valueOf(remainingDays);
-                            multiplier = BigDecimal.ONE;
-                        } else {
-                            final int remainingPeriodsVal = loanApplicationTerms.getNumberOfRepayments() - (scheduleParams.getPeriodNumber() - 1);
-                            remainingPeriods = BigDecimal.valueOf(remainingPeriodsVal);
-                            multiplier = BigDecimal.valueOf(loanApplicationTerms.getRepaymentEvery());
-                        }
-                        
-                        final BigDecimal ratePerPeriod = loanApplicationTerms.getAnnualNominalInterestRate()
-                                .divide(loanTermPeriodsInYearBigDecimal, mc)
-                                .divide(divisor, mc)
-                                .multiply(multiplier);
-                        
-                        final Money remainingInterest = getPrincipalToBeScheduled(loanApplicationTerms)
-                                .multiplyRetainScale(ratePerPeriod, mc.getRoundingMode())
-                                .multiplyRetainScale(remainingPeriods, mc.getRoundingMode());
-                        
-                        totalInterestChargedForFullLoanTerm = scheduleParams.getTotalCumulativeInterest().plus(remainingInterest);
-                    } else {
-                        totalInterestChargedForFullLoanTerm = loanApplicationTerms
-                                .calculateTotalInterestCharged(this.paymentPeriodsInOneYearCalculator, mc);
-                    }
-                    loanApplicationTerms.updateTotalInterestDue(totalInterestChargedForFullLoanTerm);
-                    loanTermVariationsData.setProcessed(true);
-                    recalculateAmounts = true;
-                }
-                break;
+                case REPAYMENT_FREQUENCY:
                 case REPAYMENT_EVERY: {
-                    Integer newRepaymentEvery = loanTermVariationsData.getDecimalValue().intValue();
-                    loanApplicationTerms.updateRepaymentEvery(newRepaymentEvery);
+                    final int value = loanTermVariationsData.getDecimalValue().intValue();
+                    if (loanTermVariationsData.getTermVariationType() == LoanTermVariationType.REPAYMENT_FREQUENCY) {
+                        loanApplicationTerms.updateRepaymentPeriodFrequencyType(PeriodFrequencyType.fromInt(value));
+                    } else {
+                        loanApplicationTerms.updateRepaymentEvery(value);
+                    }
                     loanEndDate = this.scheduledDateGenerator.getLastRepaymentDate(loanApplicationTerms,
                             loanApplicationTerms.getHolidayDetailDTO());
                     loanApplicationTerms.updateLoanEndDate(loanEndDate);
@@ -1305,9 +1261,20 @@ public abstract class AbstractLoanScheduleGenerator implements LoanScheduleGener
                                 .divide(divisor, mc)
                                 .multiply(multiplier);
                         
-                        final Money remainingInterest = getPrincipalToBeScheduled(loanApplicationTerms)
-                                .multiplyRetainScale(ratePerPeriod, mc.getRoundingMode())
-                                .multiplyRetainScale(remainingPeriods, mc.getRoundingMode());
+                        final Money principal = getPrincipalToBeScheduled(loanApplicationTerms);
+                        final Money remainingInterest;
+                        if (loanApplicationTerms.getPreservedMaturity() == null
+                                && !loanApplicationTerms.getInterestCalculationPeriodMethod().isDaily()) {
+                            BigDecimal amount = principal.getAmount().multiply(loanApplicationTerms.getAnnualNominalInterestRate())
+                                    .multiply(multiplier).multiply(remainingPeriods)
+                                    .divide(loanTermPeriodsInYearBigDecimal.multiply(divisor), principal.getAmount().scale(),
+                                            mc.getRoundingMode());
+                            remainingInterest = Money.of(principal.getCurrency(), amount);
+                            loanApplicationTerms.useRecalculatedFlatInterestForCadence();
+                        } else {
+                            remainingInterest = principal.multiplyRetainScale(ratePerPeriod, mc.getRoundingMode())
+                                    .multiplyRetainScale(remainingPeriods, mc.getRoundingMode());
+                        }
                         
                         totalInterestChargedForFullLoanTerm = scheduleParams.getTotalCumulativeInterest().plus(remainingInterest);
                     } else {
@@ -2511,6 +2478,12 @@ public abstract class AbstractLoanScheduleGenerator implements LoanScheduleGener
                 // calculation of basic fields to start the schedule generation
                 // from the middle
                 periodStartDate = installment.getDueDate();
+                if (actualRepaymentDate.isBefore(periodStartDate) && exceptionDataList.stream().anyMatch(variation ->
+                        variation.getTermVariationType() == LoanTermVariationType.REPAYMENT_FREQUENCY
+                                && !variation.getTermApplicableFrom().isAfter(installment.getDueDate()))) {
+                    actualRepaymentDate = periodStartDate;
+                    lastInstallmentDate = periodStartDate;
+                }
                 installment.resetDerivedComponents();
                 newRepaymentScheduleInstallments.add(installment);
                 outstandingBalance = outstandingBalance.minus(installment.getPrincipal(currency));

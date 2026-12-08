@@ -253,6 +253,9 @@ public final class CreditDecisionData {
         private boolean duplicateConflict;
         /** The engine's decision date (yyyy-MM-dd, in its own offset), for the date filters. Null when it could not be read. */
         private String decisionDate;
+        /** Who caused the entry to be written: the user's id and username, or "system" for the retry job. Set by the service. */
+        private Long actorId;
+        private String actorName;
         /** Set by the service: true when this reply was already recorded with the same payload, so nothing is done again. Not stored. */
         private boolean replay;
     }

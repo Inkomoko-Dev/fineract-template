@@ -53,6 +53,19 @@ class CreditDecisionReasonCodesTest {
     }
 
     @Test
+    void aHeldApplicationMissingSeveralKindsOfDetailCarriesATagForEachKind() {
+        final java.util.List<String> tags = CreditDecisionReasonCodes.allForException(CreditDecisionLoanData.EXCEPTION_HELD,
+                "Missing details: Client identification number, Requested amount, ID front photo");
+        assertEquals(CreditDecisionReasonCodes.POLICY_HOLD, tags.get(0), "the primary tag stays first");
+        assertTrue(tags.contains(CreditDecisionReasonCodes.MISSING_KYC), tags.toString());
+        assertTrue(tags.contains("MISSING_APPLICATION"), tags.toString());
+        assertEquals(tags.size(), new java.util.HashSet<>(tags).size(), "no tag is repeated");
+
+        assertEquals(java.util.List.of(CreditDecisionReasonCodes.ENGINE_UNAVAILABLE), CreditDecisionReasonCodes
+                .allForException(CreditDecisionLoanData.EXCEPTION_FAILED, "The decision engine could not be reached"));
+    }
+
+    @Test
     void hashesAreStableAndMatch() {
         final String body = "{\"requestId\":\"req_abc\"}";
         final String hash = CreditDecisionHash.sha256(body);

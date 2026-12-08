@@ -1060,7 +1060,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
             final Integer destinationState = firstState != null ? firstState : LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue();
             loanDecisionObj.setNextLoanIcReviewDecisionState(destinationState);
             routingDecision = org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome.IC_REVIEW_REQUIRED;
-            if (forceIcLevelOne && reviewToFirstIc) {
+            if (forceIcLevelOne) {
                 routedTo = "Forced to IC Level 1 by kill switch or exception MANUAL_IC override; previous=" + previousState
                         + " destination=" + destinationState;
             } else if (reviewToFirstIc) {

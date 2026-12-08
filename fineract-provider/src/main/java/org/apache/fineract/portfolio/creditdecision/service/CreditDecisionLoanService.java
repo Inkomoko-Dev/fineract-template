@@ -153,7 +153,7 @@ public class CreditDecisionLoanService {
                 .verificationNote(row == null ? null : row.verificationNote)
                 .requestStatus(row == null ? CreditDecisionLoanData.NOT_SENT : row.requestStatus)
                 .requestedBy(row == null ? null : row.requestedBy).requestedOn(row == null ? null : row.requestedOn)
-                .decision(row == null ? null : row.decision).score(row == null ? null : row.score)
+                .decision(row == null ? null : row.decision).engineDecision(engineDecisionOf(row)).score(row == null ? null : row.score)
                 .riskTier(row == null ? null : row.riskTier).maxExposure(row == null ? null : row.maxExposure)
                 .modelVersion(row == null ? null : row.modelVersion).reasonCodes(row == null ? null : row.reasonCodes).replyMs(row == null ? null : row.replyMs)
                 .errorMessage(row == null ? null : row.errorMessage).requestId(row == null ? null : row.requestId)
@@ -184,6 +184,14 @@ public class CreditDecisionLoanService {
                 .attemptState(attemptState)
                 .priorCompleted(priorCompleted)
                 .build();
+    }
+
+    /** The engine's own recommendation from the stored reply (CGLT-884 D-01); the routed decision can be a hold for IC. */
+    private static String engineDecisionOf(final DecisionRow row) {
+        if (row == null || row.replyJson == null) {
+            return null;
+        }
+        return CreditDecisionEngineReply.parse(row.replyJson).getDecision();
     }
 
     /**
@@ -456,7 +464,10 @@ public class CreditDecisionLoanService {
             final CreditDecisionKillSwitch.KillHit kill = killSwitch.evaluate(loan.currencyCode, loan.productId);
             String killNote = null;
             boolean killForcedIc = false;
-            if (liveMode && kill.isKilled() && !CreditDecisionOutcome.INELIGIBLE.equals(decision)) {
+            // A NO-GO from the engine is never promoted to IC Level 1, even when its recommended action was missing or
+            // contradicted it and the application was therefore held (CGLT-849 D-11).
+            if (liveMode && kill.isKilled() && !CreditDecisionOutcome.INELIGIBLE.equals(decision)
+                    && !CreditDecisionOutcome.INELIGIBLE.equals(reply.getDecision())) {
                 killForcedIc = true;
                 killNote = "Kill switch " + kill.getScope() + "/" + kill.getScopeKey() + " forced manual IC Level 1"
                         + (CreditDecisionOutcome.AUTO_APPROVE.equals(decision) ? " instead of AUTO_APPROVE" : "")
@@ -864,11 +875,13 @@ public class CreditDecisionLoanService {
     @Transactional(readOnly = true)
     public boolean forcesIcLevelOne(final Long loanId) {
         final DecisionRow row = decision(loanId);
-        if (row == null || row.reasonCodes == null) {
+        if (row == null) {
             return false;
         }
-        return CreditDecisionReasonCodes.contains(row.reasonCodes, CreditDecisionReasonCodes.KILL_SWITCH)
-                || CreditDecisionReasonCodes.contains(row.reasonCodes, CreditDecisionReasonCodes.EXCEPTION_OVERRIDE_MANUAL_IC);
+        return (row.reasonCodes != null && (CreditDecisionReasonCodes.contains(row.reasonCodes, CreditDecisionReasonCodes.KILL_SWITCH)
+                || CreditDecisionReasonCodes.contains(row.reasonCodes, CreditDecisionReasonCodes.EXCEPTION_OVERRIDE_MANUAL_IC)))
+                || (row.required && CreditDecisionLoanData.DECIDED.equals(row.requestStatus)
+                        && CreditDecisionOutcome.AUTO_APPROVE.equals(row.decision) && live(loanId) && killSwitchOn(loanId));
     }
 
     /** True when this loan currently matches the exception-queue criteria (FAILED / HELD / STUCK / revalidation hold). */
@@ -948,6 +961,30 @@ public class CreditDecisionLoanService {
      */
     @Transactional(readOnly = true)
     public List<ExceptionData> exceptions() {
+        return exceptions(null, null, null, null);
+    }
+
+    /**
+     * The exception queue narrowed by what the user typed (application, customer or request reference, or customer
+     * name), the kind (FAILED, HELD or STUCK), the reason tag (any tag that applies) and the loan product. Blank
+     * filters are ignored.
+     */
+    @Transactional(readOnly = true)
+    public List<ExceptionData> exceptions(final String search, final String kind, final String reason, final Long productId) {
+        final String wantedKind = kind == null || kind.isBlank() ? null : kind.trim().toUpperCase(java.util.Locale.ROOT);
+        if (wantedKind != null && !java.util.Set
+                .of(CreditDecisionLoanData.EXCEPTION_FAILED, CreditDecisionLoanData.EXCEPTION_HELD, CreditDecisionLoanData.EXCEPTION_STUCK)
+                .contains(wantedKind)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.exception.filter.kind",
+                    "The kind must be FAILED, HELD or STUCK.");
+        }
+        final String wantedReason = reason == null || reason.isBlank() ? null : reason.trim().toUpperCase(java.util.Locale.ROOT);
+        final List<ExceptionData> all = queue(search == null || search.isBlank() ? null : search.trim(), productId);
+        return all.stream().filter(e -> wantedKind == null || wantedKind.equals(e.getKind()))
+                .filter(e -> wantedReason == null || e.getReasonCodes().contains(wantedReason)).collect(Collectors.toList());
+    }
+
+    private List<ExceptionData> queue(final String search, final Long productId) {
         final Timestamp now = now();
         final Timestamp stale = staleBefore(profiles.connection(), now);
         final OfficeAccessScope scope = context.officeAccessScope();
@@ -977,6 +1014,17 @@ public class CreditDecisionLoanService {
                 args.add(arg);
             }
         }
+        if (search != null) {
+            final String like = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%";
+            where.append("AND (l.account_no LIKE ? OR c.account_no LIKE ? OR c.display_name LIKE ? OR d.request_id LIKE ?) ");
+            for (int i = 0; i < 4; i++) {
+                args.add(like);
+            }
+        }
+        if (productId != null) {
+            where.append("AND l.product_id = ? ");
+            args.add(productId);
+        }
         sql.append(where).append("ORDER BY COALESCE(d.last_attempt_on, d.send_started_on) ASC, d.loan_id ASC LIMIT ")
                 .append(MAX_EXCEPTIONS);
         return jdbc.query(sql.toString(),
@@ -993,6 +1041,7 @@ public class CreditDecisionLoanService {
                             .message(message).failureCount(rs.getInt("failure_count")).lastAttemptOn(iso(rs.getTimestamp("last_attempt_on")))
                             .nextRetryOn(iso(rs.getTimestamp("next_retry_on"))).alertedOn(iso(rs.getTimestamp("alerted_on")))
                             .requestId(rs.getString("request_id")).reasonCode(CreditDecisionReasonCodes.forException(kind, message))
+                            .reasonCodes(CreditDecisionReasonCodes.allForException(kind, message))
                             .pendingOverrideId((Long) rs.getObject("override_id")).pendingOverrideAction(rs.getString("override_action"))
                             .pendingOverrideBy(rs.getString("override_by")).build();
                 },
@@ -1160,7 +1209,17 @@ public class CreditDecisionLoanService {
     public boolean routesToLastIcReview(final Long loanId) {
         final DecisionRow row = decision(loanId);
         return row != null && row.required && CreditDecisionLoanData.DECIDED.equals(row.requestStatus)
-                && CreditDecisionOutcome.AUTO_APPROVE.equals(row.decision) && live(loanId);
+                && CreditDecisionOutcome.AUTO_APPROVE.equals(row.decision) && live(loanId) && !killSwitchOn(loanId);
+    }
+
+    /**
+     * True when a kill switch that covers this loan (global, its currency or its product) is on right now. A GO that
+     * was decided before the switch was turned on is not trusted at Due Diligence: it enters IC Level 1 like any other
+     * application the switch covers (CGLT-849 D-01).
+     */
+    private boolean killSwitchOn(final Long loanId) {
+        final LoanRow loan = loan(loanId);
+        return killSwitch.evaluate(loan.currencyCode, loan.productId).isKilled();
     }
 
     /** The same hold, worded for the step that is being refused, for example "approved" or "moved to Due Diligence". */

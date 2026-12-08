@@ -45,7 +45,7 @@ public class CreditDecisionLogExcelExporter {
             "Decision Scenario", "Tranche Number", "Decision", "Recommended Action", "Assessment Status", "Workflow State",
             "Duplicate Conflict", "Policy Version", "Model Version", "Score", "Risk Tier", "Profile", "Profile Mode", "Decision Timestamp",
             "CBS Receipt Timestamp", "Failed Rules", "Passed Rules", "Not Applicable Rules", "Deferred Rules", "Failure Reasons",
-            "Missing Fields", "Reason Codes" };
+            "Missing Fields", "Reason Codes", "Actor ID", "Actor" };
 
     public byte[] export(final List<LogEntryData> entries) {
         try (XSSFWorkbook workbook = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
@@ -95,6 +95,10 @@ public class CreditDecisionLogExcelExporter {
                 set(row, c++, e.getFailureReasonsJson());
                 set(row, c++, e.getMissingFieldsJson());
                 set(row, c++, e.getReasonCodes());
+                set(row, c++, e.getActorId());
+                set(row, c++, e.getActorName());
+                set(row, c++, e.getActorId());
+                set(row, c++, e.getActorName());
             }
 
             workbook.write(out);

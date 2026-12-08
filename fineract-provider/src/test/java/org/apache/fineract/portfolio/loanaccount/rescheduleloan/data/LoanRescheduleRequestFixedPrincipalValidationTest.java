@@ -126,7 +126,7 @@ class LoanRescheduleRequestFixedPrincipalValidationTest {
         when(loan.status()).thenReturn(LoanStatus.ACTIVE);
         when(loan.getId()).thenReturn(422415L);
         when(loan.getDisbursementDate()).thenReturn(LocalDate.of(2025, 12, 1));
-        when(loanRescheduleRequestRepository.findByLoanIdAndStatusEnum(any(Long.class), any(Integer.class))).thenReturn(List.of());
+        when(loanRescheduleRequestRepository.findPendingForUpdate(any(Long.class), any(Integer.class))).thenReturn(List.of());
         LoanRepaymentScheduleInstallment installment = new LoanRepaymentScheduleInstallment(loan, 7, LocalDate.of(2026, 6, 1),
                 LocalDate.of(2026, 7, 1), new BigDecimal("70000"), new BigDecimal("5833.33"), BigDecimal.ZERO, BigDecimal.ZERO, false, new HashSet<>());
         installment.updateObligationMet(obligationsMet);

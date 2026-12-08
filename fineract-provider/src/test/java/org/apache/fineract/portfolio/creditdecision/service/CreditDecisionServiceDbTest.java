@@ -134,6 +134,7 @@ class CreditDecisionServiceDbTest {
         new Liquibase("CGLT-849_kill_switch.xml", parts, database).update("");
         new Liquibase("CGLT-849_exception_override.xml", parts, database).update("");
         new Liquibase("CGLT-849_log_next_step_widen.xml", parts, database).update("");
+        new Liquibase("CGLT-849_log_actor.xml", parts, database).update("");
         new Liquibase("CGLT-883_decision_log_contract.xml", parts, database).update("");
 
         context = mock(PlatformSecurityContext.class);
@@ -272,6 +273,29 @@ class CreditDecisionServiceDbTest {
 
         assertEquals("DRAFT", returned.getStatus());
         assertEquals("Returned: Add bureau score", returned.getReason());
+    }
+
+    @Test
+    void aReturnedVersionIsSentAgainByWhoPreparedItSoTheApproverCanApproveIt() {
+        final ProfileData created = service.createProfile(newProfile("Business loans", productId("Business loan - individual", "KES")));
+        service.submit(created.getId(), 1, "Because");
+        actAs("credit.head");
+        service.reject(created.getId(), 1, "Add bureau score");
+
+        // the approver who returned it can neither change it nor send it again
+        assertThrows(GeneralPlatformDomainRuleException.class, () -> service.submit(created.getId(), 1, "Done"));
+        assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> saveRules(created.getId(), 1, starterWith(rule("GLOBAL", "*", "maxDaysPastDue", "90"))));
+        // nor can anyone else
+        actAs("credit.officer");
+        assertThrows(GeneralPlatformDomainRuleException.class, () -> service.submit(created.getId(), 1, "Done"));
+
+        // the person who prepared it can, and the approver can then approve it
+        actAs("credit.analyst");
+        saveRules(created.getId(), 1, starterWith(rule("GLOBAL", "*", "maxDaysPastDue", "90")));
+        assertEquals("PENDING", version(service.submit(created.getId(), 1, "Added the bureau score"), 1).getStatus());
+        actAs("credit.head");
+        assertEquals("ACTIVE", version(service.approve(created.getId(), 1), 1).getStatus());
     }
 
     @Test

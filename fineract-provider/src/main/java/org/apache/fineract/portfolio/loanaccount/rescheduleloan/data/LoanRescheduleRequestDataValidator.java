@@ -122,11 +122,12 @@ public class LoanRescheduleRequestDataValidator {
         }
 
         if (loan.getId() != null && this.loanRescheduleRequestRepository != null) {
-            final List<LoanRescheduleRequest> pending = this.loanRescheduleRequestRepository.findByLoanIdAndStatusEnum(loan.getId(),
+            final List<LoanRescheduleRequest> pending = this.loanRescheduleRequestRepository.findPendingForUpdate(loan.getId(),
                     LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue());
             if (pending != null && !pending.isEmpty()) {
-                dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.loanIdParamName).failWithCode(
-                        "loan.already.has.pending.reschedule.request", "Loan already has a pending reschedule request");
+                dataValidationErrors.add(ApiParameterError.parameterError(
+                        "validation.msg.rescheduleloan.loanId.loan.already.has.pending.reschedule.request",
+                        "This loan already has a reschedule request waiting for approval", RescheduleLoansApiConstants.loanIdParamName));
             }
         }
 
@@ -139,8 +140,8 @@ public class LoanRescheduleRequestDataValidator {
         dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.submittedOnDateParamName).value(submittedOnDate).notNull();
 
         if (submittedOnDate != null && loan.getDisbursementDate().isAfter(submittedOnDate)) {
-            dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.submittedOnDateParamName)
-                    .failWithCode("before.loan.disbursement.date", "Submission date cannot be before the loan disbursement date");
+            addDateError(dataValidationErrors, RescheduleLoansApiConstants.submittedOnDateParamName,
+                            "before.loan.disbursement.date", "Submission date cannot be before the loan disbursement date");
         }
 
         final LocalDate rescheduleFromDate = this.fromJsonHelper
@@ -238,8 +239,8 @@ public class LoanRescheduleRequestDataValidator {
                 LoanRepaymentScheduleInstallment endInstallment = loan.getRepaymentScheduleInstallment(endDate);
 
                 if (endInstallment == null) {
-                    dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.endDateParamName)
-                            .failWithCode("repayment.schedule.installment.does.not.exist", "Select a reschedule date on or before the last installment");
+                    addDateError(dataValidationErrors, RescheduleLoansApiConstants.endDateParamName,
+                            "repayment.schedule.installment.does.not.exist", "Select a reschedule date on or before the last installment");
                 }
             }
 
@@ -252,38 +253,31 @@ public class LoanRescheduleRequestDataValidator {
 
         if (adjustedDueDate != null && loan.getDisbursementDate() != null
                 && !adjustedDueDate.isAfter(loan.getDisbursementDate())) {
-            dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.adjustedDueDateParamName)
-                    .failWithCode("adjustedDueDate.not.after.disbursement", "Adjusted due date must be after disbursement");
+            addDateError(dataValidationErrors, RescheduleLoansApiConstants.adjustedDueDateParamName,
+                            "adjustedDueDate.not.after.disbursement", "Adjusted due date must be after disbursement");
         }
         if (adjustedDueDate != null && rescheduleFromDate != null && adjustedDueDate.isBefore(rescheduleFromDate)
                 && RescheduleFromInstallmentResolver.resolveInstallmentNumber(loan.getRepaymentScheduleInstallments(), rescheduleFromDate)
                         .filter(number -> number == 1).isEmpty()) {
-            dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.adjustedDueDateParamName).failWithCode(
-                    "adjustedDueDate.before.rescheduleFromDate", "Adjusted due date cannot be before the reschedule from date");
+            addDateError(dataValidationErrors, RescheduleLoansApiConstants.adjustedDueDateParamName,
+                            "adjustedDueDate.before.rescheduleFromDate", "Adjusted due date cannot be before the reschedule from date");
         }
 
-        // at least one of the following must be provided => graceOnPrincipal,
-        // graceOnInterest, extraTerms,
-        // newInterestRate,newFixedPrincipalPercentagePerInstallment,newPrincipalDueFixedAmount
-        if (!this.fromJsonHelper.parameterExists(RescheduleLoansApiConstants.graceOnPrincipalParamName, jsonElement)
-                && !this.fromJsonHelper.parameterExists(RescheduleLoansApiConstants.graceOnInterestParamName, jsonElement)
-                && !this.fromJsonHelper.parameterExists(RescheduleLoansApiConstants.extraTermsParamName, jsonElement)
-                && !this.fromJsonHelper.parameterExists(RescheduleLoansApiConstants.newInterestRateParamName, jsonElement)
-                && !this.fromJsonHelper.parameterExists(RescheduleLoansApiConstants.adjustedDueDateParamName, jsonElement)
-                && !this.fromJsonHelper.parameterExists(RescheduleLoansApiConstants.emiParamName, jsonElement)
-                && !this.fromJsonHelper.parameterExists(RescheduleLoansApiConstants.newPrincipalDueFixedAmount, jsonElement)
-                && !this.fromJsonHelper.parameterExists(RescheduleLoansApiConstants.newFixedPrincipalPercentagePerInstallment,
-                        jsonElement)
-                && !hasRepaymentEvery
-                && !hasRepaymentFrequencyType) {
-            dataValidatorBuilder.reset().failWithCodeNoParameterAddedToErrorCode(
-                    "loan.reschedule.no.change.selected", "Select at least one reschedule change");
+        final boolean changeSelected = List.of(RescheduleLoansApiConstants.graceOnPrincipalParamName,
+                RescheduleLoansApiConstants.graceOnInterestParamName, RescheduleLoansApiConstants.extraTermsParamName,
+                RescheduleLoansApiConstants.newInterestRateParamName, RescheduleLoansApiConstants.adjustedDueDateParamName,
+                RescheduleLoansApiConstants.emiParamName, RescheduleLoansApiConstants.newPrincipalDueFixedAmount,
+                RescheduleLoansApiConstants.newFixedPrincipalPercentagePerInstallment,
+                RescheduleLoansApiConstants.repaymentEveryParamName, RescheduleLoansApiConstants.repaymentFrequencyTypeParamName)
+                .stream().map(jsonElement.getAsJsonObject()::get).anyMatch(value -> value != null && !value.isJsonNull());
+        if (!changeSelected) {
+            dataValidationErrors.add(ApiParameterError.parameterError("validation.msg.rescheduleloan.loan.reschedule.no.change.selected",
+                    "Select at least one change to reschedule", null));
         }
         if (rescheduleFromDate != null && loan.getDisbursementDate() != null
                 && rescheduleFromDate.isBefore(loan.getDisbursementDate())) {
-            dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.rescheduleFromDateParamName)
-                    .failWithCode("before.loan.disbursement.date",
-                            "Reschedule from date cannot be before the loan disbursement date");
+            addDateError(dataValidationErrors, RescheduleLoansApiConstants.rescheduleFromDateParamName,
+                            "before.loan.disbursement.date", "Reschedule from date cannot be before the loan disbursement date");
         }
 
         LoanRepaymentScheduleInstallment installment = null;
@@ -297,9 +291,8 @@ public class LoanRescheduleRequestDataValidator {
                 final var resolvedInstallmentNumber = RescheduleFromInstallmentResolver
                         .resolveInstallmentNumber(loan.getRepaymentScheduleInstallments(), rescheduleFromDate);
                 if (resolvedInstallmentNumber.isEmpty()) {
-                    dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.rescheduleFromDateParamName)
-                            .failWithCode("repayment.schedule.installment.does.not.exist",
-                                    "Select a reschedule date on or before the last installment");
+                    addDateError(dataValidationErrors, RescheduleLoansApiConstants.rescheduleFromDateParamName,
+                            "repayment.schedule.installment.does.not.exist", "Select a reschedule date on or before the last installment");
                 } else {
                     final LoanRepaymentScheduleInstallment resolvedInstallment = loan
                             .fetchRepaymentScheduleInstallment(resolvedInstallmentNumber.get());
@@ -382,6 +375,11 @@ public class LoanRescheduleRequestDataValidator {
             dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.emiParamName).failWithCode(
                     "cannot.be.combined.with.fixed.principal", "An EMI change cannot be combined with a fixed principal change");
         }
+    }
+
+    private static void addDateError(final List<ApiParameterError> errors, final String parameter,
+            final String code, final String message) {
+        errors.add(ApiParameterError.parameterError("validation.msg.rescheduleloan." + parameter + "." + code, message, parameter));
     }
 
 //    private void validateForOverdueCharges(DataValidatorBuilder dataValidatorBuilder, final Loan loan,
@@ -486,9 +484,12 @@ public class LoanRescheduleRequestDataValidator {
                 .status(loanRescheduleRequest.getStatusEnum());
 
         if (!loanRescheduleRequestStatusEnumData.isPendingApproval()) {
-            dataValidatorBuilder.reset().failWithCodeNoParameterAddedToErrorCode("request.is.not.in.submitted.and.pending.state",
-                    "Loan reschedule request approval is not allowed. "
-                            + "Loan reschedule request is not in submitted and pending approval state.");
+            final String message = loanRescheduleRequestStatusEnumData.isApproved()
+                    ? "This reschedule request has already been approved"
+                    : "Only a reschedule request waiting for approval can be approved";
+            dataValidationErrors.add(ApiParameterError.parameterError(
+                    "validation.msg.rescheduleloan.request.is.not.in.submitted.and.pending.state", message, null));
+            throw new PlatformApiDataValidationException(dataValidationErrors);
         }
 
         LocalDate rescheduleFromDate = loanRescheduleRequest.getRescheduleFromDate();
@@ -511,9 +512,10 @@ public class LoanRescheduleRequestDataValidator {
                     final var resolvedInstallmentNumber = RescheduleFromInstallmentResolver
                             .resolveInstallmentNumber(loan.getRepaymentScheduleInstallments(), rescheduleFromDate);
                     if (resolvedInstallmentNumber.isEmpty()) {
-                        dataValidatorBuilder.reset().failWithCodeNoParameterAddedToErrorCode(
-                                "repayment.schedule.installment.does.not.exist",
-                                "Select a reschedule date on or before the last installment");
+                        dataValidationErrors.add(ApiParameterError.parameterError(
+                                "validation.msg.rescheduleloan.repayment.schedule.installment.does.not.exist",
+                                "Select a reschedule date on or before the last installment",
+                                RescheduleLoansApiConstants.rescheduleFromDateParamName));
                     } else {
                         final LoanRepaymentScheduleInstallment resolvedInstallment = loan
                                 .fetchRepaymentScheduleInstallment(resolvedInstallmentNumber.get());

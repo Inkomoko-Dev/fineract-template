@@ -2178,6 +2178,7 @@ public class LoanApplicationWritePlatformServiceJpaRepositoryImpl implements Loa
             loan.adjustNetDisbursalAmount(loan.getProposedPrincipal());
             // Match rejectDisbursement: realign undisbursed tranche(s) after approved principal is restored.
             loan.alignUndisbursedTranchesToApprovedPrincipal();
+            this.loanDecisionStateUtilService.restoreSignedContractStageAfterUndoApproval(loan);
 
             saveAndFlushLoanWithDataIntegrityViolationChecks(loan);
 
