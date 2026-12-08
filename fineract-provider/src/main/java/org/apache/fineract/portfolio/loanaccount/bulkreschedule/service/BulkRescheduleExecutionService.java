@@ -33,6 +33,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
+import javax.persistence.EntityManager;
+import javax.persistence.LockModeType;
+import javax.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
@@ -82,6 +85,9 @@ import com.google.gson.Gson;
 @Service
 @RequiredArgsConstructor
 public class BulkRescheduleExecutionService {
+
+    @PersistenceContext
+    private EntityManager entityManager;
 
     public static final String ROLLBACK_REASON_PREFIX = "ROLLBACK:";
     private static final int LOAN_THREADS = 4;
@@ -257,16 +263,6 @@ public class BulkRescheduleExecutionService {
         try {
             ThreadLocalContextUtil.init(copyContext(context));
             applySecurityContext(securityContext);
-            final BulkRescheduleResult result = bulkRescheduleResultRepository.findById(resultId).orElse(null);
-            if (result == null) {
-                return;
-            }
-            if (result.getRescheduleRequestId() != null) {
-                result.setStatus(BulkRescheduleResultStatus.SKIPPED);
-                result.setExcludeReason("Already processed in this execution");
-                bulkRescheduleResultRepository.save(result);
-                return;
-            }
             loanWorker.executeLoan(executionId, resultId, reschedulingDetails);
         } catch (Exception e) {
             log.error("Error processing loan {} in execution {}: {}", loanId, executionId, e.getMessage(), e);
@@ -332,15 +328,18 @@ public class BulkRescheduleExecutionService {
             throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.rollback.reason.required",
                     "A rollback reason is required");
         }
-        final BulkRescheduleExecution execution = bulkRescheduleExecutionRepository.findById(executionId)
-                .orElseThrow(() -> new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.execution.not.found",
-                        "Execution not found with ID: " + executionId));
-        validateRollbackAllowed(execution);
+        final BulkRescheduleExecution execution = entityManager.find(BulkRescheduleExecution.class, executionId,
+                LockModeType.PESSIMISTIC_WRITE);
+        if (execution == null) {
+            throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.execution.not.found",
+                    "Execution not found with ID: " + executionId);
+        }
         final AppUser currentUser = platformSecurityContext.authenticatedUser();
         if (!hasExecutionPermission(currentUser, execution)) {
             throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.execution.permission.denied",
                     "User does not have permission to rollback this bulk reschedule");
         }
+        validateRollbackAllowed(execution);
         execution.setStatus(BulkRescheduleExecutionStatus.ROLLING_BACK);
         execution.setExecutionError(ROLLBACK_REASON_PREFIX + rollbackReason.trim());
         execution.setWorkerToken(null);
@@ -383,17 +382,18 @@ public class BulkRescheduleExecutionService {
                 for (BulkRescheduleResult result : batch) {
                     final Long resultId = result.getId();
                     final Long loanId = result.getLoanId();
-                    tasks.add(loanExecutor.submit(() -> processRollbackResult(resultId, loanId, rollbackReason, context, securityContext)));
+                    tasks.add(loanExecutor.submit(() -> processRollbackResult(executionId, resultId, loanId, workerToken, rollbackReason,
+                            context, securityContext)));
                 }
                 for (Future<?> task : tasks) {
-                    progressService.renewLease(executionId, workerToken);
                     try {
                         task.get();
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         throw new IllegalStateException("Bulk reschedule rollback was interrupted", e);
                     } catch (ExecutionException e) {
-                        log.error("Unexpected error while rolling back a loan in execution {}", executionId, e);
+                        log.error("Could not finish a rollback task for execution {}", executionId, e.getCause());
+                        return;
                     }
                 }
                 progressService.refreshCounts(executionId, workerToken);
@@ -406,22 +406,22 @@ public class BulkRescheduleExecutionService {
         }
     }
 
-    private void processRollbackResult(final Long resultId, final Long loanId, final String rollbackReason,
-            final FineractContext context, final SecurityContext securityContext) {
+    private void processRollbackResult(final Long executionId, final Long resultId, final Long loanId, final String workerToken,
+            final String rollbackReason, final FineractContext context, final SecurityContext securityContext) {
         final boolean inheritedContext = ThreadLocalContextUtil.getTenant() != null;
         try {
             ThreadLocalContextUtil.init(copyContext(context));
             applySecurityContext(securityContext);
-            loanWorker.rollbackLoan(resultId, rollbackReason);
+            loanWorker.rollbackLoan(executionId, resultId, workerToken, rollbackReason);
         } catch (Exception e) {
             log.error("Error rolling back loan {} (result {}): {}", loanId, resultId, e.getMessage(), e);
             try {
                 if (ThreadLocalContextUtil.getTenant() == null) {
                     ThreadLocalContextUtil.init(copyContext(context));
                 }
-                markRollbackFailed(resultId, e);
+                loanWorker.markRollbackFailed(executionId, resultId, workerToken, e);
             } catch (Exception persistFailure) {
-                log.error("Could not persist rollback failure for loan {}", loanId, persistFailure);
+                throw new IllegalStateException("Could not persist rollback failure for loan " + loanId, persistFailure);
             }
         } finally {
             if (!inheritedContext) {
@@ -432,18 +432,6 @@ public class BulkRescheduleExecutionService {
                 ThreadLocalContextUtil.init(copyContext(context));
             }
         }
-    }
-
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public void markRollbackFailed(final Long resultId, final Exception cause) {
-        bulkRescheduleResultRepository.findById(resultId).ifPresent(result -> {
-            if (result.getStatus() == BulkRescheduleResultStatus.ROLLED_BACK) {
-                return;
-            }
-            result.setStatus(BulkRescheduleResultStatus.ROLLBACK_FAILED);
-            result.setErrorMessage("Rollback failed: " + cause.getMessage());
-            bulkRescheduleResultRepository.save(result);
-        });
     }
 
     private static String rollbackReason(final String executionError) {
@@ -459,15 +447,31 @@ public class BulkRescheduleExecutionService {
             throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.execution.already.rolled.back",
                     "This execution has already been rolled back");
         }
+        if (!isRollbackAvailable(execution)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.execution.invalid.status",
+                    "Rollback requires a completed or partial-success execution with at least one successful update and no remaining loans. "
+                            + "Current status: " + status);
+        }
+    }
+
+    public boolean isRollbackAvailable(final BulkRescheduleExecution execution) {
+        final BulkRescheduleExecutionStatus status = execution.getStatus();
+        if (!isRollbackStartStatus(status)) {
+            return false;
+        }
+        final long succeeded = bulkRescheduleResultRepository.countByExecutionIdAndStatus(execution.getId(),
+                BulkRescheduleResultStatus.SUCCEEDED);
         final long remaining = bulkRescheduleResultRepository.countByExecutionIdAndStatus(execution.getId(),
                 BulkRescheduleResultStatus.PREVIEW_MATCHED);
-        final boolean completed = status == BulkRescheduleExecutionStatus.COMPLETED;
-        final boolean partialWithNoWorkLeft = status == BulkRescheduleExecutionStatus.PARTIAL_SUCCESS && remaining == 0;
-        if (!completed && !partialWithNoWorkLeft) {
-            throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.execution.invalid.status",
-                    "Only a completed execution, or a partial success with no remaining loans, can be rolled back. Current status: "
-                            + status);
-        }
+        return isRollbackEligible(status, succeeded, remaining);
+    }
+
+    public static boolean isRollbackEligible(final BulkRescheduleExecutionStatus status, final long succeeded, final long remaining) {
+        return isRollbackStartStatus(status) && succeeded > 0 && remaining == 0;
+    }
+
+    private static boolean isRollbackStartStatus(final BulkRescheduleExecutionStatus status) {
+        return status == BulkRescheduleExecutionStatus.COMPLETED || status == BulkRescheduleExecutionStatus.PARTIAL_SUCCESS;
     }
 
     /**

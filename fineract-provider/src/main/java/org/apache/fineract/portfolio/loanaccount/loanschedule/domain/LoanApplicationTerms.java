@@ -129,6 +129,7 @@ public final class LoanApplicationTerms {
     private LocalDate loanEndDate;
     private PreservedTermCadence preservedTermCadence;
     private LocalDate preservedMaturity;
+    private List<LocalDate> preservedRepaymentDueDates = List.of();
 
     private final List<DisbursementData> disbursementDatas;
 
@@ -960,6 +961,14 @@ public final class LoanApplicationTerms {
 
     void setPreservedMaturity(final LocalDate maturity) {
         this.preservedMaturity = maturity;
+    }
+
+    public void preserveRepaymentDueDates(final List<LocalDate> dueDates) {
+        this.preservedRepaymentDueDates = List.copyOf(dueDates);
+    }
+
+    List<LocalDate> getPreservedRepaymentDueDates() {
+        return this.preservedRepaymentDueDates;
     }
 
     record PreservedTermCadence(int repayEvery, PeriodFrequencyType frequency) {}

@@ -23,6 +23,7 @@ import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -559,9 +560,9 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
      * @throws IllegalStateException when residual cannot be allocated to any eligible loan charge
      */
     public boolean rebuildMissingChargePaymentLines(final MonetaryCurrency currency, final Collection<LoanCharge> loanCharges) {
-        final Money feePortion = getFeeChargesPortion(currency);
-        final Money penaltyPortion = getPenaltyChargesPortion(currency);
-        if (!feePortion.isGreaterThanZero() && !penaltyPortion.isGreaterThanZero()) {
+        final BigDecimal feeTarget = this.feeChargesPortion == null ? BigDecimal.ZERO : this.feeChargesPortion.max(BigDecimal.ZERO);
+        final BigDecimal penaltyTarget = this.penaltyChargesPortion == null ? BigDecimal.ZERO : this.penaltyChargesPortion.max(BigDecimal.ZERO);
+        if (feeTarget.signum() == 0 && penaltyTarget.signum() == 0) {
             return false;
         }
 
@@ -582,9 +583,15 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
             }
         }
 
-        boolean changed = false;
-        final BigDecimal feeTarget = feePortion.getAmount() == null ? BigDecimal.ZERO : feePortion.getAmount();
-        final BigDecimal penaltyTarget = penaltyPortion.getAmount() == null ? BigDecimal.ZERO : penaltyPortion.getAmount();
+        final BigDecimal minorUnit = BigDecimal.ONE.movePointLeft(currency.getDigitsAfterDecimal());
+        boolean changed = alignFractionalChargeResidual(rebuilt, false, feeTarget.subtract(feeAllocated), minorUnit);
+        if (changed) {
+            feeAllocated = feeTarget;
+        }
+        if (alignFractionalChargeResidual(rebuilt, true, penaltyTarget.subtract(penaltyAllocated), minorUnit)) {
+            penaltyAllocated = penaltyTarget;
+            changed = true;
+        }
 
         if (feeAllocated.compareTo(feeTarget) > 0) {
             feeAllocated = trimChargePaymentLines(rebuilt, false, feeTarget);
@@ -615,6 +622,20 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
             updateLoanChargesPaid(rebuilt);
         }
         return changed;
+    }
+
+    private boolean alignFractionalChargeResidual(final Set<LoanChargePaidBy> lines, final boolean penalty,
+            final BigDecimal residual, final BigDecimal minorUnit) {
+        if (residual.signum() == 0 || residual.abs().compareTo(minorUnit) >= 0) {
+            return false;
+        }
+        final var line = lines.stream().filter(paidBy -> paidBy.getLoanCharge().isPenaltyCharge() == penalty)
+                .filter(paidBy -> paidBy.getAmount().add(residual).signum() > 0)
+                .max(Comparator.comparing(LoanChargePaidBy::getAmount)
+                        .thenComparing(paidBy -> paidBy.getLoanCharge().getId(), Comparator.nullsFirst(Comparator.naturalOrder()))
+                        .thenComparing(LoanChargePaidBy::getInstallmentNumber, Comparator.nullsFirst(Comparator.naturalOrder())));
+        line.ifPresent(paidBy -> paidBy.setAmount(paidBy.getAmount().add(residual)));
+        return line.isPresent();
     }
 
     private BigDecimal trimChargePaymentLines(final Set<LoanChargePaidBy> rebuilt, final boolean penalty, final BigDecimal target) {

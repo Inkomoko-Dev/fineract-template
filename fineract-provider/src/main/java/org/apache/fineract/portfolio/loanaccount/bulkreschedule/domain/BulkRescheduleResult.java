@@ -28,12 +28,18 @@ import javax.persistence.FetchType;
 import javax.persistence.Index;
 import javax.persistence.JoinColumn;
 import javax.persistence.ManyToOne;
+import javax.persistence.PrePersist;
+import javax.persistence.PreUpdate;
 import javax.persistence.Table;
 
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.apache.fineract.infrastructure.core.domain.AbstractPersistableCustom;
+import org.apache.fineract.infrastructure.core.service.DateUtils;
+import org.apache.fineract.useradministration.domain.AppUser;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 @Entity
 @Table(name = "m_bulk_reschedule_result", indexes = {
@@ -126,6 +132,22 @@ public class BulkRescheduleResult  extends AbstractPersistableCustom {
 
     @Column(name = "created_at", nullable = false)
     private LocalDateTime createdAt;
+
+    @Column(name = "actor_username", length = 100)
+    private String actorUsername;
+
+    @Column(name = "action_timestamp")
+    private LocalDateTime actionTimestamp;
+
+    @PrePersist
+    @PreUpdate
+    void recordResultWrite() {
+        final Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication != null && authentication.isAuthenticated() && authentication.getPrincipal() instanceof AppUser actor) {
+            this.actorUsername = actor.getUsername();
+            this.actionTimestamp = DateUtils.getLocalDateTimeOfSystem();
+        }
+    }
 
     public enum BulkRescheduleResultStatus {
         PREVIEW_MATCHED,

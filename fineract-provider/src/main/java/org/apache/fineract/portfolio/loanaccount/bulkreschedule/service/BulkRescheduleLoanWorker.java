@@ -26,13 +26,17 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.persistence.EntityManager;
+import javax.persistence.LockModeType;
 import javax.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
 import org.apache.fineract.infrastructure.core.serialization.GoogleGsonSerializerHelper;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.BulkRescheduleFilterDto;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.ReschedulingDetailsDto;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleExecution;
+import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleExecution.BulkRescheduleExecutionStatus;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleResult;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleResult.BulkRescheduleResultStatus;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.RescheduleFromDateStrategy;
@@ -62,6 +66,7 @@ public class BulkRescheduleLoanWorker {
 
     static final String BULK_EXECUTION_MARKER_PREFIX = "bulkExecutionId=";
     static final String ROLLBACK_REASON_PREFIX = "ROLLBACK_REASON: ";
+    private static final Pattern BULK_EXECUTION_MARKER = Pattern.compile("(?<!\\w)" + BULK_EXECUTION_MARKER_PREFIX + "(\\d+)(?!\\w)");
 
     private final Gson gson = GoogleGsonSerializerHelper.createGsonBuilder().create();
 
@@ -80,25 +85,46 @@ public class BulkRescheduleLoanWorker {
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void executeLoan(final Long executionId, final Long resultId, final ReschedulingDetailsDto details) {
         final BulkRescheduleExecution execution = executionRepository.findById(executionId).orElseThrow();
-        final BulkRescheduleResult result = resultRepository.findById(resultId).orElseThrow();
-        final Loan loan = loanRepository.findById(result.getLoanId()).orElseThrow();
+        final BulkRescheduleResult result = entityManager.find(BulkRescheduleResult.class, resultId, LockModeType.PESSIMISTIC_WRITE);
+        if (result == null || result.getStatus() != BulkRescheduleResultStatus.PREVIEW_MATCHED) {
+            return;
+        }
+        if (!executionId.equals(result.getExecution().getId())) {
+            throw new IllegalArgumentException("Loan result does not belong to this bulk execution");
+        }
         final BulkRescheduleFilterDto filters = gson.fromJson(execution.getFiltersJson(), BulkRescheduleFilterDto.class);
+        if (filters == null || filters.getOfficeId() == null || !filters.getOfficeId().equals(execution.getOfficeId())) {
+            throw new IllegalArgumentException("Bulk reschedule filters must specify the same office as the execution");
+        }
+        final List<Long> officeIds = validationService.resolveOfficeIds(execution.getUser(), execution.getOfficeId());
+        final Loan loan = loanRepository.findByIdForUpdate(result.getLoanId()).orElseThrow();
+        if (!validationService.isLoanInOfficeScope(loan, officeIds)) {
+            markSkipped(result, "Loan is outside the selected bulk reschedule office scope");
+            return;
+        }
         final ReschedulingDetailsDto loanDetails = gson.fromJson(gson.toJson(details), ReschedulingDetailsDto.class);
-        final InterestMethod interestMethod = filters == null ? null
-                : LoanBulkRescheduleSpecification.parseInterestMethod(filters.getInterestMethod());
-        final Optional<String> skipReason = validationService.findAlreadyAtTargetSkipReason(loan, loanDetails.getNewInterestRate(),
+        final InterestMethod interestMethod = LoanBulkRescheduleSpecification.parseInterestMethod(filters.getInterestMethod());
+        final Optional<String> alreadyAtTarget = validationService.findAlreadyAtTargetSkipReason(loan, loanDetails.getNewInterestRate(),
                 interestMethod);
-        if (skipReason.isPresent()) {
+        if (alreadyAtTarget.isPresent()) {
             if (validationService.looksLikeCompletedRateChange(result.getOriginalInterestRate(), loan)) {
                 recoverSucceededAfterCrash(result, loan, execution, loanDetails.getNewInterestRate());
                 return;
             }
-            result.setStatus(BulkRescheduleResultStatus.SKIPPED);
-            result.setExcludeReason(skipReason.get());
-            resultRepository.save(result);
+            markSkipped(result, alreadyAtTarget.get());
             return;
         }
-        loanDetails.setRescheduleFromDate(resolveRescheduleFromDate(loan, filters == null ? null : filters.getRescheduleFromDateStrategy()));
+        if (result.getRescheduleRequestId() != null) {
+            markSkipped(result, "Already processed in this execution");
+            return;
+        }
+        final Optional<String> skipReason = validationService.findCustomScheduleSkipReason(loan, loanDetails)
+                .or(() -> validationService.findMatchingMismatchReason(loan, filters));
+        if (skipReason.isPresent()) {
+            markSkipped(result, skipReason.get());
+            return;
+        }
+        loanDetails.setRescheduleFromDate(resolveRescheduleFromDate(loan, filters.getRescheduleFromDateStrategy()));
         if (loanDetails.getRescheduleFromDate() == null) {
             throw new IllegalArgumentException("Loan has no repayment installment available for the selected strategy");
         }
@@ -109,13 +135,21 @@ public class BulkRescheduleLoanWorker {
         validationService.validateRescheduleParameters(loanDetails, loan);
         stampBulkExecutionMarker(loanDetails, executionId);
         final Long requestId = rescheduleEngine.performReschedule(loan, loanDetails);
-        rescheduleEngine.approveReschedule(requestId);
+        rescheduleEngine.approveReschedule(requestId,
+                BulkRescheduleValidationService.shouldPreserveApprovedDueDates(loan, loanDetails));
         // Persist request id before note/snapshot so crash recovery can attribute this execution's request.
         result.setRescheduleRequestId(requestId);
         result.setOriginalRescheduleRequestId(requestId);
         resultRepository.save(result);
         noteService.addRescheduleNoteToLoan(loan, execution);
         markSucceeded(result, loan, requestId);
+    }
+
+    private void markSkipped(final BulkRescheduleResult result, final String reason) {
+        result.setStatus(BulkRescheduleResultStatus.SKIPPED);
+        result.setExcludeReason(reason);
+        result.setErrorMessage(null);
+        resultRepository.save(result);
     }
 
     private void recoverSucceededAfterCrash(final BulkRescheduleResult result, final Loan loan,
@@ -253,7 +287,7 @@ public class BulkRescheduleLoanWorker {
             details.setRescheduleReasonComment(marker);
             return;
         }
-        if (!existing.contains(marker)) {
+        if (!hasBulkExecutionMarker(existing, executionId, false)) {
             details.setRescheduleReasonComment(existing.trim() + " " + marker);
         }
     }
@@ -262,11 +296,22 @@ public class BulkRescheduleLoanWorker {
         if (request == null || execution == null || execution.getId() == null) {
             return false;
         }
-        final String comment = request.getRescheduleReasonComment();
-        if (comment == null || comment.isBlank()) {
-            return false;
+        return hasBulkExecutionMarker(request.getRescheduleReasonComment(), execution.getId(), false);
+    }
+
+    private static boolean hasBulkExecutionMarker(final String comment, final Long executionId, final boolean allowUnmarked) {
+        if (comment == null) {
+            return allowUnmarked;
         }
-        return comment.contains(BULK_EXECUTION_MARKER_PREFIX + execution.getId());
+        final Matcher markers = BULK_EXECUTION_MARKER.matcher(comment);
+        boolean marked = false;
+        while (markers.find()) {
+            if (!executionId.toString().equals(markers.group(1))) {
+                return false;
+            }
+            marked = true;
+        }
+        return marked || allowUnmarked;
     }
 
     private void markSucceeded(final BulkRescheduleResult result, final Loan loan, final Long requestId) {
@@ -301,26 +346,84 @@ public class BulkRescheduleLoanWorker {
 
     /** Restores the archived schedule for the approved reschedule request, then marks the result rolled back. */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public void rollbackLoan(final Long resultId, final String rollbackReason) {
-        final BulkRescheduleResult result = resultRepository.findById(resultId).orElseThrow();
-        if (result.getStatus() == BulkRescheduleResultStatus.ROLLED_BACK) {
+    public void rollbackLoan(final Long executionId, final Long resultId, final String workerToken, final String rollbackReason) {
+        final BulkRescheduleResult result = findClaimedRollbackResult(executionId, resultId, workerToken);
+        if (result == null) {
             return;
         }
-        final Long requestId = result.getOriginalRescheduleRequestId() != null ? result.getOriginalRescheduleRequestId()
-                : result.getRescheduleRequestId();
-        if (requestId == null) {
-            throw new IllegalArgumentException("Loan has no reschedule request to reverse");
-        }
-        final BulkRescheduleExecution execution = result.getExecution();
-        final Loan loan = loanRepository.findById(result.getLoanId()).orElse(null);
-        rescheduleEngine.undoApprovedReschedule(requestId, null, result.getOriginalInterestRate());
-        if (loan != null && execution != null) {
-            noteService.addRollbackNoteToLoan(loan, execution, result.getId(), rollbackReason);
-        }
+        final Loan loan = loanRepository.findByIdForUpdate(result.getLoanId())
+                .orElseThrow(() -> new IllegalArgumentException("Loan no longer exists"));
+        final LoanRescheduleRequest request = requireOwnedRollbackRequest(executionId, result);
+        validateCurrentReschedule(loan, request, result);
+        rescheduleEngine.undoApprovedReschedule(request.getId(), null, result.getOriginalInterestRate());
+        noteService.addRollbackNoteToLoan(loan, result.getExecution(), resultId, rollbackReason);
         result.setStatus(BulkRescheduleResultStatus.ROLLED_BACK);
         final String reason = rollbackReason == null || rollbackReason.isBlank() ? "-" : rollbackReason.trim();
         result.setErrorMessage(ROLLBACK_REASON_PREFIX + reason);
         resultRepository.save(result);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void markRollbackFailed(final Long executionId, final Long resultId, final String workerToken, final Exception cause) {
+        final BulkRescheduleResult result = findClaimedRollbackResult(executionId, resultId, workerToken);
+        if (result != null) {
+            result.setStatus(BulkRescheduleResultStatus.ROLLBACK_FAILED);
+            result.setErrorMessage("Rollback failed: " + cause.getMessage());
+            resultRepository.save(result);
+        }
+    }
+
+    private BulkRescheduleResult findClaimedRollbackResult(final Long executionId, final Long resultId, final String workerToken) {
+        final BulkRescheduleResult result = entityManager.find(BulkRescheduleResult.class, resultId, LockModeType.PESSIMISTIC_WRITE);
+        if (workerToken == null || result == null || result.getStatus() != BulkRescheduleResultStatus.SUCCEEDED
+                || !executionId.equals(result.getExecution().getId())) {
+            return null;
+        }
+        final BulkRescheduleExecution execution = entityManager.find(BulkRescheduleExecution.class, executionId,
+                LockModeType.PESSIMISTIC_READ);
+        return execution != null && execution.getStatus() == BulkRescheduleExecutionStatus.ROLLING_BACK
+                && workerToken.equals(execution.getWorkerToken()) ? result : null;
+    }
+
+    private LoanRescheduleRequest requireOwnedRollbackRequest(final Long executionId, final BulkRescheduleResult result) {
+        final Long linkedRequestId = result.getRescheduleRequestId();
+        final Long originalRequestId = result.getOriginalRescheduleRequestId();
+        final Long requestId = linkedRequestId == null ? originalRequestId : linkedRequestId;
+        if (requestId == null) {
+            throw new IllegalArgumentException("Loan has no reschedule request to reverse");
+        }
+        if (originalRequestId != null && !requestId.equals(originalRequestId)) {
+            throw new IllegalArgumentException("Rollback result has conflicting reschedule request IDs");
+        }
+        final LoanRescheduleRequest request = loanRescheduleRequestRepository.findRequestForUpdate(requestId)
+                .orElseThrow(() -> new IllegalArgumentException("Reschedule request no longer exists"));
+        if (!result.getLoanId().equals(request.getLoan().getId()) || !isUnclaimedOrOwnedByResult(requestId, result)
+                || !hasBulkExecutionMarker(request.getRescheduleReasonComment(), executionId, linkedRequestId != null)) {
+            throw new IllegalArgumentException("Reschedule request is not owned by this bulk result");
+        }
+        return request;
+    }
+
+    private void validateCurrentReschedule(final Loan loan, final LoanRescheduleRequest request, final BulkRescheduleResult result) {
+        if (!LoanStatus.APPROVED.getValue().equals(request.getStatusEnum())) {
+            throw new IllegalArgumentException("Reschedule request is no longer approved");
+        }
+        final List<LoanRescheduleRequest> approved = loanRescheduleRequestRepository.findByLoanIdAndStatusEnum(loan.getId(),
+                LoanStatus.APPROVED.getValue());
+        if (approved.stream().anyMatch(other -> isLaterApproval(other, request))) {
+            throw new IllegalArgumentException("Loan has a newer approved reschedule request");
+        }
+        final BigDecimal newRate = result.getNewInterestRate();
+        final BigDecimal currentRate = snapshotService.currentNominalInterestRate(loan);
+        if (newRate != null && (currentRate == null || newRate.compareTo(currentRate) != 0)) {
+            throw new IllegalArgumentException("Loan interest rate has changed since the bulk reschedule");
+        }
+    }
+
+    private static boolean isLaterApproval(final LoanRescheduleRequest other, final LoanRescheduleRequest request) {
+        final LocalDate otherDate = other.getApprovedOnDate();
+        final LocalDate requestDate = request.getApprovedOnDate();
+        return other.getId() > request.getId() || (otherDate != null && requestDate != null && otherDate.isAfter(requestDate));
     }
 
     static final class CrashRecoveryResolution {

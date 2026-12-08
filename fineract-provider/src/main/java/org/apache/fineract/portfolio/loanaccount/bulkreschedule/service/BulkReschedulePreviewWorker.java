@@ -19,14 +19,17 @@
 package org.apache.fineract.portfolio.loanaccount.bulkreschedule.service;
 
 import com.google.gson.Gson;
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import lombok.RequiredArgsConstructor;
 import org.apache.fineract.infrastructure.core.serialization.GoogleGsonSerializerHelper;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.BulkRescheduleFilterDto;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.ReschedulingDetailsDto;
+import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleExecution;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleResult;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleResult.BulkRescheduleResultStatus;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.RescheduleFromDateStrategy;
@@ -48,6 +51,7 @@ public class BulkReschedulePreviewWorker {
     private final LoanRepository loanRepository;
     private final BulkRescheduleValidationService validationService;
     private final BulkRescheduleLoanSnapshotService snapshotService;
+    private final BulkLoanRescheduleEngine rescheduleEngine;
     private final Gson gson = GoogleGsonSerializerHelper.createGsonBuilder().create();
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
@@ -65,20 +69,30 @@ public class BulkReschedulePreviewWorker {
             resultRepository.save(result);
             return;
         }
-        final ReschedulingDetailsDto loanDetails = gson.fromJson(gson.toJson(details), ReschedulingDetailsDto.class);
-        result.setOriginalInterestRate(snapshotService.currentNominalInterestRate(loan));
-        result.setNewInterestRate(loanDetails.getNewInterestRate());
-        populateSnapshot(result, loan, loanDetails);
-        final InterestMethod interestMethod = resolveInterestMethod(result);
-        final Optional<String> skipReason = validationService.findAlreadyAtTargetSkipReason(loan, loanDetails.getNewInterestRate(),
-                interestMethod);
-        if (skipReason.isPresent()) {
-            result.setStatus(BulkRescheduleResultStatus.SKIPPED);
-            result.setExcludeReason(skipReason.get());
-            resultRepository.save(result);
-            return;
-        }
         try {
+            final BulkRescheduleExecution execution = result.getExecution();
+            final BulkRescheduleFilterDto filters = execution == null ? null
+                    : gson.fromJson(execution.getFiltersJson(), BulkRescheduleFilterDto.class);
+            if (filters == null || filters.getOfficeId() == null || !filters.getOfficeId().equals(execution.getOfficeId())) {
+                throw new IllegalArgumentException("Bulk reschedule filters must specify the same office as the execution");
+            }
+            final List<Long> officeIds = validationService.resolveOfficeIds(execution.getUser(), execution.getOfficeId());
+            if (!validationService.isLoanInOfficeScope(loan, officeIds)) {
+                markSkipped(result, "Loan is outside the selected bulk reschedule office scope");
+                return;
+            }
+            final ReschedulingDetailsDto loanDetails = gson.fromJson(gson.toJson(details), ReschedulingDetailsDto.class);
+            result.setOriginalInterestRate(snapshotService.currentNominalInterestRate(loan));
+            result.setNewInterestRate(loanDetails.getNewInterestRate());
+            populateSnapshot(result, loan, loanDetails);
+            final InterestMethod interestMethod = LoanBulkRescheduleSpecification.parseInterestMethod(filters.getInterestMethod());
+            final Optional<String> skipReason = validationService.findAlreadyAtTargetSkipReason(loan, loanDetails.getNewInterestRate(),
+                    interestMethod).or(() -> validationService.findCustomScheduleSkipReason(loan, loanDetails))
+                    .or(() -> validationService.findMatchingMismatchReason(loan, filters));
+            if (skipReason.isPresent()) {
+                markSkipped(result, skipReason.get());
+                return;
+            }
             final List<String> eligibilityErrors = validationService.validateLoanEligibilityForReschedule(loan);
             if (!eligibilityErrors.isEmpty()) {
                 throw new IllegalArgumentException(String.join("; ", eligibilityErrors));
@@ -89,7 +103,9 @@ public class BulkReschedulePreviewWorker {
             }
             loanDetails.setRescheduleFromDate(rescheduleFromDate);
             validationService.validateRescheduleParameters(loanDetails, loan);
-            populateProposedSnapshot(result, loanDetails, rescheduleFromDate);
+            final BigDecimal projectedOutstanding = Objects.requireNonNull(rescheduleEngine.projectTotalOutstanding(loan, loanDetails),
+                    "Reschedule projection has no total outstanding");
+            populateProposedSnapshot(result, loanDetails, rescheduleFromDate, projectedOutstanding);
         } catch (Exception e) {
             result.setStatus(BulkRescheduleResultStatus.FAILED);
             result.setErrorMessage(BulkRescheduleExceptionMessages.describe("Unable to calculate reschedule preview", e));
@@ -112,15 +128,11 @@ public class BulkReschedulePreviewWorker {
         });
     }
 
-    private InterestMethod resolveInterestMethod(final BulkRescheduleResult result) {
-        if (result.getExecution() == null || result.getExecution().getFiltersJson() == null) {
-            return null;
-        }
-        final BulkRescheduleFilterDto filters = gson.fromJson(result.getExecution().getFiltersJson(), BulkRescheduleFilterDto.class);
-        if (filters == null) {
-            return null;
-        }
-        return LoanBulkRescheduleSpecification.parseInterestMethod(filters.getInterestMethod());
+    private void markSkipped(final BulkRescheduleResult result, final String reason) {
+        result.setStatus(BulkRescheduleResultStatus.SKIPPED);
+        result.setExcludeReason(reason);
+        result.setErrorMessage(null);
+        resultRepository.save(result);
     }
 
     private LocalDate resolveRescheduleFromDate(final Loan loan, final RescheduleFromDateStrategy strategy) {
@@ -156,10 +168,10 @@ public class BulkReschedulePreviewWorker {
     }
 
     private void populateProposedSnapshot(final BulkRescheduleResult result, final ReschedulingDetailsDto details,
-            final LocalDate rescheduleFromDate) {
+            final LocalDate rescheduleFromDate, final BigDecimal projectedOutstanding) {
         final int extraTerms = details.getExtraTerms() == null ? 0 : details.getExtraTerms();
         result.setNewTerm((result.getCurrentTerm() == null ? 0 : result.getCurrentTerm()) + extraTerms);
         result.setNextScheduledInstallment(rescheduleFromDate);
-        result.setNewTotalOutstanding(result.getTotalOutstanding());
+        result.setNewTotalOutstanding(projectedOutstanding);
     }
 }

@@ -1451,6 +1451,19 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
 
     public void updateLoanSchedule(final LoanScheduleModel modifiedLoanSchedule) {
         final LocalDate originalMaturity = this.expectedMaturityDate;
+        final List<LoanRepaymentScheduleInstallment> newInstallments = repaymentInstallmentsFrom(modifiedLoanSchedule);
+        validateNoDuplicateInstallmentNumbers(newInstallments);
+        this.repaymentScheduleInstallments.clear();
+        newInstallments.forEach(this::addLoanRepaymentScheduleInstallment);
+
+        updateLoanScheduleDependentDerivedFields();
+        updateLoanSummaryDerivedFields();
+        applyAccurals();
+        TrancheScheduleRules.apply(this);
+        TrancheScheduleRules.keepOriginalMaturity(this, originalMaturity);
+    }
+
+    private List<LoanRepaymentScheduleInstallment> repaymentInstallmentsFrom(final LoanScheduleModel modifiedLoanSchedule) {
         final List<LoanRepaymentScheduleInstallment> newInstallments = new ArrayList<>();
         for (final LoanScheduleModelPeriod scheduledLoanInstallment : modifiedLoanSchedule.getPeriods()) {
 
@@ -1464,15 +1477,112 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
                 newInstallments.add(installment);
             }
         }
-        validateNoDuplicateInstallmentNumbers(newInstallments);
-        this.repaymentScheduleInstallments.clear();
-        newInstallments.forEach(this::addLoanRepaymentScheduleInstallment);
+        return newInstallments;
+    }
 
-        updateLoanScheduleDependentDerivedFields();
+    public void replaceRepaymentScheduleForReschedule(final LoanScheduleDTO schedule) {
+        replaceRepaymentScheduleForReschedule(schedule.getInstallments() == null
+                ? repaymentInstallmentsFrom(schedule.getLoanScheduleModel()) : schedule.getInstallments());
+    }
+
+    public void replaceRepaymentScheduleForReschedule(final Collection<LoanRepaymentScheduleInstallment> generated) {
+        final List<LoanRepaymentScheduleInstallment> replacements = new ArrayList<>(generated);
+        final MonetaryCurrency currency = getCurrency();
+        final LocalDate maturity = replacements.stream().filter(i -> !i.isRecalculatedInterestComponent() && !isChargesOnly(i, currency))
+                .map(LoanRepaymentScheduleInstallment::getDueDate).max(Comparator.naturalOrder()).orElse(null);
+        boolean hasChargesAfterMaturity = false;
+        for (final LoanRepaymentScheduleInstallment original : getRepaymentScheduleInstallments()) {
+            if (maturity == null || !original.getDueDate().isAfter(maturity) || !isChargesOnly(original, currency)) {
+                continue;
+            }
+            final var replacement = findByInstallmentNumber(replacements, original.getInstallmentNumber());
+            if (replacement == null) {
+                replacements.add(original);
+            } else if (!replacement.getDueDate().equals(original.getDueDate())
+                    || !replacement.getTotalPrincipalAndInterest(currency).isZero()) {
+                throw overdueChargeScheduleReviewRequired();
+            }
+            hasChargesAfterMaturity = true;
+        }
+        for (final LoanCharge charge : getLoanCharges()) {
+            if (!charge.isOverdueInstallmentCharge()) {
+                continue;
+            }
+            for (final LoanInstallmentCharge allocation : charge.installmentCharges()) {
+                final var installment = allocation.getInstallment();
+                if (installment == null || !existInstallment(replacements, installment.getInstallmentNumber())) {
+                    throw overdueChargeScheduleReviewRequired();
+                }
+            }
+            final var link = charge.getOverdueInstallmentCharge();
+            final var linked = link == null ? null : link.getInstallment();
+            if (linked == null && (!charge.isActive() || !charge.installmentCharges().isEmpty())) {
+                continue;
+            }
+            final var replacement = linked == null ? null : findByInstallmentNumber(replacements, linked.getInstallmentNumber());
+            if (replacement != null) {
+                continue;
+            }
+            final List<LoanRepaymentScheduleInstallment> matches = replacements.stream()
+                    .filter(i -> i.getDueDate().equals(linked == null ? charge.getDueLocalDate() : linked.getDueDate())).toList();
+            if (matches.size() != 1) {
+                throw overdueChargeScheduleReviewRequired();
+            }
+            final var matched = matches.get(0);
+            final var existing = findByInstallmentNumber(getRepaymentScheduleInstallments(), matched.getInstallmentNumber());
+            final var target = existing == null ? matched : existing;
+            if (link == null) {
+                charge.updateOverdueInstallmentCharge(new LoanOverdueInstallmentCharge(charge, target, 1));
+            } else {
+                link.updateLoanRepaymentScheduleInstallment(target);
+            }
+        }
+        replacements.sort(Comparator.comparing(LoanRepaymentScheduleInstallment::getInstallmentNumber));
+        updateLoanSchedule(replacements);
+        if (hasChargesAfterMaturity) {
+            retainMaturityDate(maturity);
+        }
+    }
+
+    public List<LocalDate> getContractualRepaymentDueDates() {
+        final MonetaryCurrency currency = getCurrency();
+        return getRepaymentScheduleInstallments().stream()
+                .filter(installment -> !installment.isRecalculatedInterestComponent() && !isChargesOnly(installment, currency))
+                .map(LoanRepaymentScheduleInstallment::getDueDate).toList();
+    }
+
+    public void updateInterestForPreservedSchedule(final Map<Integer, BigDecimal> interestByInstallment) {
+        final MonetaryCurrency currency = getCurrency();
+        for (final LoanRepaymentScheduleInstallment installment : getRepaymentScheduleInstallments()) {
+            final Integer number = installment.getInstallmentNumber();
+            if (!interestByInstallment.containsKey(number)) {
+                continue;
+            }
+            final Money interestAccountedFor = installment.getInterestCharged(currency).minus(installment.getInterestOutstanding(currency));
+            final BigDecimal interest = interestByInstallment.get(number);
+            if (Money.of(currency, interest).isLessThan(interestAccountedFor)) {
+                throw new GeneralPlatformDomainRuleException("error.msg.loan.reschedule.interest.below.allocated",
+                        "Scheduled interest cannot be reduced below interest already paid, waived or written off");
+            }
+            installment.setInterestCharged(interest);
+            installment.setObligationsMet(installment.getTotalOutstanding(currency).isZero());
+            if (!installment.isObligationsMet()) {
+                installment.setObligationsMetOnDate(null);
+            }
+        }
         updateLoanSummaryDerivedFields();
         applyAccurals();
-        TrancheScheduleRules.apply(this);
-        TrancheScheduleRules.keepOriginalMaturity(this, originalMaturity);
+    }
+
+    private boolean isChargesOnly(final LoanRepaymentScheduleInstallment installment, final MonetaryCurrency currency) {
+        return installment.getTotalPrincipalAndInterest(currency).isZero()
+                && (!installment.getFeeChargesCharged(currency).isZero() || !installment.getPenaltyChargesCharged(currency).isZero()
+                        || !installment.getInstallmentCharges().isEmpty());
+    }
+
+    private GeneralPlatformDomainRuleException overdueChargeScheduleReviewRequired() {
+        return new GeneralPlatformDomainRuleException("error.msg.loan.reschedule.overdue.charge.manual.review",
+                "An overdue charge could not be matched to the repayment schedule. Review this loan manually before rescheduling.");
     }
 
     public void updateLoanSchedule(final Collection<LoanRepaymentScheduleInstallment> newInstallments) {
@@ -2094,10 +2204,16 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
     }
 
     public void recalculateAllCharges() {
+        recalculateAllCharges(false);
+    }
+
+    public void recalculateAllCharges(final boolean preserveOverdueCharges) {
         Set<LoanCharge> charges = this.charges();
         int penaltyWaitPeriod = 0;
         for (final LoanCharge loanCharge : charges) {
-            recalculateLoanCharge(loanCharge, penaltyWaitPeriod);
+            if (!preserveOverdueCharges || !loanCharge.isOverdueInstallmentCharge()) {
+                recalculateLoanCharge(loanCharge, penaltyWaitPeriod);
+            }
         }
         updateSummaryWithTotalFeeChargesDueAtDisbursement(deriveSumTotalOfChargesDueAtDisbursement());
     }
@@ -2179,7 +2295,12 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
             if (overdueInstallmentCharge != null && overdueInstallmentCharge.getInstallment() != null) {
                 Integer installmentNumber = overdueInstallmentCharge.getInstallment().getInstallmentNumber();
                 LoanRepaymentScheduleInstallment installment = fetchRepaymentScheduleInstallment(installmentNumber);
-                overdueInstallmentCharge.updateLoanRepaymentScheduleInstallment(installment);
+                if (installment == null) {
+                    installment = findInstallmentForBrokenOverdueCharge(loanCharge);
+                }
+                if (installment != null) {
+                    overdueInstallmentCharge.updateLoanRepaymentScheduleInstallment(installment);
+                }
             }
         }
     }
@@ -2194,7 +2315,8 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
             return;
         }
         for (final LoanCharge loanCharge : charges) {
-            if (loanCharge == null || !loanCharge.isOverdueInstallmentCharge() || !loanCharge.isActive()) {
+            if (loanCharge == null || !loanCharge.isOverdueInstallmentCharge() || !loanCharge.isActive()
+                    || !loanCharge.installmentCharges().isEmpty()) {
                 continue;
             }
             if (loanCharge.getOverdueInstallmentCharge() != null

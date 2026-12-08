@@ -19,6 +19,7 @@
 package org.apache.fineract.portfolio.loanaccount.rescheduleloan.data;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -81,8 +82,25 @@ class LoanReschedulePendingRequestValidationTest {
 
     @Test
     void rejectsAlreadyApprovedRequestWithReadableMessage() {
+        assertApprovalRejected(LoanStatus.APPROVED, "This reschedule request has already been approved");
+    }
+
+    @Test
+    void rolledBackRequestHasTerminalStatusAndCannotBeApproved() {
+        final LoanRescheduleRequestStatusEnumData status = LoanRescheduleRequestEnumerations
+                .status(LoanStatus.UNDO_LOAN_RESCHEDULE.getValue());
+
+        assertEquals(800L, status.id().longValue());
+        assertEquals("Rolled Back", status.value());
+        assertTrue(status.isRolledBack());
+        assertFalse(status.isPendingApproval());
+        assertFalse(status.isApproved());
+        assertApprovalRejected(LoanStatus.UNDO_LOAN_RESCHEDULE, "This reschedule request has been rolled back");
+    }
+
+    private void assertApprovalRejected(final LoanStatus status, final String message) {
         final LoanRescheduleRequest request = mock(LoanRescheduleRequest.class);
-        when(request.getStatusEnum()).thenReturn(LoanStatus.APPROVED.getValue());
+        when(request.getStatusEnum()).thenReturn(status.getValue());
         when(request.getSubmittedOnDate()).thenReturn(LocalDate.of(2026, 11, 19));
         final String json = "{\"approvedOnDate\":\"19 November 2026\",\"dateFormat\":\"dd MMMM yyyy\",\"locale\":\"en\"}";
         final JsonCommand command = JsonCommand.from(json, JsonParser.parseString(json), new FromJsonHelper(), null, null, null, null, null,
@@ -90,8 +108,7 @@ class LoanReschedulePendingRequestValidationTest {
         final PlatformApiDataValidationException thrown = assertThrows(PlatformApiDataValidationException.class,
                 () -> validator.validateForApproveAction(command, request));
         assertTrue(thrown.getErrors().stream().anyMatch(error -> error.getUserMessageGlobalisationCode()
-                .endsWith("request.is.not.in.submitted.and.pending.state")
-                && "This reschedule request has already been approved".equals(error.getDefaultUserMessage())));
+                .endsWith("request.is.not.in.submitted.and.pending.state") && message.equals(error.getDefaultUserMessage())));
     }
 
     private void validateCreate() {
