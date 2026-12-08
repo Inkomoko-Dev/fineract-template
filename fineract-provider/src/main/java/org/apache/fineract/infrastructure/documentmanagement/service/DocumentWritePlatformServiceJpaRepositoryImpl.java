@@ -41,6 +41,7 @@ import org.apache.fineract.infrastructure.documentmanagement.exception.InvalidEn
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
 import org.apache.fineract.portfolio.client.domain.Client;
 import org.apache.fineract.portfolio.client.domain.ClientRepositoryWrapper;
+import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionAutoStart;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanRepositoryWrapper;
 import org.apache.fineract.portfolio.note.domain.Note;
@@ -71,12 +72,14 @@ public class DocumentWritePlatformServiceJpaRepositoryImpl implements DocumentWr
     private final ClientRepositoryWrapper clientRepositoryWrapper;
     private final LoanRepositoryWrapper loanRepositoryWrapper;
     private final SavingsAccountRepositoryWrapper savingsAccountRepositoryWrapper;
+    private final CreditDecisionAutoStart creditDecisionAutoStart;
 
     @Autowired
     public DocumentWritePlatformServiceJpaRepositoryImpl(final PlatformSecurityContext context, final DocumentRepository documentRepository,
             final ContentRepositoryFactory documentStoreFactory, CodeValueRepositoryWrapper codeValueRepository,
             final NoteRepository noteRepository, final ClientRepositoryWrapper clientRepositoryWrapper,
-            final LoanRepositoryWrapper loanRepositoryWrapper, final SavingsAccountRepositoryWrapper savingsAccountRepositoryWrapper) {
+            final LoanRepositoryWrapper loanRepositoryWrapper, final SavingsAccountRepositoryWrapper savingsAccountRepositoryWrapper,
+            final CreditDecisionAutoStart creditDecisionAutoStart) {
         this.context = context;
         this.documentRepository = documentRepository;
         this.contentRepositoryFactory = documentStoreFactory;
@@ -85,6 +88,7 @@ public class DocumentWritePlatformServiceJpaRepositoryImpl implements DocumentWr
         this.clientRepositoryWrapper = clientRepositoryWrapper;
         this.loanRepositoryWrapper = loanRepositoryWrapper;
         this.savingsAccountRepositoryWrapper = savingsAccountRepositoryWrapper;
+        this.creditDecisionAutoStart = creditDecisionAutoStart;
     }
 
     @Transactional
@@ -134,6 +138,9 @@ public class DocumentWritePlatformServiceJpaRepositoryImpl implements DocumentWr
                     documentCommand.getKivaProfileImage(), documentType);
 
             this.documentRepository.saveAndFlush(document);
+
+            // CGLT-877 D-02: client/loan documents can clear a HELD scoring hold (id photos, business photos, etc.).
+            scheduleHeldAfterDocumentChange(documentCommand.getParentEntityType(), documentCommand.getParentEntityId());
 
             return document.getId();
         } catch (final JpaSystemException | DataIntegrityViolationException dve) {
@@ -195,6 +202,8 @@ public class DocumentWritePlatformServiceJpaRepositoryImpl implements DocumentWr
 
             this.documentRepository.saveAndFlush(documentForUpdate);
 
+            scheduleHeldAfterDocumentChange(documentForUpdate.getParentEntityType(), documentForUpdate.getParentEntityId());
+
             // Create audit trail note if document name was changed
             if (documentCommand.isNameChanged() && previousName != null && !previousName.equals(documentCommand.getName())) {
                 createDocumentRenameAuditNote(documentForUpdate.getParentEntityType(), documentForUpdate.getParentEntityId(),
@@ -227,6 +236,19 @@ public class DocumentWritePlatformServiceJpaRepositoryImpl implements DocumentWr
         final ContentRepository contentRepository = this.contentRepositoryFactory.getRepository(document.storageType());
         contentRepository.deleteFile(document.getLocation());
         return new CommandProcessingResult(document.getId());
+    }
+
+
+    /** CGLT-877 D-02: re-queue held scoring applications when KYC/KYB evidence is stored against a client or loan. */
+    private void scheduleHeldAfterDocumentChange(final String parentEntityType, final Long parentEntityId) {
+        if (parentEntityId == null || parentEntityType == null) {
+            return;
+        }
+        if (DocumentManagementEntity.CLIENTS.name().equalsIgnoreCase(parentEntityType)) {
+            this.creditDecisionAutoStart.scheduleHeldForClient(parentEntityId);
+        } else if (DocumentManagementEntity.LOANS.name().equalsIgnoreCase(parentEntityType)) {
+            this.creditDecisionAutoStart.scheduleIfHeld(parentEntityId);
+        }
     }
 
     private void validateParentEntityType(final DocumentCommand documentCommand) {

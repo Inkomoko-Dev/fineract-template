@@ -434,8 +434,15 @@ public class CreditDecisionLoanService {
                     break; // the engine answered, so there is nothing to retry
                 }
             } catch (final IOException e) {
+                final String detail = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                // Invalid scheme (not http/https) is a configuration error, not a temporary outage — do not retry it.
+                if (detail.toLowerCase(Locale.ROOT).contains("must start with http")) {
+                    breaker.success();
+                    failure = "The decision engine address must start with http:// or https://. Update the connection settings; this request will not be sent again automatically.";
+                    break;
+                }
                 breaker.failure();
-                failure = "The decision engine could not be reached: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                failure = "The decision engine could not be reached: " + detail;
             } catch (final RuntimeException e) {
                 breaker.success(); // not a failure of the engine; release a trial call if this was one
                 throw e;
@@ -892,10 +899,11 @@ public class CreditDecisionLoanService {
         final Integer count = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM m_loan_credit_decision d JOIN m_loan l ON l.id = d.loan_id "
                         + "WHERE d.loan_id = ? AND d.required = TRUE AND ("
-                        + "(l.loan_status_id = ? AND (d.request_status = ? OR (d.request_status = ? AND d.error_message IS NOT NULL) "
-                        + "OR d.send_started_on < ?)) OR (" + REVALIDATION_HOLD_SQL + "))",
+                        + "(l.loan_status_id = ? AND (d.request_status = ? OR d.request_status = ? "
+                        + "OR (d.request_status = ? AND d.error_message IS NOT NULL) OR d.send_started_on < ?)) OR ("
+                        + REVALIDATION_HOLD_SQL + "))",
                 Integer.class, loanId, LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue(), CreditDecisionLoanData.FAILED,
-                CreditDecisionLoanData.NOT_SENT, stale, CreditDecisionLoanData.NOT_SENT);
+                CreditDecisionLoanData.SENT, CreditDecisionLoanData.NOT_SENT, stale, CreditDecisionLoanData.NOT_SENT);
         return count != null && count > 0;
     }
 
@@ -966,17 +974,18 @@ public class CreditDecisionLoanService {
 
     /**
      * The exception queue narrowed by what the user typed (application, customer or request reference, or customer
-     * name), the kind (FAILED, HELD or STUCK), the reason tag (any tag that applies) and the loan product. Blank
+     * name), the kind (FAILED, HELD, STUCK or SENT), the reason tag (any tag that applies) and the loan product. Blank
      * filters are ignored.
      */
     @Transactional(readOnly = true)
     public List<ExceptionData> exceptions(final String search, final String kind, final String reason, final Long productId) {
         final String wantedKind = kind == null || kind.isBlank() ? null : kind.trim().toUpperCase(java.util.Locale.ROOT);
         if (wantedKind != null && !java.util.Set
-                .of(CreditDecisionLoanData.EXCEPTION_FAILED, CreditDecisionLoanData.EXCEPTION_HELD, CreditDecisionLoanData.EXCEPTION_STUCK)
+                .of(CreditDecisionLoanData.EXCEPTION_FAILED, CreditDecisionLoanData.EXCEPTION_HELD, CreditDecisionLoanData.EXCEPTION_STUCK,
+                        CreditDecisionLoanData.EXCEPTION_SENT)
                 .contains(wantedKind)) {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.exception.filter.kind",
-                    "The kind must be FAILED, HELD or STUCK.");
+                    "The kind must be FAILED, HELD, STUCK or SENT.");
         }
         final String wantedReason = reason == null || reason.isBlank() ? null : reason.trim().toUpperCase(java.util.Locale.ROOT);
         final List<ExceptionData> all = queue(search == null || search.isBlank() ? null : search.trim(), productId);
@@ -998,13 +1007,15 @@ public class CreditDecisionLoanService {
         final List<Object> args = new ArrayList<>();
         args.add(LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue());
         args.add(CreditDecisionLoanData.FAILED);
+        args.add(CreditDecisionLoanData.SENT);
         args.add(CreditDecisionLoanData.NOT_SENT);
         args.add(stale);
         args.add(CreditDecisionLoanData.NOT_SENT);
         final StringBuilder where = new StringBuilder(
                 "WHERE d.required = TRUE AND ("
-                        + "(l.loan_status_id = ? AND (d.request_status = ? OR (d.request_status = ? AND d.error_message IS NOT NULL) "
-                        + "OR d.send_started_on < ?)) OR (" + REVALIDATION_HOLD_SQL + ")) ");
+                        + "(l.loan_status_id = ? AND (d.request_status = ? OR d.request_status = ? "
+                        + "OR (d.request_status = ? AND d.error_message IS NOT NULL) OR d.send_started_on < ?)) OR ("
+                        + REVALIDATION_HOLD_SQL + ")) ");
         if (!scope.covers(".")) {
             final OfficeAccessPredicate access = scope.predicate("co.hierarchy", "go.hierarchy");
             sql.append("LEFT JOIN m_office co ON co.id = c.office_id LEFT JOIN m_group g ON g.id = l.group_id "
@@ -1031,11 +1042,21 @@ public class CreditDecisionLoanService {
                 (rs, i) -> {
                     final Timestamp claimed = rs.getTimestamp("send_started_on");
                     final String status = rs.getString("request_status");
-                    final String kind = claimed != null && claimed.before(stale) ? CreditDecisionLoanData.EXCEPTION_STUCK
-                            : CreditDecisionLoanData.FAILED.equals(status) ? CreditDecisionLoanData.EXCEPTION_FAILED
-                                    : CreditDecisionLoanData.EXCEPTION_HELD;
-                    final String message = CreditDecisionLoanData.EXCEPTION_STUCK.equals(kind)
-                            ? "A send began and never finished. It can be sent again." : rs.getString("error_message");
+                    final String kind;
+                    final String message;
+                    if (claimed != null && claimed.before(stale)) {
+                        kind = CreditDecisionLoanData.EXCEPTION_STUCK;
+                        message = "A send began and never finished. It can be sent again.";
+                    } else if (CreditDecisionLoanData.FAILED.equals(status)) {
+                        kind = CreditDecisionLoanData.EXCEPTION_FAILED;
+                        message = rs.getString("error_message");
+                    } else if (CreditDecisionLoanData.SENT.equals(status)) {
+                        kind = CreditDecisionLoanData.EXCEPTION_SENT;
+                        message = "Sent to the decision engine and waiting for a scoring decision.";
+                    } else {
+                        kind = CreditDecisionLoanData.EXCEPTION_HELD;
+                        message = rs.getString("error_message");
+                    }
                     return ExceptionData.builder().loanId(rs.getLong("loan_id")).applicationRef(rs.getString("account_no"))
                             .customerRef(rs.getString("client_account_no")).productName(rs.getString("product_name")).kind(kind)
                             .message(message).failureCount(rs.getInt("failure_count")).lastAttemptOn(iso(rs.getTimestamp("last_attempt_on")))
