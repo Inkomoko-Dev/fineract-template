@@ -1089,25 +1089,42 @@ public class CreditDecisionLoanFacts {
         }
 
         /**
-         * Idea-stage ({@code is_idea_client = true}) uses first projected month amounts. Running ({@code false}) uses
-         * Month0 actuals. Before Due Diligence the flag is unset: send Month0 Actual when those rows exist (CGLT-880
-         * D-01), and never label the assessment Projected just because projection rows were generated (D-04).
+         * Idea / Running for cashflow before Due Diligence writes {@code is_idea_client}. Same rule as
+         * {@link #businessStage()}: a future business start date is Idea; today or earlier is Running; unknown when no
+         * start date is held.
+         */
+        private Boolean inferredIdeaBeforeDueDiligence() {
+            final LocalDate started = businessStartDate();
+            if (started == null) {
+                return null;
+            }
+            return started.isAfter(today);
+        }
+
+        /**
+         * Idea-stage uses first projected month amounts — never historical Month0 labelled Actual (CGLT-880 D-07).
+         * Running uses Month0 actuals. Before Due Diligence the flag is unset: infer Idea/Running from the business start
+         * date (same as {@code businessStage}); when that is also unknown, send Month0 Actual when those rows exist
+         * (D-01). Projection rows alone never force Projected (D-04).
          */
         private void loadCashflow() {
             if (cashflowLoaded) {
                 return;
             }
             cashflowLoaded = true;
-            final Boolean flag = ideaClientFlag();
+            Boolean idea = ideaClientFlag();
+            if (idea == null) {
+                idea = inferredIdeaBeforeDueDiligence();
+            }
             final boolean useProjected;
-            if (Boolean.TRUE.equals(flag)) {
+            if (Boolean.TRUE.equals(idea)) {
                 useProjected = true;
                 cachedAssessmentType = "Projected";
-            } else if (Boolean.FALSE.equals(flag)) {
+            } else if (Boolean.FALSE.equals(idea)) {
                 useProjected = false;
                 cachedAssessmentType = "Actual";
             } else {
-                // Flag not written yet (Review Application send). Prefer Actual Month0; omit when none exist.
+                // Stage unknown at Review Application. Prefer Actual Month0; omit when none exist (D-01).
                 useProjected = false;
                 if (!hasActualMonth0Rows()) {
                     cachedAssessmentType = null;
@@ -1116,6 +1133,7 @@ public class CreditDecisionLoanFacts {
                 cachedAssessmentType = "Actual";
             }
             if (useProjected) {
+                // Idea: projections only — never fall back to Month0 actuals (D-07).
                 cachedSales = projectedSum(
                         "cashFlowT.code_value = 'INCOME' AND particularT.code_value IN ('Sales Income', 'Other Income')");
                 cachedExpenses = projectedSum(
