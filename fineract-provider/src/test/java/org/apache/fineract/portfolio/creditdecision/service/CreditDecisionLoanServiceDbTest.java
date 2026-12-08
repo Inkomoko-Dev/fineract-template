@@ -1228,6 +1228,9 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(CreditDecisionReasonCodes.REVALIDATION_ARREARS, CreditDecisionReasonCodes.forException(
                 CreditDecisionLoanData.EXCEPTION_HELD, jdbc.queryForObject(
                         "SELECT error_message FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId)));
+        // CGLT-876 D-11: after a failed recheck, GO must not still look routable to the last IC level
+        assertFalse(service.routesToLastIcReview(loanId));
+        assertFalse(service.revalidateAutomation(loanId), "already held — revalidation stays false");
     }
 
     @Test
