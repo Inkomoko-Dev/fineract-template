@@ -4672,12 +4672,13 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
         }
 
         public String loanTransactionNotPostedToOdoo() {
+            // LEFT JOIN address so loans without a client address are not permanently skipped from Odoo JE sync.
             return "DISTINCT gl.loan_transaction_id AS loanTransactionId, gl.entity_id AS loanId, ml.currency_code as currency, mlt.transaction_date as transactionDate, "
                     + "mlt.transaction_type_enum AS transactionType, mlt.is_reversed AS isReversed, ml.account_no as loanAccountNo, mc.office_id as office,ml.fund_id as fundId, ma.location "
                     + "FROM acc_gl_journal_entry gl " + "INNER JOIN m_loan_transaction mlt on gl.loan_transaction_id = mlt.id "
                     + "INNER JOIN m_loan ml on mlt.loan_id = ml.id " + "INNER JOIN m_client mc on ml.client_id = mc.id "
-                    + "INNER JOIN m_client_address mca on ml.client_id = mca.client_id "
-                    + "INNER JOIN m_address ma on mca.address_id  = ma.id " + "WHERE gl.is_oddo_posted = false "
+                    + "LEFT JOIN m_client_address mca on ml.client_id = mca.client_id "
+                    + "LEFT JOIN m_address ma on mca.address_id  = ma.id " + "WHERE gl.is_oddo_posted = false "
                     + "AND mc.is_odoo_customer_posted = true " + "AND odoo_customer_id IS NOT NULL "
                     + "AND mlt.transaction_type_enum IN (1,2,4,5,6,8,9,10,19,20,26,27,31,32,33) " + "AND ml.currency_code NOT IN ('ETB') ";
 

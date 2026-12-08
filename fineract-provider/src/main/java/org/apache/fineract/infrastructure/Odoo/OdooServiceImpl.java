@@ -1111,16 +1111,21 @@ public class OdooServiceImpl implements OdooService {
         return response;
     }
 
+    private static final int ODOO_JOURNAL_SYNC_BATCH_SIZE = 500;
+    private static final int ODOO_JOURNAL_SYNC_MAX_ERRORS = 50;
+
     @Override
     @CronTarget(jobName = JobName.POST_JOURNAL_ENTRY_TO_ODDO)
     public void postJournalEntryToOddo() throws JobExecutionException {
         Boolean isOdooEnabled = this.configurationDomainService.isOdooIntegrationEnabled();
         List<Throwable> errors = new ArrayList<>();
         if (isOdooEnabled) {
-            // get loan accounts with transactions not posted to Odoo
+            // Bound each cron run so an unbounded backlog cannot overrun the overnight window.
             List<LoanTransactionNotPostedToOdooInstanceData> loanTransactionNotPostedToOdooInstanceData = loanReadPlatformService
-                    .retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo();
-            LOG.trace("Loan Transaction Not Posted to Odoo " + loanTransactionNotPostedToOdooInstanceData.toString());
+                    .retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo(null, null, null, null, null,
+                            ODOO_JOURNAL_SYNC_BATCH_SIZE);
+            LOG.info("Odoo journal sync batch size requested={}, fetched={}", ODOO_JOURNAL_SYNC_BATCH_SIZE,
+                    loanTransactionNotPostedToOdooInstanceData == null ? 0 : loanTransactionNotPostedToOdooInstanceData.size());
             if (!CollectionUtils.isEmpty(loanTransactionNotPostedToOdooInstanceData)) {
                 getTransactions(loanTransactionNotPostedToOdooInstanceData, errors, 0);
             }
@@ -1140,9 +1145,22 @@ public class OdooServiceImpl implements OdooService {
     private int getTransactions(List<LoanTransactionNotPostedToOdooInstanceData> loanTransactionNotPostedToOdooInstanceData, List<Throwable> errors, int transactions) {
 
         LOG.debug("Number of Transactions to post: {}", loanTransactionNotPostedToOdooInstanceData.size());
+        final List<Long> transactionIds = loanTransactionNotPostedToOdooInstanceData.stream()
+                .map(LoanTransactionNotPostedToOdooInstanceData::getLoanTransactionId).collect(Collectors.toList());
+        final Map<Long, List<JournalEntry>> journalEntriesByTransactionId = CollectionUtils.isEmpty(transactionIds)
+                ? Collections.emptyMap()
+                : this.journalEntryRepository.findJournalEntriesByIsOddoPostedAndLoanTransactionIds(false, transactionIds).stream()
+                        .filter(entry -> entry.getLoanTransaction() != null)
+                        .collect(Collectors.groupingBy(entry -> entry.getLoanTransaction().getId()));
+
         for (LoanTransactionNotPostedToOdooInstanceData transaction : loanTransactionNotPostedToOdooInstanceData) {
-            List<JournalEntry> JE = this.journalEntryRepository.findJournalEntriesByIsOddoPosted(false,
-                    transaction.getLoanTransactionId());
+            if (errors.size() >= ODOO_JOURNAL_SYNC_MAX_ERRORS) {
+                errors.add(new IllegalStateException(
+                        "Odoo journal sync aborted after " + ODOO_JOURNAL_SYNC_MAX_ERRORS + " errors in one batch"));
+                break;
+            }
+            List<JournalEntry> JE = journalEntriesByTransactionId.getOrDefault(transaction.getLoanTransactionId(),
+                    Collections.emptyList());
             postJournalEntries(errors, JE, transaction.getLoanTransactionId(), transaction.getTransactionType(),
                     transaction.getIsReversed(), transaction.getLoanAccountNo(), transaction.getLocation(),transaction.getFundId());
             transactions +=1;

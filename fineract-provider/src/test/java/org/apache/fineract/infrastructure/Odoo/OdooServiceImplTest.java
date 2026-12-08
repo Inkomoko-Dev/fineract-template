@@ -168,16 +168,16 @@ public class OdooServiceImplTest {
     }
 
     @Test
-    public void scheduledJournalPostingFetchesAllUnpostedTransactions() throws JobExecutionException {
+    public void scheduledJournalPostingFetchesBoundedUnpostedBatch() throws JobExecutionException {
         given(configurationDomainService.isOdooIntegrationEnabled()).willReturn(true);
-        given(loanReadPlatformService.retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo())
-                .willReturn(Collections.emptyList());
+        given(loanReadPlatformService.retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo(isNull(), isNull(), isNull(), isNull(),
+                isNull(), eq(500))).willReturn(Collections.emptyList());
 
         odooService.postJournalEntryToOddo();
 
-        verify(loanReadPlatformService).retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo();
-        verify(loanReadPlatformService, never()).retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo(any(LocalDate.class),
-                any(LocalDate.class), isNull(), isNull());
+        verify(loanReadPlatformService).retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo(isNull(), isNull(), isNull(), isNull(),
+                isNull(), eq(500));
+        verify(loanReadPlatformService, never()).retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo();
     }
 
     // AfterCommitExecutor.execute is static, so it runs its real "no active transaction ->
