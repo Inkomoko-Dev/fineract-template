@@ -34,10 +34,10 @@ import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
-import okhttp3.Response;
 import org.apache.fineract.infrastructure.core.api.JsonCommand;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResultBuilder;
+import org.apache.fineract.infrastructure.core.exception.AbstractPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.creditbureau.data.CRBREPORTTYPES;
@@ -73,6 +73,7 @@ import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Service;
 
@@ -99,6 +100,10 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
     @Autowired
     private final Environment env;
 
+    @Autowired
+    @Qualifier("crbVerificationHttpClient")
+    private OkHttpClient crbVerificationHttpClient;
+
     @Override
     public CommandProcessingResult loanVerificationToMetropolKenya(Long loanId, JsonCommand command) {
         Loan loan = this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId);
@@ -117,24 +122,32 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
             return new CommandProcessingResultBuilder() //
                     .withCommandId(command.commandId()) //
                     .withEntityId(clientObj.getId()).withResourceIdAsString(recentReportId.get().toString()) //
+                    .with(this.crbDuplicateRequestGuard.changes(recentReportId.get(), true)) //
                     .build();
         }
         MetropolCrbIdentityReport metropolCrbIdentityReport = null;
+        CrbBureauAttempt attempt = this.crbDuplicateRequestGuard.newAttempt(CrbRequestType.METROPOL_IDENTITY, loanId, clientObj.getId());
         try {
             if (clientObj.getLegalForm().equals(LegalForm.PERSON.getValue())) {
                 individualClient = this.verificationReadPlatformService.retrieveConsumer(clientObj.getId());
-                metropolCrbIdentityReport = verifyIdentityDocument(individualClient.getNationalID(), loan, clientObj, "001");
+                metropolCrbIdentityReport = verifyIdentityDocument(individualClient.getNationalID(), loan, clientObj, "001", attempt);
             } else {
                 corporateClient = this.verificationReadPlatformService.retrieveCorporate(clientObj.getId());
-                metropolCrbIdentityReport = verifyIdentityDocument(corporateClient.getCompanyRegNo(), loan, clientObj, "005");
+                metropolCrbIdentityReport = verifyIdentityDocument(corporateClient.getCompanyRegNo(), loan, clientObj, "005", attempt);
             }
+        } catch (AbstractPlatformDomainRuleException e) {
+            this.crbDuplicateRequestGuard.failed(attempt, e);
+            throw e;
         } catch (Exception e) {
-            throw new GeneralPlatformDomainRuleException("Verification failed with error: ", e.getMessage());
+            this.crbDuplicateRequestGuard.failed(attempt, e);
+            throw new GeneralPlatformDomainRuleException("error.msg.crb.metropol.identity.failed",
+                    "The " + CrbRequestType.METROPOL_IDENTITY.getLabel() + " failed: " + CrbDuplicateRequestGuard.reason(e));
         }
-        this.crbDuplicateRequestGuard.complete(CrbRequestType.METROPOL_IDENTITY, loanId, metropolCrbIdentityReport.getId());
+        this.crbDuplicateRequestGuard.succeeded(attempt, metropolCrbIdentityReport.getId());
         return new CommandProcessingResultBuilder() //
                 .withCommandId(command.commandId()) //
                 .withEntityId(clientObj.getId()).withResourceIdAsString(metropolCrbIdentityReport.getId().toString()) //
+                .with(this.crbDuplicateRequestGuard.changes(metropolCrbIdentityReport.getId(), false)) //
                 .build();
     }
 
@@ -156,24 +169,32 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
             return new CommandProcessingResultBuilder() //
                     .withCommandId(command.commandId()) //
                     .withEntityId(clientObj.getId()).withResourceIdAsString(recentReportId.get().toString()) //
+                    .with(this.crbDuplicateRequestGuard.changes(recentReportId.get(), true)) //
                     .build();
         }
         MetropolCrbCreditInfoEnhancedReport metropolCrbCreditInfoEnhancedReport = null;
+        CrbBureauAttempt attempt = this.crbDuplicateRequestGuard.newAttempt(CrbRequestType.METROPOL_CREDIT_INFO_ENHANCED, loanId, clientObj.getId());
         try {
             if (clientObj.getLegalForm().equals(LegalForm.PERSON.getValue())) {
                 individualClient = this.verificationReadPlatformService.retrieveConsumer(clientObj.getId());
-                metropolCrbCreditInfoEnhancedReport = verifyCreditInfoEnhanced(individualClient.getNationalID(), loan, clientObj, "001");
+                metropolCrbCreditInfoEnhancedReport = verifyCreditInfoEnhanced(individualClient.getNationalID(), loan, clientObj, "001", attempt);
             } else {
                 corporateClient = this.verificationReadPlatformService.retrieveCorporate(clientObj.getId());
-                metropolCrbCreditInfoEnhancedReport = verifyCreditInfoEnhanced(corporateClient.getCompanyRegNo(), loan, clientObj, "005");
+                metropolCrbCreditInfoEnhancedReport = verifyCreditInfoEnhanced(corporateClient.getCompanyRegNo(), loan, clientObj, "005", attempt);
             }
+        } catch (AbstractPlatformDomainRuleException e) {
+            this.crbDuplicateRequestGuard.failed(attempt, e);
+            throw e;
         } catch (Exception e) {
-            throw new GeneralPlatformDomainRuleException("Credit Info Enhanced report failed with error: ", e.getMessage());
+            this.crbDuplicateRequestGuard.failed(attempt, e);
+            throw new GeneralPlatformDomainRuleException("error.msg.crb.metropol.credit.info.enhanced.failed",
+                    "The " + CrbRequestType.METROPOL_CREDIT_INFO_ENHANCED.getLabel() + " failed: " + CrbDuplicateRequestGuard.reason(e));
         }
-        this.crbDuplicateRequestGuard.complete(CrbRequestType.METROPOL_CREDIT_INFO_ENHANCED, loanId, metropolCrbCreditInfoEnhancedReport.getId());
+        this.crbDuplicateRequestGuard.succeeded(attempt, metropolCrbCreditInfoEnhancedReport.getId());
         return new CommandProcessingResultBuilder() //
                 .withCommandId(command.commandId()) //
                 .withEntityId(clientObj.getId()).withResourceIdAsString(metropolCrbCreditInfoEnhancedReport.getId().toString()) //
+                .with(this.crbDuplicateRequestGuard.changes(metropolCrbCreditInfoEnhancedReport.getId(), false)) //
                 .build();
     }
 
@@ -195,28 +216,36 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
             return new CommandProcessingResultBuilder() //
                     .withCommandId(command.commandId()) //
                     .withEntityId(clientObj.getId()).withResourceIdAsString(recentReportId.get().toString()) //
+                    .with(this.crbDuplicateRequestGuard.changes(recentReportId.get(), true)) //
                     .build();
         }
         MetropolCrbCreditInfoEnhancedReport metropolCrbCreditInfoEnhancedReport = null;
+        CrbBureauAttempt attempt = this.crbDuplicateRequestGuard.newAttempt(CrbRequestType.METROPOL_REPORT_JSON, loanId, clientObj.getId());
         try {
             if (clientObj.getLegalForm().equals(LegalForm.PERSON.getValue())) {
                 individualClient = this.verificationReadPlatformService.retrieveConsumer(clientObj.getId());
-                metropolCrbCreditInfoEnhancedReport = verifyReportJson(individualClient.getNationalID(), loan, clientObj, "001");
+                metropolCrbCreditInfoEnhancedReport = verifyReportJson(individualClient.getNationalID(), loan, clientObj, "001", attempt);
             } else {
                 corporateClient = this.verificationReadPlatformService.retrieveCorporate(clientObj.getId());
-                metropolCrbCreditInfoEnhancedReport = verifyReportJson(corporateClient.getCompanyRegNo(), loan, clientObj, "005");
+                metropolCrbCreditInfoEnhancedReport = verifyReportJson(corporateClient.getCompanyRegNo(), loan, clientObj, "005", attempt);
             }
+        } catch (AbstractPlatformDomainRuleException e) {
+            this.crbDuplicateRequestGuard.failed(attempt, e);
+            throw e;
         } catch (Exception e) {
-            throw new GeneralPlatformDomainRuleException("Report Json failed with error: ", e.getMessage());
+            this.crbDuplicateRequestGuard.failed(attempt, e);
+            throw new GeneralPlatformDomainRuleException("error.msg.crb.metropol.report.json.failed",
+                    "The " + CrbRequestType.METROPOL_REPORT_JSON.getLabel() + " failed: " + CrbDuplicateRequestGuard.reason(e));
         }
-        this.crbDuplicateRequestGuard.complete(CrbRequestType.METROPOL_REPORT_JSON, loanId, metropolCrbCreditInfoEnhancedReport.getId());
+        this.crbDuplicateRequestGuard.succeeded(attempt, metropolCrbCreditInfoEnhancedReport.getId());
         return new CommandProcessingResultBuilder() //
                 .withCommandId(command.commandId()) //
                 .withEntityId(clientObj.getId()).withResourceIdAsString(metropolCrbCreditInfoEnhancedReport.getId().toString()) //
+                .with(this.crbDuplicateRequestGuard.changes(metropolCrbCreditInfoEnhancedReport.getId(), false)) //
                 .build();
     }
 
-    private MetropolCrbIdentityReport verifyIdentityDocument(String documentId, Loan loan, Client client, String identityType)
+    private MetropolCrbIdentityReport verifyIdentityDocument(String documentId, Loan loan, Client client, String identityType, CrbBureauAttempt attempt)
             throws NoSuchAlgorithmException, IOException {
         CrbKenyaMetropolRequestData requestData = new CrbKenyaMetropolRequestData(1, documentId, identityType);
         String jsonPayload = convertRequestPayloadToJson(requestData);
@@ -225,14 +254,14 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
         String hash = generateHash(jsonPayload, timestamp);
 
         JsonObject jsonResponse = sendRequest(getConfigProperty("fineract.integrations.metropol.crb.rest.clientVerify"), jsonPayload,
-                timestamp, hash, loan, client);
+                timestamp, hash, attempt);
 
         MetropolCrbIdentityReport metropolCrbIdentityReport = getMetropolCrbIdentityReport(jsonResponse, loan, client);
         metropolCrbIdentityReport = metropolCrbIdentityVerificationRepository.saveAndFlush(metropolCrbIdentityReport);
         return metropolCrbIdentityReport;
     }
 
-    private MetropolCrbCreditInfoEnhancedReport verifyCreditInfoEnhanced(String documentId, Loan loan, Client client, String identityType)
+    private MetropolCrbCreditInfoEnhancedReport verifyCreditInfoEnhanced(String documentId, Loan loan, Client client, String identityType, CrbBureauAttempt attempt)
             throws NoSuchAlgorithmException, IOException {
         CrbKenyaMetropolRequestData requestData = new CrbKenyaMetropolRequestData(10, "45555", documentId, identityType,
                 loan.getApprovedPrincipal().intValue(), 1);
@@ -242,7 +271,7 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
         String hash = generateHash(jsonPayload, timestamp);
 
         JsonObject jsonResponse = sendRequest(getConfigProperty("fineract.integrations.metropol.crb.rest.clientVerifyCreditInfoEnhanced"),
-                jsonPayload, timestamp, hash, loan, client);
+                jsonPayload, timestamp, hash, attempt);
 
         MetropolCrbCreditInfoEnhancedReport crbCreditInfoEnhancedReport = getMetropolCrbCreditInfoEnhancedReport(jsonResponse, loan, client,
                 CRBREPORTTYPES.CREDIT_INFO_ENHANCED.name());
@@ -260,32 +289,16 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
         return crbCreditInfoEnhancedReport;
     }
 
-    private JsonObject sendRequest(String urlStr, String payload, String timestamp, String hash, Loan loan, Client client)
-            throws IOException {
-        OkHttpClient httpClient = new OkHttpClient();
-
+    private JsonObject sendRequest(String urlStr, String payload, String timestamp, String hash, CrbBureauAttempt attempt) {
         RequestBody requestBody = RequestBody.create(MediaType.parse(FORM_URL_CONTENT_TYPE), payload);
         Request request = new Request.Builder().url(urlStr).post(requestBody)
                 .addHeader("X-METROPOL-REST-API-KEY", getConfigProperty("fineract.integrations.metropol.crb.rest.publicKey"))
                 .addHeader("X-METROPOL-REST-API-HASH", hash).addHeader("X-METROPOL-REST-API-TIMESTAMP", timestamp)
                 .addHeader("Content-Type", "application/json").build();
 
-        Response response = httpClient.newCall(request).execute();
-
-        if (response.isSuccessful()) {
-
-            String resObject = response.body().string();
-            LOG.info("Response from Metropol CRB: " + resObject);
-            return JsonParser.parseString(resObject).getAsJsonObject();
-        } else {
-            String resObject = response.body().string();
-
-                LOG.info("Response from Metropol CRB: " + response.code() + ":" + response.message() + ";" + response);
-                throw new GeneralPlatformDomainRuleException("error.msg.loan.credit.info.enhanced.failed",
-                        "Credit Info Enhanced failed with error: " + response.code() + ":" + response.message() + ""+resObject);
-
-        }
-
+        String resObject = this.crbDuplicateRequestGuard.send(attempt, this.crbVerificationHttpClient, request);
+        LOG.info("Response from Metropol CRB: " + resObject);
+        return JsonParser.parseString(resObject).getAsJsonObject();
     }
 
     @NotNull
@@ -539,7 +552,7 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
         }
     }
 
-    private MetropolCrbCreditInfoEnhancedReport verifyReportJson(String documentId, Loan loan, Client client, String identityType)
+    private MetropolCrbCreditInfoEnhancedReport verifyReportJson(String documentId, Loan loan, Client client, String identityType, CrbBureauAttempt attempt)
             throws NoSuchAlgorithmException, IOException {
         CrbKenyaMetropolRequestData requestData = new CrbKenyaMetropolRequestData(5, documentId, identityType,
                 loan.getApprovedPrincipal().intValue(), 1);
@@ -549,7 +562,7 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
         String hash = generateHash(jsonPayload, timestamp);
 
         JsonObject jsonResponse = sendRequest(getConfigProperty("fineract.integrations.metropol.crb.rest.reportJson"), jsonPayload,
-                timestamp, hash, loan, client);
+                timestamp, hash, attempt);
 
         MetropolCrbCreditInfoEnhancedReport crbCreditInfoEnhancedReport = getMetropolCrbCreditInfoEnhancedReport(jsonResponse, loan, client,
                 CRBREPORTTYPES.JSON_REPORT.name());

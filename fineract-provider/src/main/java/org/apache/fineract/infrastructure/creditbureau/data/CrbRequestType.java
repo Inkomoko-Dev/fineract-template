@@ -20,6 +20,18 @@ package org.apache.fineract.infrastructure.creditbureau.data;
 
 public enum CrbRequestType {
 
-    TRANSUNION_RWANDA, METROPOL_IDENTITY, METROPOL_CREDIT_INFO_ENHANCED, METROPOL_REPORT_JSON;
+    TRANSUNION_RWANDA("TransUnion Rwanda CRB verification"), //
+    METROPOL_IDENTITY("Metropol identity verification"), //
+    METROPOL_CREDIT_INFO_ENHANCED("Metropol Credit Info Enhanced report"), //
+    METROPOL_REPORT_JSON("Metropol credit report (JSON)");
 
+    private final String label;
+
+    CrbRequestType(String label) {
+        this.label = label;
+    }
+
+    public String getLabel() {
+        return label;
+    }
 }

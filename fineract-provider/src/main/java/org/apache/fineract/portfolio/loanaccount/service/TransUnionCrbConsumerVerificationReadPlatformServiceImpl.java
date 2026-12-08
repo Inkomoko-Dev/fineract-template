@@ -30,6 +30,7 @@ import org.apache.fineract.portfolio.loanaccount.data.TransUnionRwandaCorporateV
 import org.apache.fineract.portfolio.loanaccount.data.TransUnionRwandaCrbAccountReportData;
 import org.apache.fineract.portfolio.loanaccount.data.TransUnionRwandaCrbReportData;
 import org.apache.fineract.portfolio.loanaccount.data.TransUnionRwandaCrbSummaryReportData;
+import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Service;
@@ -58,7 +59,11 @@ public class TransUnionCrbConsumerVerificationReadPlatformServiceImpl implements
     public TransUnionRwandaCrbReportData fetchCrbReportForTransUnion(Integer loanId) {
         final ClientCrbReportMapper mapper = new ClientCrbReportMapper();
         final String sql = "SELECT " + mapper.schema() + " order by h.id DESC LIMIT 1 ";
-        return this.jdbcTemplate.queryForObject(sql, mapper, new Object[] { loanId });
+        try {
+            return this.jdbcTemplate.queryForObject(sql, mapper, new Object[] { loanId });
+        } catch (final EmptyResultDataAccessException e) {
+            return null;
+        }
     }
 
     @Override
