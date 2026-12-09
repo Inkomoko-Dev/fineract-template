@@ -23,9 +23,11 @@ import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -38,6 +40,7 @@ import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidati
 import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.jobs.annotation.CronTarget;
+import org.apache.fineract.infrastructure.jobs.exception.JobExecutionException;
 import org.apache.fineract.infrastructure.jobs.service.JobExecuter;
 import org.apache.fineract.infrastructure.jobs.service.JobName;
 import org.apache.fineract.infrastructure.jobs.service.JobRunner;
@@ -81,7 +84,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.CollectionUtils;
 
 @Service
@@ -110,6 +116,9 @@ public class LoanScheduleCalculationPlatformServiceImpl implements LoanScheduleC
 
     @Autowired
     private LoanTransactionReprocessRepository loanTransactionReprocessRepository;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
 
     @Autowired
     public LoanScheduleCalculationPlatformServiceImpl(final CalculateLoanScheduleQueryFromApiJsonHelper fromApiJsonDeserializer,
@@ -445,49 +454,85 @@ public class LoanScheduleCalculationPlatformServiceImpl implements LoanScheduleC
 
     @Override
     @CronTarget(jobName = JobName.REPROCESS_LOAN_TRANSACTIONS)
-    public void reprocessLoanTransactionsAndSchedule() {
-        // Get all loans
+    public void reprocessLoanTransactionsAndSchedule() throws JobExecutionException {
         final List<Pair<Long, Long>> loanIds = this.loanReadPlatformService.getLoansForReprocessing();
-        jobExecuter.executeJob(loanIds, new LoanTransactionReprocessRunner());
+        final List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
+        final TransactionTemplate perItemTx = new TransactionTemplate(this.transactionManager);
+        perItemTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        jobExecuter.executeJob(loanIds, new LoanTransactionReprocessRunner(errors, perItemTx));
+        if (!errors.isEmpty()) {
+            throw new JobExecutionException(errors);
+        }
+    }
+
+    private void reprocessOneLoan(final Pair<Long, Long> loanPair, final List<Throwable> errors, final TransactionTemplate perItemTx) {
+        final long startTime = System.currentTimeMillis();
+        final Long reprocessId = loanPair.getLeft();
+        final Long loanId = loanPair.getRight();
+
+        final Optional<LoanTransactionReprocess> reprocessOptional = this.loanTransactionReprocessRepository.findById(reprocessId);
+        if (reprocessOptional.isEmpty()) {
+            final String message = "Loan transaction reprocess record not found for id " + reprocessId;
+            LOG.error(message);
+            errors.add(new IllegalStateException(message));
+            return;
+        }
+
+        Throwable failure = null;
+        String exceptionString = null;
+        try {
+            perItemTx.executeWithoutResult(status -> {
+                final Loan loan = this.loanAssembler.assembleFrom(loanId);
+                loan.restoreLoanScheduleAndTransactions();
+                this.loanRepository.save(loan);
+            });
+        } catch (final RuntimeException ex) {
+            failure = ex;
+            exceptionString = ex.getMessage();
+            LOG.error("Error occured while reprocessing loan reprocess id {} and loan id {}", reprocessId, loanId, ex);
+        }
+
+        final long duration = System.currentTimeMillis() - startTime;
+        final String capturedExceptionString = exceptionString;
+        final boolean success = failure == null;
+        try {
+            perItemTx.executeWithoutResult(status -> {
+                final LoanTransactionReprocess reprocess = this.loanTransactionReprocessRepository.findById(reprocessId)
+                        .orElseThrow(() -> new IllegalStateException("Loan transaction reprocess record not found for id " + reprocessId));
+                reprocess.setExceptionMessage(capturedExceptionString);
+                reprocess.setProcessDuration(duration);
+                reprocess.setProcessedOnDate(DateUtils.getLocalDateTimeOfTenant());
+                if (success) {
+                    reprocess.setProcessed(true);
+                }
+                this.loanTransactionReprocessRepository.save(reprocess);
+            });
+        } catch (final RuntimeException ex) {
+            LOG.error("Failed to persist reprocess outcome for reprocess id {}", reprocessId, ex);
+            errors.add(ex);
+            return;
+        }
+
+        if (failure != null) {
+            errors.add(failure);
+        }
     }
 
     private class LoanTransactionReprocessRunner implements JobRunner<List<Pair<Long, Long>>> {
 
+        private final List<Throwable> errors;
+        private final TransactionTemplate perItemTx;
+
+        LoanTransactionReprocessRunner(final List<Throwable> errors, final TransactionTemplate perItemTx) {
+            this.errors = errors;
+            this.perItemTx = perItemTx;
+        }
+
         @Override
-        public void runJob(List<Pair<Long, Long>> loanIds, StringBuilder sb) {
-
+        public void runJob(final List<Pair<Long, Long>> loanIds, final StringBuilder sb) {
             if (!loanIds.isEmpty()) {
-
-                loanIds.forEach(loanPair -> {
-                    final Long startTime = System.currentTimeMillis();
-                    final Long loanId = loanPair.getRight();
-                    final Long reprocessId = loanPair.getLeft();
-
-                    LoanTransactionReprocess reprocess = loanTransactionReprocessRepository.findById(reprocessId).get();
-                    String exceptionString = null;
-                    try {
-                        final Loan loan = loanAssembler.assembleFrom(loanId);
-                        // ScheduleGeneratorDTO scheduleGeneratorDTO = loanUtilService.buildScheduleGeneratorDTO(loan,
-                        // null);
-                        loan.restoreLoanScheduleAndTransactions();
-                        loanRepository.save(loan);
-
-                    } catch (Exception e) {
-                        LOG.error("Error occured while reprocessing loan with id " + reprocessId + " and exception is " + e.getMessage());
-                        exceptionString = e.getMessage();
-                    } finally {
-                        final Long endTime = System.currentTimeMillis();
-                        final Long duration = endTime - startTime;
-                        reprocess.setExceptionMessage(exceptionString);
-                        reprocess.setProcessDuration(duration);
-                        reprocess.setProcessed(true);
-                        reprocess.setProcessedOnDate(DateUtils.getLocalDateTimeOfTenant());
-
-                    }
-                });
-
+                loanIds.forEach(loanPair -> reprocessOneLoan(loanPair, this.errors, this.perItemTx));
             }
-
         }
     }
 }

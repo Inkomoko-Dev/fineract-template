@@ -21,6 +21,7 @@ package org.apache.fineract.portfolio.loanaccount.loanschedule.service;
 
 import java.time.LocalDate;
 import java.util.HashMap;
+import java.util.Optional;
 import java.util.concurrent.Callable;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
@@ -68,7 +69,13 @@ public class LoanReprocessorTask implements Callable<String> {
         final Long loanId = loanPair.getRight();
         final Long reprocessId = loanPair.getLeft();
 
-        LoanTransactionReprocess reprocess = loanTransactionReprocessRepository.findById(reprocessId).get();
+        final Optional<LoanTransactionReprocess> reprocessOptional = this.loanTransactionReprocessRepository.findById(reprocessId);
+        if (reprocessOptional.isEmpty()) {
+            final String message = "Loan transaction reprocess record not found for id " + reprocessId;
+            LOG.error(message);
+            return message;
+        }
+        LoanTransactionReprocess reprocess = reprocessOptional.get();
         String exceptionString = null;
         try {
             handleLoan(loanId);
@@ -81,8 +88,10 @@ public class LoanReprocessorTask implements Callable<String> {
             final Long duration = endTime - startTime;
             reprocess.setExceptionMessage(exceptionString);
             reprocess.setProcessDuration(duration);
-            reprocess.setProcessed(true);
             reprocess.setProcessedOnDate(DateUtils.getLocalDateTimeOfTenant());
+            if (exceptionString == null) {
+                reprocess.setProcessed(true);
+            }
             this.loanTransactionReprocessRepository.save(reprocess);
         }
 
