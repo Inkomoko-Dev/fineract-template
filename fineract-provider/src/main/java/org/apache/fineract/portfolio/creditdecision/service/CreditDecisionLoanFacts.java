@@ -273,9 +273,10 @@ public class CreditDecisionLoanFacts {
         private Map<String, Object> loan() {
             if (loan == null) {
                 final List<Map<String, Object>> rows = jdbc.queryForList(
-                        "SELECT client_id, loan_status_id, currency_code, principal_amount_proposed, approved_principal, fixed_emi_amount, "
-                                + "term_frequency, term_period_frequency_enum, loanpurpose_cv_id, loan_counter, "
-                                + "generic_loan_counter, repay_every, repayment_period_frequency_enum, description FROM m_loan WHERE id = ?",
+                        "SELECT l.client_id, l.loan_status_id, l.currency_code, l.principal_amount_proposed, l.approved_principal, "
+                                + "l.fixed_emi_amount, l.term_frequency, l.term_period_frequency_enum, l.loanpurpose_cv_id, l.loan_counter, "
+                                + "l.generic_loan_counter, l.repay_every, l.repayment_period_frequency_enum, l.description, "
+                                + "p.name AS product_name FROM m_loan l LEFT JOIN m_product_loan p ON p.id = l.product_id WHERE l.id = ?",
                         loanId);
                 loan = rows.isEmpty() ? Map.of() : rows.get(0);
             }
@@ -318,19 +319,19 @@ public class CreditDecisionLoanFacts {
         /**
          * Running / Idea. The Due Diligence idea-client flag (m_loan_decision.is_idea_client) is authoritative once it has
          * been captured. The request is sent at Review Application, before Due Diligence, so until then the stage is read
-         * from the client's business records: a business start date that is today or earlier is a Running business, a
-         * start date still in the future is an Idea-stage business. Omitted when neither source has a value.
+         * from the loan product (idea-stage products) or the client's business start date (future start → Idea). Omitted
+         * when neither source has a value.
          */
         private Object businessStage() {
             final Map<String, Object> d = diligence();
             if (d != null && d.containsKey("is_idea_client") && d.get("is_idea_client") != null) {
                 return isTrue(d.get("is_idea_client")) ? "Idea" : "Running";
             }
-            final LocalDate started = businessStartDate();
-            if (started == null) {
+            final Boolean inferred = inferredIdeaBeforeDueDiligence();
+            if (inferred == null) {
                 return null;
             }
-            return started.isAfter(today) ? "Idea" : "Running";
+            return inferred ? "Idea" : "Running";
         }
 
         /**
@@ -1090,10 +1091,13 @@ public class CreditDecisionLoanFacts {
 
         /**
          * Idea / Running for cashflow before Due Diligence writes {@code is_idea_client}. Same rule as
-         * {@link #businessStage()}: a future business start date is Idea; today or earlier is Running; unknown when no
-         * start date is held.
+         * {@link #businessStage()}: an idea-stage loan product, or a future business start date, is Idea; a start date
+         * today or earlier (on a non-idea product) is Running; unknown when neither signal is held.
          */
         private Boolean inferredIdeaBeforeDueDiligence() {
+            if (ideaStageProduct()) {
+                return Boolean.TRUE;
+            }
             final LocalDate started = businessStartDate();
             if (started == null) {
                 return null;
@@ -1102,10 +1106,24 @@ public class CreditDecisionLoanFacts {
         }
 
         /**
+         * CBS idea-stage / starter products are named with "idea-stage" (e.g. Islamic-idea-stage, Proj-Idea-Stage). Used
+         * before Due Diligence writes {@code is_idea_client} so Idea applications are not scored on Month0 Actual
+         * (CGLT-880 D-07).
+         */
+        private boolean ideaStageProduct() {
+            final Object name = loan().get("product_name");
+            if (name == null) {
+                return false;
+            }
+            final String normalized = name.toString().toLowerCase(Locale.ROOT).replace('_', '-').replace(' ', '-');
+            return normalized.contains("idea-stage");
+        }
+
+        /**
          * Idea-stage uses first projected month amounts — never historical Month0 labelled Actual (CGLT-880 D-07).
-         * Running uses Month0 actuals. Before Due Diligence the flag is unset: infer Idea/Running from the business start
-         * date (same as {@code businessStage}); when that is also unknown, send Month0 Actual when those rows exist
-         * (D-01). Projection rows alone never force Projected (D-04).
+         * Running uses Month0 actuals. Before Due Diligence the flag is unset: infer Idea/Running from the idea-stage
+         * product name or business start date (same as {@code businessStage}); when that is also unknown, send Month0
+         * Actual when those rows exist (D-01). Projection rows alone never force Projected (D-04).
          */
         private void loadCashflow() {
             if (cashflowLoaded) {

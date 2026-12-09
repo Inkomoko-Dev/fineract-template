@@ -56,7 +56,8 @@ public final class CreditDecisionCatalogue {
                 item("custCat", "customerCategory", "Customer classification",
                         "Host / Refugee strata from client other info", MISSING_NULL),
                 item("bizStage", "businessStage", "Business stage",
-                        "Running or Idea: the Due Diligence idea-client flag once captured, otherwise from the client's business start date",
+                        "Running or Idea: the Due Diligence idea-client flag once captured, otherwise from an idea-stage "
+                                + "loan product or a future business start date",
                         MISSING_OMIT),
                 item("loanCycle", "loanCycle", "Current loan cycle",
                         "Loan counter once disbursed; for a pending application, completed loan cycles plus one (first loan is cycle 1)",
@@ -165,8 +166,8 @@ public final class CreditDecisionCatalogue {
                 item("cfNet", "monthlyNetCashFlow", "Monthly net cash flow", "Sales minus expenses for the assessment month",
                         MISSING_NULL),
                 item("cfType", "financialAssessmentType", "Financial assessment type",
-                        "Actual for Running, Projected for Idea. Before Due Diligence uses the business start date "
-                                + "(future start → Idea/Projected); after Due Diligence uses is_idea_client. "
+                        "Actual for Running, Projected for Idea. Before Due Diligence uses an idea-stage loan product or "
+                                + "a future business start date → Idea/Projected; after Due Diligence uses is_idea_client. "
                                 + "Unknown stage with Month0 still sends Actual",
                         MISSING_OMIT),
                 item("cfStmt", "statementReference", "MoMo or bank statement reference",
