@@ -50,6 +50,20 @@ public final class CreditDecisionHandoff {
 
     public static Routing route(final String decision, final String recommendedAction) {
         final String action = normaliseAction(recommendedAction);
+        // A NO-GO from the engine is never promoted to IC Level 1 — even when the recommended action is missing,
+        // contradictory, or "full DD" (CGLT-876 D-07 / kill-switch rule). It stays INELIGIBLE for rejection handling.
+        if (CreditDecisionOutcome.INELIGIBLE.equals(decision)) {
+            if (REJECT.equals(action)) {
+                return new Routing(CreditDecisionOutcome.INELIGIBLE, null);
+            }
+            if (action == null) {
+                return hold(CreditDecisionOutcome.INELIGIBLE, CreditDecisionReasonCodes.ENGINE_NO_RECOMMENDATION);
+            }
+            if (FULL_DD.equals(action)) {
+                return hold(CreditDecisionOutcome.INELIGIBLE, CreditDecisionReasonCodes.ENGINE_FULL_DD);
+            }
+            return hold(CreditDecisionOutcome.INELIGIBLE, CreditDecisionReasonCodes.ENGINE_OUTCOME_CONFLICT);
+        }
         if (action == null) {
             return hold(CreditDecisionOutcome.IC_REVIEW_REQUIRED, CreditDecisionReasonCodes.ENGINE_NO_RECOMMENDATION);
         }
@@ -58,10 +72,6 @@ public final class CreditDecisionHandoff {
         }
         if (CreditDecisionOutcome.AUTO_APPROVE.equals(decision)) {
             return PROCEED.equals(action) ? new Routing(CreditDecisionOutcome.AUTO_APPROVE, null)
-                    : hold(CreditDecisionOutcome.IC_REVIEW_REQUIRED, CreditDecisionReasonCodes.ENGINE_OUTCOME_CONFLICT);
-        }
-        if (CreditDecisionOutcome.INELIGIBLE.equals(decision)) {
-            return REJECT.equals(action) ? new Routing(CreditDecisionOutcome.INELIGIBLE, null)
                     : hold(CreditDecisionOutcome.IC_REVIEW_REQUIRED, CreditDecisionReasonCodes.ENGINE_OUTCOME_CONFLICT);
         }
         // the engine asked for IC review, so it stays with IC whatever it recommends

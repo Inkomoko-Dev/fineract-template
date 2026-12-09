@@ -52,6 +52,8 @@ public final class CreditDecisionReasonCodes {
     public static final String REVALIDATION_ARREARS = "REVALIDATION_ARREARS";
     /** Pre-approval revalidation: the application is no longer waiting for approval. */
     public static final String REVALIDATION_STATUS_CHANGED = "REVALIDATION_STATUS_CHANGED";
+    /** GO routing could not resolve an IC level from the currency matrix (CGLT-876 D-08). */
+    public static final String IC_LEVEL_UNRESOLVED = "IC_LEVEL_UNRESOLVED";
     /** Loan currency/country does not match the office entity context (CGLT-877 D-10). */
     public static final String ENTITY_MISMATCH = "ENTITY_MISMATCH";
     /** Engine endpoint is configured with plain http instead of https (CGLT-877 D-09). */
