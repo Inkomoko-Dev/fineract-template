@@ -144,9 +144,22 @@ public class SchedularWritePlatformServiceJpaRepositoryImpl implements Schedular
     @Override
     public boolean processJobDetailForExecution(final String jobKey, final String triggerType) {
         boolean isStopExecution = false;
-        final ScheduledJobDetail scheduledJobDetail = this.scheduledJobDetailsRepository.findByJobKeyWithLock(jobKey);
+        ScheduledJobDetail scheduledJobDetail = this.scheduledJobDetailsRepository.findByJobKeyWithLock(jobKey);
+        if (scheduledJobDetail == null) {
+            // Manual/temp runs can fire with Quartz name "...JobDetail{tenantId}" while DB still has a seed job_key.
+            final String jobName = extractJobNameFromJobKey(jobKey);
+            if (jobName != null) {
+                scheduledJobDetail = this.scheduledJobDetailsRepository.findByJobNameWithLock(jobName);
+                if (scheduledJobDetail != null) {
+                    LOG.warn("Healing stale job_key for job '{}': stored='{}', quartz='{}'", jobName, scheduledJobDetail.getJobKey(),
+                            jobKey);
+                    scheduledJobDetail.updateJobKey(jobKey);
+                }
+            }
+        }
         if (scheduledJobDetail == null) {
             // Fail closed: unknown job must not execute without a locked row.
+            LOG.error("processJobDetailForExecution vetoed; no job row for jobKey={}", jobKey);
             return true;
         }
         final Date nextRunTime = scheduledJobDetail.getNextRunTime();
@@ -219,7 +232,16 @@ public class SchedularWritePlatformServiceJpaRepositoryImpl implements Schedular
     @Override
     public void recordNonExecutionHistory(final String jobKey, final String triggerType, final String status, final String message,
             final Long triggeredByUserId, final Integer nodeId) {
-        final ScheduledJobDetail jobDetail = this.scheduledJobDetailsRepository.findByJobKey(jobKey);
+        ScheduledJobDetail jobDetail = this.scheduledJobDetailsRepository.findByJobKey(jobKey);
+        if (jobDetail == null) {
+            final String jobName = extractJobNameFromJobKey(jobKey);
+            if (jobName != null) {
+                jobDetail = this.scheduledJobDetailsRepository.findByJobName(jobName);
+                if (jobDetail != null) {
+                    jobDetail.updateJobKey(jobKey);
+                }
+            }
+        }
         if (jobDetail == null) {
             LOG.warn("recordNonExecutionHistory skipped; unknown jobKey={}", jobKey);
             return;
@@ -234,6 +256,21 @@ public class SchedularWritePlatformServiceJpaRepositoryImpl implements Schedular
         this.scheduledJobRunHistoryRepository.saveAndFlush(history);
         jobDetail.updateLastRunHistoryId(history.getId());
         this.scheduledJobDetailsRepository.save(jobDetail);
+    }
+
+    /**
+     * Quartz job names are {@code <JobName>JobDetail<tenantId>}; seed {@code job.job_key} values are often just
+     * {@code <JobName> _ DEFAULT}. Recover the human job name so a stale key still resolves.
+     */
+    private String extractJobNameFromJobKey(final String jobKey) {
+        if (jobKey == null || jobKey.isBlank()) {
+            return null;
+        }
+        final String[] parts = jobKey.split(SchedulerServiceConstants.JOB_KEY_SEPERATOR, 2);
+        if (parts.length == 0 || parts[0] == null || parts[0].isBlank()) {
+            return null;
+        }
+        return parts[0].replaceFirst("JobDetail\\d+$", "");
     }
 
 }

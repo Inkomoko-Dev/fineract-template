@@ -140,11 +140,24 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
             }
             jobDataMap.put(SchedulerServiceConstants.TENANT_IDENTIFIER, ThreadLocalContextUtil.getTenant().getTenantIdentifier());
             final String key = scheduledJobDetail.getJobKey();
-            final JobKey jobKey = constructJobKey(key);
             final String schedulerName = getSchedulerName(scheduledJobDetail);
             final Scheduler scheduler = this.schedulers.get(schedulerName);
-            if (scheduler == null || !scheduler.checkExists(jobKey)) {
+            JobKey jobKey = null;
+            boolean jobExistsOnScheduler = false;
+            if (key != null && !key.isBlank()) {
+                try {
+                    jobKey = constructJobKey(key);
+                    jobExistsOnScheduler = scheduler != null && scheduler.checkExists(jobKey);
+                } catch (final Exception ex) {
+                    LOG.warn("Stored job_key '{}' could not be parsed for job id {}; will recreate Quartz job detail", key,
+                            scheduledJobDetail.getId(), ex);
+                }
+            }
+            if (scheduler == null || !jobExistsOnScheduler) {
                 final JobDetail jobDetail = createJobDetail(scheduledJobDetail);
+                // Keep DB job_key aligned with the Quartz identity used by SchedulerTriggerListener.
+                scheduledJobDetail.updateJobKey(getJobKeyAsString(jobDetail.getKey()));
+                this.schedularWritePlatformService.saveOrUpdate(scheduledJobDetail);
                 final String tempSchedulerName = "temp" + scheduledJobDetail.getId();
                 final Scheduler tempScheduler = createScheduler(tempSchedulerName, 1, schedulerJobListener, schedulerStopListener);
                 tempScheduler.addJob(jobDetail, true);
