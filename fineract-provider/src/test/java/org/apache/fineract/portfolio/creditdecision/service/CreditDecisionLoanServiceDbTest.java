@@ -661,15 +661,16 @@ class CreditDecisionLoanServiceDbTest {
     }
 
     @Test
-    void noGoWithProceedIsRoutedToManualReviewAndNotRejected() {
+    void noGoWithProceedStaysIneligibleAndIsNeverPromotedToIc() {
         final long loanId = readyApplication();
         engine.script.add(reply("{\"recommendation\":\"INELIGIBLE\",\"recommendedAction\":\"proceed\",\"score\":300}"));
 
         final LoanDecisionData sent = service.send(loanId);
 
-        assertEquals("IC_REVIEW_REQUIRED", sent.getDecision());
+        assertEquals("INELIGIBLE", sent.getDecision());
         assertTrue(sent.getReasonCodes().contains(CreditDecisionReasonCodes.ENGINE_OUTCOME_CONFLICT), sent.getReasonCodes());
-        assertEquals(List.of("IC_REVIEW_REQUIRED"), outcomes(loanId), "a NO-GO that contradicts itself does not reject the loan");
+        assertEquals("HELD_FOR_REVIEW", sent.getWorkflowState());
+        assertEquals(List.of("INELIGIBLE"), outcomes(loanId), "a NO-GO that contradicts itself stays INELIGIBLE — never IC (CGLT-876 D-07)");
     }
 
     @Test

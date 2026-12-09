@@ -876,9 +876,12 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
             throw new GeneralPlatformDomainRuleException("error.msg.loan.account.should.not.found.in.decision.engine",
                     "Loan Account not found in decision engine. Operation [Due Diligence] is not allowed");
         }
-        final PeriodFrequencyType termType = loan.repaymentScheduleDetail().getRepaymentPeriodFrequencyType();
-        final Integer termFrequency = loan.getNumberOfRepayments();
-        final Integer termPeriodFrequencyEnum = termType == null ? PeriodFrequencyType.MONTHS.getValue() : termType.getValue();
+        // CGLT-876 D-10: use the loan term (term_frequency × term period), not the repayment count — wrong for
+        // non-monthly / repayEvery ≠ 1 schedules.
+        final Integer termFrequency = loan.getTermFrequency() != null ? loan.getTermFrequency() : loan.getNumberOfRepayments();
+        final Integer termPeriodFrequencyEnum = loan.getTermPeriodFrequencyType() != null ? loan.getTermPeriodFrequencyType()
+                : (loan.repaymentScheduleDetail().getRepaymentPeriodFrequencyType() == null ? PeriodFrequencyType.MONTHS.getValue()
+                        : loan.repaymentScheduleDetail().getRepaymentPeriodFrequencyType().getValue());
         BigDecimal recommendedAmount = loan.getProposedPrincipal();
         if (recommendedAmount == null && loan.getPrincpal() != null) {
             recommendedAmount = loan.getPrincpal().getAmount();
@@ -1034,8 +1037,9 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         if (goToLastIc) {
             final List<IcReviewLevelConfig> levels = this.icReviewLevelConfigRepository.findAllActiveOrderByDisplayOrder();
             if (levels.isEmpty()) {
-                throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.level.unresolved",
-                        "The decision engine returned GO, but no active IC review level is configured, so the loan cannot be routed.");
+                final String unresolved = "The decision engine returned GO, but no active IC review level is configured, so the loan cannot be routed.";
+                this.creditDecisionLoanService.holdForUnresolvedIcLevel(loanId, unresolved);
+                throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.level.unresolved", unresolved);
             }
             final LoanApprovalMatrix approvalMatrix = this.loanApprovalMatrixRepository
                     .findLoanApprovalMatrixByCurrency(loan.getCurrencyCode());
@@ -1045,8 +1049,11 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
             final IcReviewLevelConfig destination = this.loanDecisionStateUtilService.resolveLastApplicableIcLevel(approvalMatrix,
                     isLoanFirstCycle, isLoanUnsecure, recommendedAmount);
             if (destination == null) {
-                throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.level.unresolved",
-                        "The decision engine returned GO, but no active IC review level is configured, so the loan cannot be routed.");
+                // CGLT-876 D-08: park on the exception queue instead of leaving the loan half-routed with no IC path.
+                final String unresolved = "The decision engine returned GO, but no applicable IC review level fits the "
+                        + loan.getCurrencyCode() + " approval matrix for the recommended amount, so the loan cannot be routed.";
+                this.creditDecisionLoanService.holdForUnresolvedIcLevel(loanId, unresolved);
+                throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.level.unresolved", unresolved);
             }
             loanDecisionObj.setNextLoanIcReviewDecisionState(destination.getDecisionStateValue());
             final int destinationIndex = levels.indexOf(destination);

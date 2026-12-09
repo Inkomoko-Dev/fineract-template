@@ -34,8 +34,10 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
+import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.infrastructure.security.exception.NoAuthorizationException;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.apache.fineract.organisation.office.domain.OfficeAccessPredicate;
 import org.apache.fineract.organisation.office.domain.OfficeAccessScope;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionCatalogue;
@@ -546,7 +548,11 @@ public class CreditDecisionLoanService {
                     decision, reply.getScore(), logId);
             // CGLT-876: do not preview delegated-authority jumps at reply time — REVIEW always enters IC Level 1 after
             // Due Diligence, and CreditDecisionRoutingListener / applyDueDiligence record the real route then.
-            events.publishEvent(new CreditDecisionOutcomeRecorded(loanId, decision, reasonCodes, liveMode));
+            // Held flag keeps ambiguous NO-GO off auto-reject while still never promoting it to IC (D-07).
+            // Snapshot tenant/security context: SpringConfig's async ApplicationEventMulticaster drops plain ThreadLocals
+            // (CGLT-876 D-01).
+            events.publishEvent(new CreditDecisionOutcomeRecorded(loanId, decision, reasonCodes, liveMode,
+                    routing.isHeld() && !killForcedIc, publisherFineractContext(), SecurityContextHolder.getContext()));
         } else if (dispatchedOk && awaitingDecision(reply, failure)) {
             // CGLT-877 TC-16: engine accepted the payload but a final decision is not ready yet.
             markSentWaiting(loanId, loan, profile, requestId, requestJson, replyJson, replyMs, now, assessedPreviousLoanAmount);
@@ -1167,6 +1173,21 @@ public class CreditDecisionLoanService {
                 detail, decision, score, logId);
     }
 
+    /**
+     * Snapshot for async outcome listeners. Returns null when the publishing thread has no usable tenant/business-date
+     * context (unit tests) so send itself does not fail.
+     */
+    private static org.apache.fineract.infrastructure.core.domain.FineractContext publisherFineractContext() {
+        try {
+            if (ThreadLocalContextUtil.getTenant() == null) {
+                return null;
+            }
+            return ThreadLocalContextUtil.getContext();
+        } catch (final RuntimeException ignored) {
+            return null;
+        }
+    }
+
     // ------------------------------------------------------------------ approval
 
     /**
@@ -1688,6 +1709,22 @@ public class CreditDecisionLoanService {
         independent.executeWithoutResult(status -> persistRevalidationHold(loanId, loan, earlier, code, message));
     }
 
+    /**
+     * CGLT-876 D-08: when GO cannot resolve an IC level, withdraw the automated decision onto the exception queue so an
+     * officer can fix matrix/config and send again — instead of leaving the loan half-routed with no IC path.
+     */
+    public void holdForUnresolvedIcLevel(final Long loanId, final String message) {
+        final DecisionRow earlier = decision(loanId);
+        if (earlier == null) {
+            return;
+        }
+        final LoanRow loan = loan(loanId);
+        final TransactionTemplate independent = new TransactionTemplate(transactionManager);
+        independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        independent.executeWithoutResult(
+                status -> persistRevalidationHold(loanId, loan, earlier, CreditDecisionReasonCodes.IC_LEVEL_UNRESOLVED, message));
+    }
+
     private void persistRevalidationHold(final Long loanId, final LoanRow loan, final DecisionRow earlier, final String code,
             final String message) {
         final Timestamp now = now();
@@ -1698,7 +1735,9 @@ public class CreditDecisionLoanService {
                 + "error_message = ?, last_attempt_on = ?, next_retry_on = NULL, alerted_on = ?, send_started_on = NULL "
                 + "WHERE loan_id = ?", CreditDecisionLoanData.NOT_SENT, reasons, truncate(message, MAX_NOTE), now, now, loanId);
         final LogEntryData held = entry(loan, profile, "HELD", null, null, reasons, null,
-                "Revalidation failed - fix the issue and send again", earlier.requestJson, earlier.replyJson);
+                CreditDecisionReasonCodes.IC_LEVEL_UNRESOLVED.equals(code) ? "IC level unresolved - fix matrix/config and send again"
+                        : "Revalidation failed - fix the issue and send again",
+                earlier.requestJson, earlier.replyJson);
         held.setRequestId(earlier.requestId);
         final Long logId = profiles.recordLog(held);
         event(loanId, CreditDecisionLoanData.EVENT_HELD, truncate(message, MAX_NOTE), null, null, logId);

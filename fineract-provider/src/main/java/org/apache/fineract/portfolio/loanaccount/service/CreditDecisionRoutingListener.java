@@ -20,22 +20,28 @@ package org.apache.fineract.portfolio.loanaccount.service;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.fineract.infrastructure.core.domain.FineractContext;
+import org.apache.fineract.infrastructure.core.persistence.AfterCommitExecutor;
+import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLoanService;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionOutcomeRecorded;
+import org.springframework.context.event.EventListener;
+import org.springframework.security.core.context.SecurityContext;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
-import org.springframework.transaction.event.TransactionPhase;
-import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * CGLT-876: when a LIVE GO or REVIEW outcome is recorded, complete Due Diligence and route to the applicable IC level
  * without requiring a manual Due Diligence form submit.
  *
- * <p>Runs after the scoring transaction commits so the DECIDED row is visible, and in a fresh transaction so a DD
- * failure cannot leave the send half-applied or get swallowed inside the scoring unit of work (CGLT-876 D-01).
+ * <p>Uses {@link AfterCommitExecutor} so work runs after the scoring commit when one is open, and immediately when there
+ * is none. Restores the publisher's tenant/security context because SpringConfig dispatches events asynchronously and
+ * {@link ThreadLocalContextUtil} is not inheritable (CGLT-876 D-01). Failure notes are written in their own
+ * {@code REQUIRES_NEW} transaction (D-12).
  */
 @Slf4j
 @Component
@@ -46,7 +52,7 @@ public class CreditDecisionRoutingListener {
     private final CreditDecisionLoanService creditDecisionLoanService;
     private final PlatformTransactionManager transactionManager;
 
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    @EventListener
     public void onOutcome(final CreditDecisionOutcomeRecorded event) {
         if (!event.isLive()) {
             return;
@@ -55,7 +61,10 @@ public class CreditDecisionRoutingListener {
         if (!CreditDecisionOutcome.AUTO_APPROVE.equals(decision) && !CreditDecisionOutcome.IC_REVIEW_REQUIRED.equals(decision)) {
             return;
         }
-        final Long loanId = event.getLoanId();
+        AfterCommitExecutor.execute(() -> withPublisherContext(event, () -> routeAfterCommit(event.getLoanId(), decision)));
+    }
+
+    private void routeAfterCommit(final Long loanId, final String decision) {
         try {
             final TransactionTemplate independent = new TransactionTemplate(transactionManager);
             independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -63,12 +72,37 @@ public class CreditDecisionRoutingListener {
         } catch (final RuntimeException e) {
             log.warn("Could not auto-complete Due Diligence / route loan {} after {}: {}", loanId, decision, e.getMessage(), e);
             try {
-                creditDecisionLoanService.recordRouting(loanId,
+                final TransactionTemplate noteTx = new TransactionTemplate(transactionManager);
+                noteTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                noteTx.executeWithoutResult(status -> creditDecisionLoanService.recordRouting(loanId,
                         "Could not complete Due Diligence automatically after " + decision + "; submit Due Diligence by hand: "
                                 + e.getMessage(),
-                        decision);
+                        decision));
             } catch (final RuntimeException recordFailed) {
                 log.warn("Also failed to record the auto-Due-Diligence failure for loan {}: {}", loanId, recordFailed.getMessage());
+            }
+        }
+    }
+
+    static void withPublisherContext(final CreditDecisionOutcomeRecorded event, final Runnable work) {
+        final FineractContext fineractContext = event.getFineractContext();
+        final SecurityContext securityContext = event.getSecurityContext();
+        final boolean restoreFineract = fineractContext != null;
+        final boolean restoreSecurity = securityContext != null;
+        if (restoreFineract) {
+            ThreadLocalContextUtil.init(fineractContext);
+        }
+        if (restoreSecurity) {
+            SecurityContextHolder.setContext(securityContext);
+        }
+        try {
+            work.run();
+        } finally {
+            if (restoreFineract) {
+                ThreadLocalContextUtil.clear();
+            }
+            if (restoreSecurity) {
+                SecurityContextHolder.clearContext();
             }
         }
     }
