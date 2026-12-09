@@ -947,7 +947,13 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
             template.setDueDiligenceTermFrequencyType(loanDecisionEntity.getDueDiligenceTermFrequencyType());
             template.setIdeaClient(loanDecisionEntity.getIdeaClient());
             if (!Boolean.TRUE.equals(loanDecisionEntity.getIdeaClient())) {
-                template.setMaxRecommendedAmount(loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan));
+                // CGLT-876: when cashflow capacity is missing/0 (e.g. after auto Due Diligence), show the DD
+                // recommended amount as the IC ceiling instead of a hard 0 that blocks submit.
+                BigDecimal maxFromCashFlow = loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
+                if (maxFromCashFlow == null || maxFromCashFlow.compareTo(BigDecimal.ZERO) <= 0) {
+                    maxFromCashFlow = loanDecisionEntity.getDueDiligenceRecommendedAmount();
+                }
+                template.setMaxRecommendedAmount(maxFromCashFlow);
             }
 
             // CGLT-772: default the recommended amount from the latest completed (signed and not

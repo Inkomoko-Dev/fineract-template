@@ -1294,14 +1294,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                             loan.getCurrencyCode()));
         }
 
-        if (!loanDecision.getIdeaClient()) {
-            final BigDecimal maxLoanAmountFromCashFlow = loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(maxLoanAmountFromCashFlow) > 0) {
-                throw new GeneralPlatformDomainRuleException(
-                        "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
-                        "Recommended amount can not be greater than auto-computed recommended amount", maxLoanAmountFromCashFlow);
-            }
-        }
+        assertIcRecommendedAmountWithinCashflowCeiling(loan, loanDecision, recommendedAmount);
 
         // Get Loan Matrix
         // Determine which cycle of this Loan Account
@@ -1426,14 +1419,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                             loan.getCurrencyCode()));
         }
 
-        if (!loanDecision.getIdeaClient()) {
-            final BigDecimal maxLoanAmountFromCashFlow = loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(maxLoanAmountFromCashFlow) > 0) {
-                throw new GeneralPlatformDomainRuleException(
-                        "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
-                        "Recommended amount can not be greater than auto-computed recommended amount", maxLoanAmountFromCashFlow);
-            }
-        }
+        assertIcRecommendedAmountWithinCashflowCeiling(loan, loanDecision, recommendedAmount);
 
         // Get Loan Matrix
         // Determine which cycle of this Loan Account
@@ -1558,14 +1544,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                             loan.getCurrencyCode()));
         }
 
-        if (!loanDecision.getIdeaClient()) {
-            final BigDecimal maxLoanAmountFromCashFlow = loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(maxLoanAmountFromCashFlow) > 0) {
-                throw new GeneralPlatformDomainRuleException(
-                        "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
-                        "Recommended amount can not be greater than auto-computed recommended amount", maxLoanAmountFromCashFlow);
-            }
-        }
+        assertIcRecommendedAmountWithinCashflowCeiling(loan, loanDecision, recommendedAmount);
 
         // Get Loan Matrix
         // Determine which cycle of this Loan Account
@@ -1690,14 +1669,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                             loan.getCurrencyCode()));
         }
 
-        if (!loanDecision.getIdeaClient()) {
-            final BigDecimal maxLoanAmountFromCashFlow = loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(maxLoanAmountFromCashFlow) > 0) {
-                throw new GeneralPlatformDomainRuleException(
-                        "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
-                        "Recommended amount can not be greater than auto-computed recommended amount", maxLoanAmountFromCashFlow);
-            }
-        }
+        assertIcRecommendedAmountWithinCashflowCeiling(loan, loanDecision, recommendedAmount);
 
         // Get Loan Matrix
         // Determine which cycle of this Loan Account
@@ -1822,14 +1794,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                             loan.getCurrencyCode()));
         }
 
-        if (!loanDecision.getIdeaClient()) {
-            final BigDecimal maxLoanAmountFromCashFlow = loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(maxLoanAmountFromCashFlow) > 0) {
-                throw new GeneralPlatformDomainRuleException(
-                        "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
-                        "Recommended amount can not be greater than auto-computed recommended amount", maxLoanAmountFromCashFlow);
-            }
-        }
+        assertIcRecommendedAmountWithinCashflowCeiling(loan, loanDecision, recommendedAmount);
 
         // Get Loan Matrix
         // Determine which cycle of this Loan Account
@@ -2190,6 +2155,35 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         }
     }
 
+    /**
+     * CGLT-876: IC review cashflow ceiling. Idea clients skip it. When cashflow capacity is missing or computes to
+     * ≤ 0 (common after auto Due Diligence, which does not require cashflow), use the Due Diligence recommended amount
+     * as the ceiling so IC is not blocked by a hard 0 cap while DD already holds a real amount.
+     */
+    private void assertIcRecommendedAmountWithinCashflowCeiling(final Loan loan, final LoanDecision loanDecision,
+            final BigDecimal recommendedAmount) {
+        if (Boolean.TRUE.equals(loanDecision.getIdeaClient()) || recommendedAmount == null) {
+            return;
+        }
+        BigDecimal ceiling = null;
+        try {
+            ceiling = this.loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
+        } catch (final RuntimeException ignored) {
+            // no usable cashflow report — fall back to Due Diligence amount below
+        }
+        if (ceiling == null || ceiling.compareTo(BigDecimal.ZERO) <= 0) {
+            ceiling = loanDecision.getDueDiligenceRecommendedAmount();
+        }
+        if (ceiling == null || ceiling.compareTo(BigDecimal.ZERO) <= 0) {
+            return;
+        }
+        if (recommendedAmount.compareTo(ceiling) > 0) {
+            throw new GeneralPlatformDomainRuleException(
+                    "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
+                    "Recommended amount can not be greater than auto-computed recommended amount", ceiling);
+        }
+    }
+
     private AppUser getAppUserIfPresent() {
         AppUser user = null;
         if (this.context != null) {
@@ -2339,14 +2333,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                             loan.getCurrencyCode()));
         }
 
-        if (!Boolean.TRUE.equals(loanDecision.getIdeaClient())) {
-            final BigDecimal maxLoanAmountFromCashFlow = loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(maxLoanAmountFromCashFlow) > 0) {
-                throw new GeneralPlatformDomainRuleException(
-                        "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
-                        "Recommended amount can not be greater than auto-computed recommended amount", maxLoanAmountFromCashFlow);
-            }
-        }
+        assertIcRecommendedAmountWithinCashflowCeiling(loan, loanDecision, recommendedAmount);
 
         // Get Loan Matrix and determine cycle
         List<Loan> loanIndividualCounter = loanDecisionStateUtilService.getLoanCounter(loan);
