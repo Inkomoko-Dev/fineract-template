@@ -50,6 +50,7 @@ public final class SchedulerJobApiConstants {
     public static final String triggerTypeParamName = "triggerType";
     public static final String jobRunErrorLogParamName = "jobRunErrorLog";
     public static final String triggeredByUserIdParamName = "triggeredByUserId";
+    public static final String triggeredByUsernameParamName = "triggeredByUsername";
     public static final String durationMsParamName = "durationMs";
     public static final String cronExpressionParamName = "cronExpression";
     public static final String schedulerStatusParamName = "active";
@@ -68,7 +69,8 @@ public final class SchedulerJobApiConstants {
 
     static final Set<String> JOB_HISTORY_RESPONSE_DATA_PARAMETERS = new HashSet<>(
             Arrays.asList(versionParamName, jobRunStartTimeParamName, jobRunEndTimeParamName, statusParamName, jobRunErrorMessageParamName,
-                    triggerTypeParamName, jobRunErrorLogParamName, triggeredByUserIdParamName, nodeIdParamName, durationMsParamName));
+                    triggerTypeParamName, jobRunErrorLogParamName, triggeredByUserIdParamName, triggeredByUsernameParamName, nodeIdParamName,
+                    durationMsParamName));
 
     static final Set<String> SCHEDULER_DETAIL_RESPONSE_DATA_PARAMETERS = new HashSet<>(Arrays.asList(schedulerStatusParamName));
 }

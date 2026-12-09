@@ -146,8 +146,10 @@ public class SchedulerJobRunnerReadServiceImpl implements SchedulerJobRunnerRead
                     .append(" runHistory.version,runHistory.start_time as lastRunStartTime,runHistory.end_time as lastRunEndTime,runHistory."
                             + sqlGenerator.escape("status")
                             + ",runHistory.error_message as jobRunErrorMessage,runHistory.trigger_type as triggerType,runHistory.error_log as jobRunErrorLog,")
-                    .append(" runHistory.triggered_by_user_id as triggeredByUserId,runHistory.node_id as runNodeId,runHistory.duration_ms as durationMs ")
-                    .append(" from job job left join job_run_history runHistory ON runHistory.id = job.last_run_history_id ");
+                    .append(" runHistory.triggered_by_user_id as triggeredByUserId,runHistory.node_id as runNodeId,runHistory.duration_ms as durationMs,")
+                    .append(" triggerUser.username as triggeredByUsername ")
+                    .append(" from job job left join job_run_history runHistory ON runHistory.id = job.last_run_history_id ")
+                    .append(" left join m_appuser triggerUser ON triggerUser.id = runHistory.triggered_by_user_id ");
         }
 
         public String schema() {
@@ -175,13 +177,14 @@ public class SchedulerJobRunnerReadServiceImpl implements SchedulerJobRunnerRead
             final String triggerType = rs.getString("triggerType");
             final String jobRunErrorLog = rs.getString("jobRunErrorLog");
             final Long triggeredByUserId = rs.getObject("triggeredByUserId") == null ? null : rs.getLong("triggeredByUserId");
+            final String triggeredByUsername = rs.getString("triggeredByUsername");
             final Integer runNodeId = rs.getObject("runNodeId") == null ? null : rs.getInt("runNodeId");
             final Long durationMs = rs.getObject("durationMs") == null ? null : rs.getLong("durationMs");
 
             JobDetailHistoryData lastRunHistory = null;
             if (version > 0 && jobRunStartTime != null) {
                 lastRunHistory = new JobDetailHistoryData(version, jobRunStartTime, jobRunEndTime, status, jobRunErrorMessage, triggerType,
-                        jobRunErrorLog, triggeredByUserId, runNodeId, durationMs);
+                        jobRunErrorLog, triggeredByUserId, triggeredByUsername, runNodeId, durationMs);
             }
             return new JobDetailData(id, displayName, nextRunTime, initializingError, cronExpression, active, currentlyRunning, nodeId,
                     mismatchedJob, misfired, lastRunHistory);
@@ -198,8 +201,10 @@ public class SchedulerJobRunnerReadServiceImpl implements SchedulerJobRunnerRead
                     .append(" runHistory.version,runHistory.start_time as runStartTime,runHistory.end_time as runEndTime,runHistory."
                             + sqlGenerator.escape("status")
                             + ",runHistory.error_message as jobRunErrorMessage,runHistory.trigger_type as triggerType,runHistory.error_log as jobRunErrorLog,")
-                    .append(" runHistory.triggered_by_user_id as triggeredByUserId,runHistory.node_id as runNodeId,runHistory.duration_ms as durationMs ")
-                    .append(" from job job join job_run_history runHistory ON job.id=runHistory.job_id");
+                    .append(" runHistory.triggered_by_user_id as triggeredByUserId,runHistory.node_id as runNodeId,runHistory.duration_ms as durationMs,")
+                    .append(" triggerUser.username as triggeredByUsername ")
+                    .append(" from job job join job_run_history runHistory ON job.id=runHistory.job_id")
+                    .append(" left join m_appuser triggerUser ON triggerUser.id = runHistory.triggered_by_user_id");
         }
 
         public String schema() {
@@ -216,10 +221,11 @@ public class SchedulerJobRunnerReadServiceImpl implements SchedulerJobRunnerRead
             final String triggerType = rs.getString("triggerType");
             final String jobRunErrorLog = rs.getString("jobRunErrorLog");
             final Long triggeredByUserId = rs.getObject("triggeredByUserId") == null ? null : rs.getLong("triggeredByUserId");
+            final String triggeredByUsername = rs.getString("triggeredByUsername");
             final Integer runNodeId = rs.getObject("runNodeId") == null ? null : rs.getInt("runNodeId");
             final Long durationMs = rs.getObject("durationMs") == null ? null : rs.getLong("durationMs");
             return new JobDetailHistoryData(version, jobRunStartTime, jobRunEndTime, status, jobRunErrorMessage, triggerType,
-                    jobRunErrorLog, triggeredByUserId, runNodeId, durationMs);
+                    jobRunErrorLog, triggeredByUserId, triggeredByUsername, runNodeId, durationMs);
         }
 
     }
