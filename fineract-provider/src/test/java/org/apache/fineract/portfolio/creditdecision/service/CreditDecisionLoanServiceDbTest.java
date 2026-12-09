@@ -225,7 +225,7 @@ class CreditDecisionLoanServiceDbTest {
         // the head office: every client in these tests sits in it unless a test moves it
         jdbc.update("INSERT INTO m_office (hierarchy) VALUES ('.')");
         jdbc.update("INSERT INTO m_product_loan (name, currency_code) VALUES ('Business loan - individual', 'KES'), "
-                + "('Digital micro-loan', 'RWF')");
+                + "('Digital micro-loan', 'RWF'), ('Islamic-idea-stage(Startup)-KC', 'USD')");
         product = jdbc.queryForObject("SELECT id FROM m_product_loan WHERE currency_code = 'KES'", Long.class);
         otherProduct = jdbc.queryForObject("SELECT id FROM m_product_loan WHERE currency_code = 'RWF'", Long.class);
 
@@ -1995,6 +1995,37 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(0, new BigDecimal("220000").compareTo((BigDecimal) ideaProjectedPreDd.get("cfExp")));
         assertEquals(0, new BigDecimal("330000").compareTo((BigDecimal) ideaProjectedPreDd.get("cfNet")));
 
+        // CGLT-880 D-07: Idea-stage product (past start + Month0) must still be Projected before DD — not Actual
+        final long ideaProductId = jdbc.queryForObject("SELECT id FROM m_product_loan WHERE currency_code = 'USD'", Long.class);
+        final long ideaByProduct = loan("A-CF-IDEA-PROD", client("C-A-CF-IDEA-PROD"), ideaProductId, 100, "40000");
+        jdbc.update("INSERT INTO m_business_detail (client_id, business_creation_date) VALUES (?, '2020-01-15')",
+                jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, ideaByProduct));
+        jdbc.update("INSERT INTO loan_cashflow_information (loan_id, `CashFlowType_cd_CashFlowType`, `ParticularType_cd_ParticularType`, "
+                + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES "
+                + "(?, ?, ?, 'Sales', 0, 0, 300000), (?, ?, ?, 'Buy', 0, 0, 170000)", ideaByProduct, income, sales, ideaByProduct, expense,
+                purchases);
+        final Map<String, Object> ideaProductTrap = facts.resolve(ideaByProduct,
+                List.of("cfSales", "cfExp", "cfNet", "cfType", "bizStage"), TODAY);
+        assertEquals("Idea", ideaProductTrap.get("bizStage"), "idea-stage product is Idea even with a past start date");
+        assertEquals("Projected", ideaProductTrap.get("cfType"), "idea-stage product must not send Month0 labelled Actual");
+        assertFalse(ideaProductTrap.containsKey("cfSales"));
+        assertFalse(ideaProductTrap.containsKey("cfExp"));
+        assertFalse(ideaProductTrap.containsKey("cfNet"));
+        final long ideaProdSales = jdbc.queryForObject(
+                "SELECT id FROM loan_cashflow_information WHERE loan_id = ? AND `ParticularType_cd_ParticularType` = ?", Long.class,
+                ideaByProduct, sales);
+        final long ideaProdBuy = jdbc.queryForObject(
+                "SELECT id FROM loan_cashflow_information WHERE loan_id = ? AND `ParticularType_cd_ParticularType` = ?", Long.class,
+                ideaByProduct, purchases);
+        jdbc.update("INSERT INTO m_loan_cashflow_projection (schedule_id, cashflow_info_id, projection_rate, amount) VALUES "
+                + "(1, ?, 10, 400000), (1, ?, 10, 180000)", ideaProdSales, ideaProdBuy);
+        final Map<String, Object> ideaProductProjected = facts.resolve(ideaByProduct, List.of("cfSales", "cfExp", "cfNet", "cfType"),
+                TODAY);
+        assertEquals("Projected", ideaProductProjected.get("cfType"));
+        assertEquals(0, new BigDecimal("400000").compareTo((BigDecimal) ideaProductProjected.get("cfSales")));
+        assertEquals(0, new BigDecimal("180000").compareTo((BigDecimal) ideaProductProjected.get("cfExp")));
+        assertEquals(0, new BigDecimal("220000").compareTo((BigDecimal) ideaProductProjected.get("cfNet")));
+
         // one-sided cashflow: present side is kept, net is omitted (missing side is not zero)
         final long oneSide = applicant("A-CF-ONE");
         jdbc.update("INSERT INTO m_loan_decision (loan_id, is_idea_client) VALUES (?, 0)", oneSide);
@@ -2010,7 +2041,9 @@ class CreditDecisionLoanServiceDbTest {
         final String stmtDesc = CreditDecisionCatalogue.find("cfStmt").getDescription();
         assertTrue(stmtDesc.toLowerCase().contains("bank statement"), stmtDesc);
         assertTrue(stmtDesc.toLowerCase().contains("bare"), stmtDesc);
-        assertTrue(CreditDecisionCatalogue.find("cfType").getDescription().contains("business start date"));
+        final String typeDesc = CreditDecisionCatalogue.find("cfType").getDescription();
+        assertTrue(typeDesc.contains("idea-stage"), typeDesc);
+        assertTrue(typeDesc.contains("business start date"), typeDesc);
     }
 
     private long code(final String value) {
