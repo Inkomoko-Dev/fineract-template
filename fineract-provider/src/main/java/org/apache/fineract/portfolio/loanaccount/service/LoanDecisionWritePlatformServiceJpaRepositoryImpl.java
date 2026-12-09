@@ -2156,9 +2156,9 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
     }
 
     /**
-     * CGLT-876: IC review cashflow ceiling. Idea clients skip it. When cashflow capacity is missing or computes to
-     * ≤ 0 (common after auto Due Diligence, which does not require cashflow), use the Due Diligence recommended amount
-     * as the ceiling so IC is not blocked by a hard 0 cap while DD already holds a real amount.
+     * CGLT-876: IC review cashflow ceiling. Idea clients skip it. Kill switch / LIVE auto-DD often lands loans on IC
+     * Level 1 without usable cashflow; when capacity is missing or ≤ 0, use the Due Diligence recommended amount as the
+     * ceiling so Submit is not blocked by a hard 0 cap. UI still shows the raw cashflow figure.
      */
     private void assertIcRecommendedAmountWithinCashflowCeiling(final Loan loan, final LoanDecision loanDecision,
             final BigDecimal recommendedAmount) {
