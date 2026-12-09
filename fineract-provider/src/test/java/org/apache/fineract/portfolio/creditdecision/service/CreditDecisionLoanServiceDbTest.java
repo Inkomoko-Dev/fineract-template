@@ -1149,6 +1149,14 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals("LOW", m.getByRiskTier().get(0).getKey());
         assertEquals(1, m.getDropOffReasons().size());
         assertEquals(CreditDecisionReasonCodes.BUREAU_MISSING, m.getDropOffReasons().get(0).getKey());
+
+        // CGLT-849 D-16: a sync send that only wrote the DECIDED row must not report Application TAT as 0 ms —
+        // fall back to reply_ms (wall clock of that send). Use its own day so other fixtures do not dilute p50.
+        final String syncDay = "2020-01-15";
+        final long syncLoan = readyApplication("A-SYNC-TAT");
+        logRow("A-SYNC-TAT", syncLoan, "DECIDED", "AUTO_APPROVE", "LIVE", "req-sync", 850, syncDay + " 09:00:00", "LOW");
+        final CreditDecisionMetrics.MetricsData sync = new CreditDecisionMetrics(jdbc).metrics(syncDay, syncDay, null, null);
+        assertEquals(850, sync.getTatP50Ms().intValue(), "single DECIDED row: Application TAT uses reply_ms, not 0");
     }
 
     @Test

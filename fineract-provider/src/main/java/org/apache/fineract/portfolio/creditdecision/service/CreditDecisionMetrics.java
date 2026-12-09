@@ -190,8 +190,12 @@ public class CreditDecisionMetrics {
         final long exceptions = number(row.get("exceptions"));
 
         // Turnaround is first send to decision, for decided applications; the engine's own reply time is kept apart.
-        final String turnaround = "TIMESTAMPDIFF(MICROSECOND, (SELECT MIN(l3.created_on) FROM m_credit_decision_log l3 "
-                + "WHERE l3.loan_id = log.loan_id AND l3.mode <> 'SHADOW' AND l3.request_id IS NOT NULL), log.created_on) DIV 1000";
+        // When the first send and the decision are the same log row (synchronous reply), the clock diff is 0 — take at
+        // least reply_ms (wall clock of that send) so Application TAT is not stuck at 0 ms (CGLT-849 D-16).
+        final String firstSend = "(SELECT MIN(l3.created_on) FROM m_credit_decision_log l3 WHERE l3.loan_id = log.loan_id "
+                + "AND l3.mode <> 'SHADOW' AND l3.request_id IS NOT NULL)";
+        final String turnaround = "GREATEST(COALESCE(TIMESTAMPDIFF(MICROSECOND, " + firstSend + ", log.created_on) DIV 1000, 0), "
+                + "COALESCE(log.reply_ms, 0))";
         final String decidedOnly = where + " AND log.status = 'DECIDED'";
         final Integer tatP50 = percentile(join, decidedOnly, args, turnaround, 0.50);
         final Integer tatP95 = percentile(join, decidedOnly, args, turnaround, 0.95);
