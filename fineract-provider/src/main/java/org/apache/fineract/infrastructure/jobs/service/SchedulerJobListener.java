@@ -25,6 +25,7 @@ import lombok.RequiredArgsConstructor;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
 import org.apache.fineract.infrastructure.businessdate.service.BusinessDateReadPlatformService;
+import org.apache.fineract.infrastructure.core.config.FineractProperties;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.infrastructure.ingestion.LogReporter;
 import org.apache.fineract.infrastructure.jobs.domain.ScheduledJobDetail;
@@ -58,6 +59,7 @@ public class SchedulerJobListener implements JobListener {
     private final GrantedAuthoritiesMapper authoritiesMapper = new NullAuthoritiesMapper();
     private final BusinessDateReadPlatformService businessDateReadPlatformService;
     private final LogReporter logReporter;
+    private final FineractProperties fineractProperties;
 
     @Override
     public String getName() {
@@ -127,17 +129,28 @@ public class SchedulerJobListener implements JobListener {
         if (context.getMergedJobDataMap().containsKey(SchedulerServiceConstants.TRIGGER_TYPE_REFERENCE)) {
             triggerType = context.getMergedJobDataMap().getString(SchedulerServiceConstants.TRIGGER_TYPE_REFERENCE);
         }
+        final Long triggeredByUserId = context.getMergedJobDataMap().containsKey(SchedulerServiceConstants.TRIGGERED_BY_USER_ID)
+                ? context.getMergedJobDataMap().getLongValue(SchedulerServiceConstants.TRIGGERED_BY_USER_ID)
+                : null;
+        Integer executingNodeId = null;
+        try {
+            executingNodeId = Integer.valueOf(this.fineractProperties.getNodeId());
+        } catch (final NumberFormatException | NullPointerException ignored) {
+            // leave null when node id is unset/non-numeric
+        }
         if (SchedulerServiceConstants.TRIGGER_TYPE_CRON.equals(triggerType) && trigger.getNextFireTime() != null
-                && trigger.getNextFireTime().after(scheduledJobDetails.getNextRunTime())) {
+                && (scheduledJobDetails.getNextRunTime() == null || trigger.getNextFireTime().after(scheduledJobDetails.getNextRunTime()))) {
             scheduledJobDetails.updateNextRunTime(trigger.getNextFireTime());
         }
 
-        scheduledJobDetails.updatePreviousRunStartTime(context.getFireTime());
+        final Date endTime = new Date();
+        final Date startTime = context.getFireTime() != null ? context.getFireTime() : endTime;
+        final Long durationMs = Math.max(0L, endTime.getTime() - startTime.getTime());
+        scheduledJobDetails.updatePreviousRunStartTime(startTime);
         scheduledJobDetails.updateCurrentlyRunningStatus(false);
 
-        final ScheduledJobRunHistory runHistory = new ScheduledJobRunHistory(scheduledJobDetails, version, context.getFireTime(),
-                new Date(), status, errorMessage, triggerType, errorLog);
-        // scheduledJobDetails.addRunHistory(runHistory);
+        final ScheduledJobRunHistory runHistory = new ScheduledJobRunHistory(scheduledJobDetails, version, startTime, endTime, status,
+                errorMessage, triggerType, errorLog, triggeredByUserId, executingNodeId, durationMs);
 
         this.schedularService.saveOrUpdate(scheduledJobDetails, runHistory);
 

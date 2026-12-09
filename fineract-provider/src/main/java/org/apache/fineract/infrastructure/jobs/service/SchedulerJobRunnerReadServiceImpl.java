@@ -142,10 +142,12 @@ public class SchedulerJobRunnerReadServiceImpl implements SchedulerJobRunnerRead
         JobDetailMapper(DatabaseSpecificSQLGenerator sqlGenerator) {
             sqlBuilder = new StringBuilder("select").append(
                     " job.id,job.display_name as displayName,job.next_run_time as nextRunTime,job.initializing_errorlog as initializingError,job.cron_expression as cronExpression,job.is_active as active,job.currently_running as currentlyRunning,")
+                    .append(" job.node_id as nodeId,job.is_mismatched_job as mismatchedJob,job.is_misfired as misfired,")
                     .append(" runHistory.version,runHistory.start_time as lastRunStartTime,runHistory.end_time as lastRunEndTime,runHistory."
                             + sqlGenerator.escape("status")
-                            + ",runHistory.error_message as jobRunErrorMessage,runHistory.trigger_type as triggerType,runHistory.error_log as jobRunErrorLog ")
-                    .append(" from job job  left join job_run_history runHistory ON job.id=runHistory.job_id and job.previous_run_start_time=runHistory.start_time ");
+                            + ",runHistory.error_message as jobRunErrorMessage,runHistory.trigger_type as triggerType,runHistory.error_log as jobRunErrorLog,")
+                    .append(" runHistory.triggered_by_user_id as triggeredByUserId,runHistory.node_id as runNodeId,runHistory.duration_ms as durationMs ")
+                    .append(" from job job left join job_run_history runHistory ON runHistory.id = job.last_run_history_id ");
         }
 
         public String schema() {
@@ -161,6 +163,9 @@ public class SchedulerJobRunnerReadServiceImpl implements SchedulerJobRunnerRead
             final String cronExpression = rs.getString("cronExpression");
             final boolean active = rs.getBoolean("active");
             final boolean currentlyRunning = rs.getBoolean("currentlyRunning");
+            final Integer nodeId = rs.getObject("nodeId") == null ? null : rs.getInt("nodeId");
+            final boolean mismatchedJob = rs.getBoolean("mismatchedJob");
+            final boolean misfired = rs.getBoolean("misfired");
 
             final Long version = rs.getLong("version");
             final Date jobRunStartTime = rs.getTimestamp("lastRunStartTime");
@@ -169,15 +174,17 @@ public class SchedulerJobRunnerReadServiceImpl implements SchedulerJobRunnerRead
             final String jobRunErrorMessage = rs.getString("jobRunErrorMessage");
             final String triggerType = rs.getString("triggerType");
             final String jobRunErrorLog = rs.getString("jobRunErrorLog");
+            final Long triggeredByUserId = rs.getObject("triggeredByUserId") == null ? null : rs.getLong("triggeredByUserId");
+            final Integer runNodeId = rs.getObject("runNodeId") == null ? null : rs.getInt("runNodeId");
+            final Long durationMs = rs.getObject("durationMs") == null ? null : rs.getLong("durationMs");
 
             JobDetailHistoryData lastRunHistory = null;
-            if (version > 0) {
+            if (version > 0 && jobRunStartTime != null) {
                 lastRunHistory = new JobDetailHistoryData(version, jobRunStartTime, jobRunEndTime, status, jobRunErrorMessage, triggerType,
-                        jobRunErrorLog);
+                        jobRunErrorLog, triggeredByUserId, runNodeId, durationMs);
             }
-            final JobDetailData jobDetail = new JobDetailData(id, displayName, nextRunTime, initializingError, cronExpression, active,
-                    currentlyRunning, lastRunHistory);
-            return jobDetail;
+            return new JobDetailData(id, displayName, nextRunTime, initializingError, cronExpression, active, currentlyRunning, nodeId,
+                    mismatchedJob, misfired, lastRunHistory);
         }
 
     }
@@ -190,7 +197,8 @@ public class SchedulerJobRunnerReadServiceImpl implements SchedulerJobRunnerRead
             sqlBuilder = new StringBuilder(200)
                     .append(" runHistory.version,runHistory.start_time as runStartTime,runHistory.end_time as runEndTime,runHistory."
                             + sqlGenerator.escape("status")
-                            + ",runHistory.error_message as jobRunErrorMessage,runHistory.trigger_type as triggerType,runHistory.error_log as jobRunErrorLog ")
+                            + ",runHistory.error_message as jobRunErrorMessage,runHistory.trigger_type as triggerType,runHistory.error_log as jobRunErrorLog,")
+                    .append(" runHistory.triggered_by_user_id as triggeredByUserId,runHistory.node_id as runNodeId,runHistory.duration_ms as durationMs ")
                     .append(" from job job join job_run_history runHistory ON job.id=runHistory.job_id");
         }
 
@@ -207,9 +215,11 @@ public class SchedulerJobRunnerReadServiceImpl implements SchedulerJobRunnerRead
             final String jobRunErrorMessage = rs.getString("jobRunErrorMessage");
             final String triggerType = rs.getString("triggerType");
             final String jobRunErrorLog = rs.getString("jobRunErrorLog");
-            final JobDetailHistoryData jobDetailHistory = new JobDetailHistoryData(version, jobRunStartTime, jobRunEndTime, status,
-                    jobRunErrorMessage, triggerType, jobRunErrorLog);
-            return jobDetailHistory;
+            final Long triggeredByUserId = rs.getObject("triggeredByUserId") == null ? null : rs.getLong("triggeredByUserId");
+            final Integer runNodeId = rs.getObject("runNodeId") == null ? null : rs.getInt("runNodeId");
+            final Long durationMs = rs.getObject("durationMs") == null ? null : rs.getLong("durationMs");
+            return new JobDetailHistoryData(version, jobRunStartTime, jobRunEndTime, status, jobRunErrorMessage, triggerType,
+                    jobRunErrorLog, triggeredByUserId, runNodeId, durationMs);
         }
 
     }

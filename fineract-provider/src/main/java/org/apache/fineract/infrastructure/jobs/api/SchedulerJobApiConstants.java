@@ -38,6 +38,9 @@ public final class SchedulerJobApiConstants {
     public static final String jobActiveStatusParamName = "active";
     public static final String currentlyRunningParamName = "currentlyRunning";
     public static final String lastRunHistoryObjParamName = "lastRunHistory";
+    public static final String nodeIdParamName = "nodeId";
+    public static final String mismatchedJobParamName = "mismatchedJob";
+    public static final String misfiredParamName = "misfired";
 
     public static final String versionParamName = "version";
     public static final String jobRunStartTimeParamName = "jobRunStartTime";
@@ -46,6 +49,8 @@ public final class SchedulerJobApiConstants {
     public static final String jobRunErrorMessageParamName = "jobRunErrorMessage";
     public static final String triggerTypeParamName = "triggerType";
     public static final String jobRunErrorLogParamName = "jobRunErrorLog";
+    public static final String triggeredByUserIdParamName = "triggeredByUserId";
+    public static final String durationMsParamName = "durationMs";
     public static final String cronExpressionParamName = "cronExpression";
     public static final String schedulerStatusParamName = "active";
 
@@ -57,12 +62,13 @@ public final class SchedulerJobApiConstants {
     public static final String JOB_RUN_HISTORY = "runhistory";
     public static final String SCHEDULER_STATUS_PATH = "scheduler";
 
-    static final Set<String> JOB_DETAIL_RESPONSE_DATA_PARAMETERS = new HashSet<>(
-            Arrays.asList(jobIdentifierParamName, displayNameParamName, nextRunTimeParamName, initializingErrorParamName,
-                    cronExpressionParamName, jobActiveStatusParamName, currentlyRunningParamName, lastRunHistoryObjParamName));
+    static final Set<String> JOB_DETAIL_RESPONSE_DATA_PARAMETERS = new HashSet<>(Arrays.asList(jobIdentifierParamName, displayNameParamName,
+            nextRunTimeParamName, initializingErrorParamName, cronExpressionParamName, jobActiveStatusParamName, currentlyRunningParamName,
+            nodeIdParamName, mismatchedJobParamName, misfiredParamName, lastRunHistoryObjParamName));
 
-    static final Set<String> JOB_HISTORY_RESPONSE_DATA_PARAMETERS = new HashSet<>(Arrays.asList(versionParamName, jobRunStartTimeParamName,
-            jobRunEndTimeParamName, statusParamName, jobRunErrorMessageParamName, triggerTypeParamName, jobRunErrorLogParamName));
+    static final Set<String> JOB_HISTORY_RESPONSE_DATA_PARAMETERS = new HashSet<>(
+            Arrays.asList(versionParamName, jobRunStartTimeParamName, jobRunEndTimeParamName, statusParamName, jobRunErrorMessageParamName,
+                    triggerTypeParamName, jobRunErrorLogParamName, triggeredByUserIdParamName, nodeIdParamName, durationMsParamName));
 
     static final Set<String> SCHEDULER_DETAIL_RESPONSE_DATA_PARAMETERS = new HashSet<>(Arrays.asList(schedulerStatusParamName));
 }

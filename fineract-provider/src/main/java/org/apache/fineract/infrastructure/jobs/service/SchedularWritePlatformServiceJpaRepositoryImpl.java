@@ -84,8 +84,9 @@ public class SchedularWritePlatformServiceJpaRepositoryImpl implements Schedular
     @Transactional
     @Override
     public void saveOrUpdate(final ScheduledJobDetail scheduledJobDetails, final ScheduledJobRunHistory scheduledJobRunHistory) {
+        this.scheduledJobRunHistoryRepository.saveAndFlush(scheduledJobRunHistory);
+        scheduledJobDetails.updateLastRunHistoryId(scheduledJobRunHistory.getId());
         this.scheduledJobDetailsRepository.save(scheduledJobDetails);
-        this.scheduledJobRunHistoryRepository.save(scheduledJobRunHistory);
     }
 
     @Override
@@ -202,10 +203,14 @@ public class SchedularWritePlatformServiceJpaRepositoryImpl implements Schedular
         LOG.error(message);
         final Date start = jobDetail.getPreviousRunStartTime() != null ? jobDetail.getPreviousRunStartTime() : new Date();
         final Long version = fetchMaxVersionBy(jobDetail.getJobKey()) + 1;
-        final ScheduledJobRunHistory history = new ScheduledJobRunHistory(jobDetail, version, start, new Date(),
-                SchedulerServiceConstants.STATUS_FAILED, message, SchedulerServiceConstants.TRIGGER_TYPE_APPLICATION, message);
+        final Date end = new Date();
+        final Long durationMs = Math.max(0L, end.getTime() - start.getTime());
+        final ScheduledJobRunHistory history = new ScheduledJobRunHistory(jobDetail, version, start, end,
+                SchedulerServiceConstants.STATUS_FAILED, message, SchedulerServiceConstants.TRIGGER_TYPE_APPLICATION, message, null, null,
+                durationMs);
         jobDetail.updateCurrentlyRunningStatus(false);
-        this.scheduledJobRunHistoryRepository.save(history);
+        this.scheduledJobRunHistoryRepository.saveAndFlush(history);
+        jobDetail.updateLastRunHistoryId(history.getId());
         this.logReporter.jobFailed(jobDetail.getJobName(), new IllegalStateException(message));
     }
 

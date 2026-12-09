@@ -49,8 +49,23 @@ public class JobDetailHistoryData {
     @SuppressWarnings("unused")
     private final String jobRunErrorLog;
 
+    @SuppressWarnings("unused")
+    private final Long triggeredByUserId;
+
+    @SuppressWarnings("unused")
+    private final Integer nodeId;
+
+    @SuppressWarnings("unused")
+    private final Long durationMs;
+
     public JobDetailHistoryData(final Long version, final Date jobRunStartTime, final Date jobRunEndTime, final String status,
             final String jobRunErrorMessage, final String triggerType, final String jobRunErrorLog) {
+        this(version, jobRunStartTime, jobRunEndTime, status, jobRunErrorMessage, triggerType, jobRunErrorLog, null, null, null);
+    }
+
+    public JobDetailHistoryData(final Long version, final Date jobRunStartTime, final Date jobRunEndTime, final String status,
+            final String jobRunErrorMessage, final String triggerType, final String jobRunErrorLog, final Long triggeredByUserId,
+            final Integer nodeId, final Long durationMs) {
         this.version = version;
         this.jobRunStartTime = jobRunStartTime;
         this.jobRunEndTime = jobRunEndTime;
@@ -58,6 +73,9 @@ public class JobDetailHistoryData {
         this.jobRunErrorMessage = jobRunErrorMessage;
         this.triggerType = triggerType;
         this.jobRunErrorLog = jobRunErrorLog;
+        this.triggeredByUserId = triggeredByUserId;
+        this.nodeId = nodeId;
+        this.durationMs = durationMs;
         LocalDateTime jobRunStartTimeLocalDateTime = DateUtils.convertToLocalDateTime(jobRunStartTime);
         this.jobRunStartTimeTZ = jobRunStartTimeLocalDateTime.format(DateUtils.DEFAULT_DATETIME_FORMATTER);
         LocalDateTime jobRunEndTimeLocalDateTime = DateUtils.convertToLocalDateTime(jobRunEndTime);

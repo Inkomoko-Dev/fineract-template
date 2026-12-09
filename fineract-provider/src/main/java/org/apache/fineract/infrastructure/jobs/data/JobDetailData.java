@@ -47,10 +47,26 @@ public class JobDetailData {
     private final boolean currentlyRunning;
 
     @SuppressWarnings("unused")
+    private final Integer nodeId;
+
+    @SuppressWarnings("unused")
+    private final boolean mismatchedJob;
+
+    @SuppressWarnings("unused")
+    private final boolean misfired;
+
+    @SuppressWarnings("unused")
     private final JobDetailHistoryData lastRunHistory;
 
     public JobDetailData(final Long jobId, final String displayName, final Date nextRunTime, final String initializingError,
             final String cronExpression, final boolean active, final boolean currentlyRunning, final JobDetailHistoryData lastRunHistory) {
+        this(jobId, displayName, nextRunTime, initializingError, cronExpression, active, currentlyRunning, null, false, false,
+                lastRunHistory);
+    }
+
+    public JobDetailData(final Long jobId, final String displayName, final Date nextRunTime, final String initializingError,
+            final String cronExpression, final boolean active, final boolean currentlyRunning, final Integer nodeId,
+            final boolean mismatchedJob, final boolean misfired, final JobDetailHistoryData lastRunHistory) {
         this.jobId = jobId;
         this.displayName = displayName;
         this.nextRunTime = nextRunTime;
@@ -59,6 +75,9 @@ public class JobDetailData {
         this.active = active;
         this.lastRunHistory = lastRunHistory;
         this.currentlyRunning = currentlyRunning;
+        this.nodeId = nodeId;
+        this.mismatchedJob = mismatchedJob;
+        this.misfired = misfired;
         if (nextRunTime != null) {
             LocalDateTime nextRunTimeLocalDateTime = DateUtils.convertToLocalDateTime(nextRunTime);
             this.nextRunTimeTZ = nextRunTimeLocalDateTime.format(DateUtils.DEFAULT_DATETIME_FORMATTER);

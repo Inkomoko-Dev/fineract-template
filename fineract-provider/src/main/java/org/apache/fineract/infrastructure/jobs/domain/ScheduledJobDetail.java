@@ -89,6 +89,9 @@ public class ScheduledJobDetail extends AbstractPersistableCustom {
     @Column(name = "is_misfired")
     private boolean triggerMisfired;
 
+    @Column(name = "last_run_history_id")
+    private Long lastRunHistoryId;
+
     protected ScheduledJobDetail() {
 
     }
@@ -198,6 +201,14 @@ public class ScheduledJobDetail extends AbstractPersistableCustom {
 
     public void updateTriggerMisfired(final boolean triggerMisfired) {
         this.triggerMisfired = triggerMisfired;
+    }
+
+    public Long getLastRunHistoryId() {
+        return this.lastRunHistoryId;
+    }
+
+    public void updateLastRunHistoryId(final Long lastRunHistoryId) {
+        this.lastRunHistoryId = lastRunHistoryId;
     }
 
 }

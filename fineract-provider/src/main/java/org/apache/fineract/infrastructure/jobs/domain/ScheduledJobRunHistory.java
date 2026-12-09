@@ -59,12 +59,27 @@ public class ScheduledJobRunHistory extends AbstractPersistableCustom {
     @Column(name = "error_log")
     private String errorLog;
 
+    @Column(name = "triggered_by_user_id")
+    private Long triggeredByUserId;
+
+    @Column(name = "node_id")
+    private Integer nodeId;
+
+    @Column(name = "duration_ms")
+    private Long durationMs;
+
     public ScheduledJobRunHistory() {
 
     }
 
     public ScheduledJobRunHistory(final ScheduledJobDetail scheduledJobDetail, final Long version, final Date startTime, final Date endTime,
             final String status, final String errorMessage, final String triggerType, final String errorLog) {
+        this(scheduledJobDetail, version, startTime, endTime, status, errorMessage, triggerType, errorLog, null, null, null);
+    }
+
+    public ScheduledJobRunHistory(final ScheduledJobDetail scheduledJobDetail, final Long version, final Date startTime, final Date endTime,
+            final String status, final String errorMessage, final String triggerType, final String errorLog, final Long triggeredByUserId,
+            final Integer nodeId, final Long durationMs) {
         this.scheduledJobDetail = scheduledJobDetail;
         this.version = version;
         this.startTime = startTime;
@@ -73,6 +88,9 @@ public class ScheduledJobRunHistory extends AbstractPersistableCustom {
         this.errorMessage = errorMessage;
         this.triggerType = triggerType;
         this.errorLog = errorLog;
+        this.triggeredByUserId = triggeredByUserId;
+        this.nodeId = nodeId;
+        this.durationMs = durationMs;
     }
 
 }
