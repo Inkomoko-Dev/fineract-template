@@ -165,9 +165,14 @@ public final class CreditDecisionCatalogue {
                 item("cfNet", "monthlyNetCashFlow", "Monthly net cash flow", "Sales minus expenses for the assessment month",
                         MISSING_NULL),
                 item("cfType", "financialAssessmentType", "Financial assessment type",
-                        "Actual for running businesses; Projected for Idea-stage (is_idea_client)", MISSING_OMIT),
+                        "Actual for Running, Projected for Idea. Before Due Diligence uses the business start date "
+                                + "(future start → Idea/Projected); after Due Diligence uses is_idea_client. "
+                                + "Unknown stage with Month0 still sends Actual",
+                        MISSING_OMIT),
                 item("cfStmt", "statementReference", "MoMo or bank statement reference",
-                        "Evidence reference for a loan document whose name/type mentions statement, MoMo or bank", MISSING_OMIT),
+                        "Evidence reference for a loan document whose name/type mentions statement, MoMo, or bank statement "
+                                + "(a bare 'bank' / bank-guarantee letter is not matched)",
+                        MISSING_OMIT),
                 item("cfUse", "intendedLoanUse", "Intended use of loan funds", "Loan purpose on the application", MISSING_OMIT),
                 item("cfUseNote", "loanUseReconfirmationNotes", "Loan-use reconfirmation notes",
                         "Free-text description on the loan when held; otherwise omitted", MISSING_OMIT),
