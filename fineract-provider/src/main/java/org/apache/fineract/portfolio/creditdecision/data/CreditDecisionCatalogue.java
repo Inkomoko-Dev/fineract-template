@@ -56,7 +56,8 @@ public final class CreditDecisionCatalogue {
                 item("custCat", "customerCategory", "Customer classification",
                         "Host / Refugee strata from client other info", MISSING_NULL),
                 item("bizStage", "businessStage", "Business stage",
-                        "Running or Idea: the Due Diligence idea-client flag once captured, otherwise from the client's business start date",
+                        "Running or Idea: the Due Diligence idea-client flag once captured, otherwise from an idea-stage "
+                                + "loan product or a future business start date",
                         MISSING_OMIT),
                 item("loanCycle", "loanCycle", "Current loan cycle",
                         "Loan counter once disbursed; for a pending application, completed loan cycles plus one (first loan is cycle 1)",
@@ -165,9 +166,14 @@ public final class CreditDecisionCatalogue {
                 item("cfNet", "monthlyNetCashFlow", "Monthly net cash flow", "Sales minus expenses for the assessment month",
                         MISSING_NULL),
                 item("cfType", "financialAssessmentType", "Financial assessment type",
-                        "Actual for running businesses; Projected for Idea-stage (is_idea_client)", MISSING_OMIT),
+                        "Actual for Running, Projected for Idea. Before Due Diligence uses an idea-stage loan product or "
+                                + "a future business start date → Idea/Projected; after Due Diligence uses is_idea_client. "
+                                + "Unknown stage with Month0 still sends Actual",
+                        MISSING_OMIT),
                 item("cfStmt", "statementReference", "MoMo or bank statement reference",
-                        "Evidence reference for a loan document whose name/type mentions statement, MoMo or bank", MISSING_OMIT),
+                        "Evidence reference for a loan document whose name/type mentions statement, MoMo, or bank statement "
+                                + "(a bare 'bank' / bank-guarantee letter is not matched)",
+                        MISSING_OMIT),
                 item("cfUse", "intendedLoanUse", "Intended use of loan funds", "Loan purpose on the application", MISSING_OMIT),
                 item("cfUseNote", "loanUseReconfirmationNotes", "Loan-use reconfirmation notes",
                         "Free-text description on the loan when held; otherwise omitted", MISSING_OMIT),

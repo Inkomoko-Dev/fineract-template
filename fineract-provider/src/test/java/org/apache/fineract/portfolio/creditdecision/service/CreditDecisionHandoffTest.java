@@ -56,11 +56,12 @@ class CreditDecisionHandoffTest {
     }
 
     @Test
-    void noGoWithoutAnyRecommendationIsHeldInsteadOfRejected() {
+    void noGoWithoutAnyRecommendationStaysIneligibleAndIsNeverPromotedToIc() {
         final CreditDecisionHandoff.Routing routing = CreditDecisionHandoff.route(CreditDecisionOutcome.INELIGIBLE, "  ");
 
-        assertEquals(CreditDecisionOutcome.IC_REVIEW_REQUIRED, routing.getDirective());
+        assertEquals(CreditDecisionOutcome.INELIGIBLE, routing.getDirective());
         assertEquals(CreditDecisionReasonCodes.ENGINE_NO_RECOMMENDATION, routing.getHoldReason());
+        assertTrue(routing.isHeld());
     }
 
     @Test
@@ -78,7 +79,7 @@ class CreditDecisionHandoffTest {
 
         assertEquals(CreditDecisionOutcome.IC_REVIEW_REQUIRED, go.getDirective());
         assertEquals(CreditDecisionReasonCodes.ENGINE_FULL_DD, go.getHoldReason());
-        assertEquals(CreditDecisionOutcome.IC_REVIEW_REQUIRED, noGo.getDirective());
+        assertEquals(CreditDecisionOutcome.INELIGIBLE, noGo.getDirective(), "NO-GO is never promoted to IC (CGLT-876 D-07)");
         assertEquals(CreditDecisionReasonCodes.ENGINE_FULL_DD, noGo.getHoldReason());
     }
 
@@ -89,7 +90,7 @@ class CreditDecisionHandoffTest {
 
         assertEquals(CreditDecisionOutcome.IC_REVIEW_REQUIRED, goReject.getDirective());
         assertEquals(CreditDecisionReasonCodes.ENGINE_OUTCOME_CONFLICT, goReject.getHoldReason());
-        assertEquals(CreditDecisionOutcome.IC_REVIEW_REQUIRED, noGoProceed.getDirective());
+        assertEquals(CreditDecisionOutcome.INELIGIBLE, noGoProceed.getDirective(), "NO-GO is never promoted to IC (CGLT-876 D-07)");
         assertEquals(CreditDecisionReasonCodes.ENGINE_OUTCOME_CONFLICT, noGoProceed.getHoldReason());
     }
 

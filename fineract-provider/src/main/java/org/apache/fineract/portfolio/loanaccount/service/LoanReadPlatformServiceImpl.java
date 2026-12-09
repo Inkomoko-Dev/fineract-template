@@ -947,6 +947,8 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
             template.setDueDiligenceTermFrequencyType(loanDecisionEntity.getDueDiligenceTermFrequencyType());
             template.setIdeaClient(loanDecisionEntity.getIdeaClient());
             if (!Boolean.TRUE.equals(loanDecisionEntity.getIdeaClient())) {
+                // Display stays honest (cashflow-computed, may be 0). IC submit validation falls back to the DD
+                // recommended amount when cashflow capacity is missing/≤0 (CGLT-876 kill-switch → IC Level 1).
                 template.setMaxRecommendedAmount(loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan));
             }
 
