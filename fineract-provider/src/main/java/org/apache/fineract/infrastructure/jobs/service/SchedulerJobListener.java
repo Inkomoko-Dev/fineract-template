@@ -22,7 +22,6 @@ import java.time.LocalDate;
 import java.util.Date;
 import java.util.HashMap;
 import lombok.RequiredArgsConstructor;
-import org.apache.commons.lang3.StringUtils;
 import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
 import org.apache.fineract.infrastructure.businessdate.service.BusinessDateReadPlatformService;
 import org.apache.fineract.infrastructure.core.config.FineractProperties;
@@ -30,7 +29,6 @@ import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.infrastructure.ingestion.LogReporter;
 import org.apache.fineract.infrastructure.jobs.domain.ScheduledJobDetail;
 import org.apache.fineract.infrastructure.jobs.domain.ScheduledJobRunHistory;
-import org.apache.fineract.portfolio.account.api.StandingInstructionApiConstants;
 import org.apache.fineract.useradministration.domain.AppUser;
 import org.apache.fineract.useradministration.domain.AppUserRepositoryWrapper;
 import org.quartz.JobDataMap;
@@ -117,10 +115,6 @@ public class SchedulerJobListener implements JobListener {
 
         }
 
-        // If error due to InsufficientAccountBalance then mark job status as success
-        if (StringUtils.isNotBlank(errorLog) && errorLog.contains(StandingInstructionApiConstants.insufficientBalanceExceptionMessage)) {
-            status = SchedulerServiceConstants.STATUS_SUCCESS;
-        }
         if (SchedulerServiceConstants.STATUS_FAILED.equals(status)) {
             this.logReporter.jobFailed(scheduledJobDetails.getJobName(), failure);
         }
