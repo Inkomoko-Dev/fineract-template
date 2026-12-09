@@ -30,6 +30,8 @@ public interface SchedulerServiceConstants {
     String JOB_METHOD_INVOCATION_FAILED_EXCEPTION = "JobMethodInvocationFailedException";
     String STATUS_SUCCESS = "success";
     String STATUS_FAILED = "failed";
+    String STATUS_VETOED = "vetoed";
+    String STATUS_MISFIRED = "misfired";
     String DEFAULT_LISTENER_NAME = "Global Listener";
     int STACK_TRACE_LEVEL = 7;
     String TENANT_IDENTIFIER = "tenantIdentifier";

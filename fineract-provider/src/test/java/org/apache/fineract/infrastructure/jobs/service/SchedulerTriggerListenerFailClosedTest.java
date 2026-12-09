@@ -19,8 +19,10 @@
 package org.apache.fineract.infrastructure.jobs.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -28,6 +30,7 @@ import static org.mockito.Mockito.when;
 
 import java.util.HashMap;
 import org.apache.fineract.infrastructure.businessdate.service.BusinessDateReadPlatformService;
+import org.apache.fineract.infrastructure.core.config.FineractProperties;
 import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant;
 import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenantConnection;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
@@ -53,6 +56,8 @@ class SchedulerTriggerListenerFailClosedTest {
     private TenantDetailsService tenantDetailsService;
     @Mock
     private BusinessDateReadPlatformService businessDateReadPlatformService;
+    @Mock
+    private FineractProperties fineractProperties;
 
     @InjectMocks
     private SchedulerTriggerListener listener;
@@ -67,6 +72,7 @@ class SchedulerTriggerListenerFailClosedTest {
         when(tenant.getConnection()).thenReturn(connection);
         when(tenantDetailsService.loadTenantById("default")).thenReturn(tenant);
         when(businessDateReadPlatformService.getBusinessDates()).thenReturn(new HashMap<>());
+        when(fineractProperties.getNodeId()).thenReturn("1");
     }
 
     @AfterEach
@@ -84,6 +90,8 @@ class SchedulerTriggerListenerFailClosedTest {
         assertThat(veto).isTrue();
         verify(schedularService, times(2)).processJobDetailForExecution(eq("jobName" + SchedulerServiceConstants.JOB_KEY_SEPERATOR + "DEFAULT"),
                 eq(SchedulerServiceConstants.TRIGGER_TYPE_CRON));
+        verify(schedularService).recordNonExecutionHistory(eq("jobName" + SchedulerServiceConstants.JOB_KEY_SEPERATOR + "DEFAULT"),
+                eq(SchedulerServiceConstants.TRIGGER_TYPE_CRON), eq(SchedulerServiceConstants.STATUS_VETOED), anyString(), isNull(), eq(1));
     }
 
     @Test
@@ -94,6 +102,17 @@ class SchedulerTriggerListenerFailClosedTest {
 
         assertThat(veto).isFalse();
         verify(schedularService, times(1)).processJobDetailForExecution(anyString(), anyString());
+    }
+
+    @Test
+    void recordsVetoedHistoryWhenProcessPathVetoes() {
+        when(schedularService.processJobDetailForExecution(anyString(), anyString())).thenReturn(true);
+
+        boolean veto = listener.vetoJobExecution(trigger(), context());
+
+        assertThat(veto).isTrue();
+        verify(schedularService).recordNonExecutionHistory(eq("jobName" + SchedulerServiceConstants.JOB_KEY_SEPERATOR + "DEFAULT"),
+                eq(SchedulerServiceConstants.TRIGGER_TYPE_CRON), eq(SchedulerServiceConstants.STATUS_VETOED), anyString(), isNull(), eq(1));
     }
 
     private Trigger trigger() {

@@ -211,7 +211,29 @@ public class SchedularWritePlatformServiceJpaRepositoryImpl implements Schedular
         jobDetail.updateCurrentlyRunningStatus(false);
         this.scheduledJobRunHistoryRepository.saveAndFlush(history);
         jobDetail.updateLastRunHistoryId(history.getId());
+        this.scheduledJobDetailsRepository.save(jobDetail);
         this.logReporter.jobFailed(jobDetail.getJobName(), new IllegalStateException(message));
+    }
+
+    @Transactional
+    @Override
+    public void recordNonExecutionHistory(final String jobKey, final String triggerType, final String status, final String message,
+            final Long triggeredByUserId, final Integer nodeId) {
+        final ScheduledJobDetail jobDetail = this.scheduledJobDetailsRepository.findByJobKey(jobKey);
+        if (jobDetail == null) {
+            LOG.warn("recordNonExecutionHistory skipped; unknown jobKey={}", jobKey);
+            return;
+        }
+        if (SchedulerServiceConstants.STATUS_MISFIRED.equals(status)) {
+            jobDetail.updateTriggerMisfired(true);
+        }
+        final Date now = new Date();
+        final Long version = fetchMaxVersionBy(jobKey) + 1;
+        final ScheduledJobRunHistory history = new ScheduledJobRunHistory(jobDetail, version, now, now, status, message, triggerType,
+                message, triggeredByUserId, nodeId, 0L);
+        this.scheduledJobRunHistoryRepository.saveAndFlush(history);
+        jobDetail.updateLastRunHistoryId(history.getId());
+        this.scheduledJobDetailsRepository.save(jobDetail);
     }
 
 }

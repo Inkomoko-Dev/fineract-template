@@ -54,4 +54,10 @@ public interface SchedularWritePlatformService {
      */
     int clearStaleCurrentlyRunningJobs();
 
+    /**
+     * Persists a non-execution history row (vetoed / misfired) and points job.last_run_history_id at it.
+     */
+    void recordNonExecutionHistory(String jobKey, String triggerType, String status, String message, Long triggeredByUserId,
+            Integer nodeId);
+
 }
