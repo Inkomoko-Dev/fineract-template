@@ -267,13 +267,6 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
 
         saveLoanTransactionWithDataIntegrityViolationChecks(newRepaymentTransaction);
 
-        // CGLT-658: record any future unaccrued interest cancelled by this settlement as its own audit transaction.
-        final LoanTransaction futureInterestCancellation = loan.reconcileFutureInterestCancellation(newRepaymentTransaction,
-                transactionDate);
-        if (futureInterestCancellation != null) {
-            saveLoanTransactionWithDataIntegrityViolationChecks(futureInterestCancellation);
-        }
-
         /***
          * TODO Vishwas Batch save is giving me a HibernateOptimisticLockingFailureException, looping and saving for the
          * time being, not a major issue for now as this loop is entered only in edge cases (when a payment is made
@@ -290,6 +283,15 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
                 updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
         }
+
+        // CGLT-658: record any future unaccrued interest cancelled by this settlement as its own audit transaction.
+        final LoanTransaction settlingTransaction = settlementOf(loan, newRepaymentTransaction);
+        final LoanTransaction futureInterestCancellation = loan.reconcileFutureInterestCancellation(settlingTransaction,
+                settlingTransaction.getTransactionDate());
+        if (futureInterestCancellation != null) {
+            saveLoanTransactionWithDataIntegrityViolationChecks(futureInterestCancellation);
+        }
+        saveAndFlushLoanWithDataIntegrityViolationChecks(loan);
 
         if (StringUtils.isNotBlank(noteText)) {
             final Note note = Note.loanTransactionNote(loan, newRepaymentTransaction, noteText);
@@ -380,6 +382,35 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
             repaymentEvent = new LoanTransactionMakeRepaymentPostBusinessEvent(transaction);
         }
         return repaymentEvent;
+    }
+
+    private static LoanTransaction settlementOf(final Loan loan, final LoanTransaction enteredTransaction) {
+        LoanTransaction clearedPrincipal = null;
+        LoanTransaction latestPayOff = null;
+        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
+            if (transaction.isReversed() || !(transaction.isRepaymentType() || transaction.isPayoff())) {
+                continue;
+            }
+            final BigDecimal balanceAfter = transaction.getOutstandingLoanBalance();
+            if (balanceAfter != null && balanceAfter.signum() <= 0
+                    && (clearedPrincipal == null || isEarlier(transaction, clearedPrincipal))) {
+                clearedPrincipal = transaction;
+            }
+            if (transaction.isPayoff() && (latestPayOff == null || isEarlier(latestPayOff, transaction))) {
+                latestPayOff = transaction;
+            }
+        }
+        if (clearedPrincipal != null) {
+            return clearedPrincipal;
+        }
+        return latestPayOff != null ? latestPayOff : enteredTransaction;
+    }
+
+    private static boolean isEarlier(final LoanTransaction first, final LoanTransaction second) {
+        if (!first.getTransactionDate().isEqual(second.getTransactionDate())) {
+            return first.getTransactionDate().isBefore(second.getTransactionDate());
+        }
+        return first.getId() != null && second.getId() != null && first.getId() < second.getId();
     }
 
     private void saveLoanTransactionWithDataIntegrityViolationChecks(LoanTransaction newRepaymentTransaction) {
