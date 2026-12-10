@@ -48,7 +48,8 @@ public class BulkRescheduleResultExportService {
     private static final List<String> HEADERS = List.of("Loan ID", "Loan Account", "Client", "Office", "Product", "Loan Officer",
             "Loan Status", "Result", "Current Interest Rate", "New Interest Rate", "Current Outstanding", "New Outstanding",
             "Current Term", "New Term", "Next Installment", "Reschedule Reason", "Result Reason", "Entity", "Branch",
-            "Interest Method", "Actor", "Timestamp");
+            "Interest Method", "Actor", "Timestamp", "Execution Actor", "Execution Timestamp", "Rollback Actor", "Rollback Timestamp",
+            "Rollback Reason");
 
     private static final Set<BulkRescheduleExecutionStatus> BEFORE_EXECUTION = EnumSet.of(BulkRescheduleExecutionStatus.PREVIEWING,
             BulkRescheduleExecutionStatus.PREVIEW, BulkRescheduleExecutionStatus.PENDING_APPROVAL, BulkRescheduleExecutionStatus.APPROVED,
@@ -78,7 +79,9 @@ public class BulkRescheduleResultExportService {
                             value(row.getNewInterestRate()), value(row.getTotalOutstanding()), value(row.getNewTotalOutstanding()),
                             value(row.getCurrentTerm()), value(row.getNewTerm()), value(row.getNextScheduledInstallment()),
                             value(row.getRescheduleReason()), value(row.getResultReason()), value(entityName), value(row.getOfficeName()),
-                            value(row.getInterestRateMethod()), value(result.getActorUsername()), value(timestamp(result, beforeExecution))));
+                            value(row.getInterestRateMethod()), value(result.getActorUsername()), value(timestamp(result, beforeExecution)),
+                            value(result.getExecutionActorUsername()), value(result.getExecutionTimestamp()),
+                            value(result.getRollbackActorUsername()), value(result.getRollbackTimestamp()), value(result.getRollbackReason())));
                 }
                 hasMore = page.hasNext();
                 pageNumber++;

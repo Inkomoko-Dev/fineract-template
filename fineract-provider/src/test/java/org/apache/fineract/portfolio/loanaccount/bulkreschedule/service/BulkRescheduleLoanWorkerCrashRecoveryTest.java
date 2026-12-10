@@ -256,7 +256,7 @@ class BulkRescheduleLoanWorkerCrashRecoveryTest {
     void executeSkipsCustomScheduleBeforeCheckingForFilterMismatch() {
         final BulkRescheduleResult result = queuedExecutionResult("{\"officeId\":2}");
         final Loan loan = scopedExecutionLoan(result);
-        when(validationService.findCustomScheduleSkipReason(eq(loan), any())).thenReturn(Optional.of("Custom schedule"));
+        when(validationService.findCustomScheduleSkipReason(eq(loan), any(), any())).thenReturn(Optional.of("Custom schedule"));
 
         worker.executeLoan(7L, 55L, new ReschedulingDetailsDto());
 
@@ -292,7 +292,7 @@ class BulkRescheduleLoanWorkerCrashRecoveryTest {
         worker.executeLoan(7L, 55L, details);
 
         assertThat(result.getStatus()).isEqualTo(BulkRescheduleResultStatus.SUCCEEDED);
-        verify(validationService, never()).findCustomScheduleSkipReason(any(), any());
+        verify(validationService).findCustomScheduleSkipReason(eq(loan), any(), any());
         verify(validationService, never()).findMatchingMismatchReason(any(), any());
         verifyNoInteractions(rescheduleEngine);
     }
@@ -353,7 +353,7 @@ class BulkRescheduleLoanWorkerCrashRecoveryTest {
         final BulkRescheduleResult result = claimedRollbackResult();
 
         worker.rollbackLoan(7L, 55L, "stale-worker", "Restore original");
-        worker.markRollbackFailed(7L, 55L, "stale-worker", new IllegalStateException("Previous worker failed"));
+        worker.markRollbackFailed(7L, 55L, "stale-worker", "QA rollback", new IllegalStateException("Previous worker failed"));
 
         assertThat(result.getStatus()).isEqualTo(BulkRescheduleResultStatus.SUCCEEDED);
         verifyNoInteractions(rescheduleEngine, loanRepository, resultRepository);
@@ -412,7 +412,7 @@ class BulkRescheduleLoanWorkerCrashRecoveryTest {
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                 () -> worker.rollbackLoan(7L, 55L, "worker", "Restore original"));
         assertThat(failure).hasMessageContaining("newer approved reschedule request");
-        worker.markRollbackFailed(7L, 55L, "worker", failure);
+        worker.markRollbackFailed(7L, 55L, "worker", "QA rollback", failure);
 
         assertThat(result.getStatus()).isEqualTo(BulkRescheduleResultStatus.ROLLBACK_FAILED);
         assertThat(result.getErrorMessage()).contains("newer approved reschedule request");

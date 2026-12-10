@@ -333,4 +333,17 @@
         </sql>
     </changeSet>
 
+    <changeSet id="CGLT-679-retry-and-result-attribution" author="Felix Mutua">
+        <addColumn tableName="m_bulk_reschedule_result">
+            <column name="retryable_failure" type="boolean" defaultValueBoolean="false">
+                <constraints nullable="false"/>
+            </column>
+            <column name="execution_actor_username" type="varchar(100)"/>
+            <column name="execution_timestamp" type="datetime"/>
+            <column name="rollback_actor_username" type="varchar(100)"/>
+            <column name="rollback_timestamp" type="datetime"/>
+            <column name="rollback_reason" type="longtext"/>
+        </addColumn>
+    </changeSet>
+
 </databaseChangeLog>

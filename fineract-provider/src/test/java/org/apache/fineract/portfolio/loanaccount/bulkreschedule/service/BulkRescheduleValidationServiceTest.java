@@ -218,7 +218,7 @@ class BulkRescheduleValidationServiceTest {
         when(dueDateOverride.getTermType()).thenReturn(LoanTermVariationType.DUE_DATE);
         when(loan.getActiveLoanTermVariations()).thenReturn(Set.of(dueDateOverride));
 
-        assertThat(validationService.findCustomScheduleSkipReason(loan, new ReschedulingDetailsDto())).contains(BulkRescheduleValidationService.SKIP_CUSTOM_SCHEDULE);
+        assertThat(validationService.findCustomScheduleSkipReason(loan, new ReschedulingDetailsDto(), null)).contains(BulkRescheduleValidationService.SKIP_CUSTOM_SCHEDULE);
     }
 
     @Test
@@ -229,13 +229,38 @@ class BulkRescheduleValidationServiceTest {
         final ReschedulingDetailsDto details = new ReschedulingDetailsDto();
         details.setNewInterestRate(BigDecimal.TEN);
 
-        assertThat(validationService.findCustomScheduleSkipReason(loan, details)).isEmpty();
+        when(loan.getId()).thenReturn(415781L);
+        final BulkRescheduleFilterDto filters = new BulkRescheduleFilterDto();
+        assertThat(validationService.findCustomScheduleSkipReason(loan, details, filters))
+                .contains(BulkRescheduleValidationService.SKIP_CUSTOM_SCHEDULE);
+
+        filters.setReviewedDueDateOverrideLoanIds(List.of(416866L));
+        assertThat(validationService.findCustomScheduleSkipReason(loan, details, filters))
+                .contains(BulkRescheduleValidationService.SKIP_CUSTOM_SCHEDULE);
+
+        filters.setReviewedDueDateOverrideLoanIds(List.of(415781L));
+        assertThat(validationService.findCustomScheduleSkipReason(loan, details, filters)).isEmpty();
         assertThat(BulkRescheduleValidationService.shouldPreserveApprovedDueDates(loan, details)).isTrue();
 
         details.setExtraTerms(1);
-        assertThat(validationService.findCustomScheduleSkipReason(loan, details))
+        assertThat(validationService.findCustomScheduleSkipReason(loan, details, filters))
                 .contains(BulkRescheduleValidationService.SKIP_CUSTOM_SCHEDULE);
         assertThat(BulkRescheduleValidationService.shouldPreserveApprovedDueDates(loan, details)).isFalse();
+    }
+
+    @Test
+    void keepsAnInstallmentCountOverrideInManualReviewEvenWhenTheLoanWasListed() {
+        final LoanTermVariations addedInstallment = mock(LoanTermVariations.class);
+        when(addedInstallment.getTermType()).thenReturn(LoanTermVariationType.INSERT_INSTALLMENT);
+        when(loan.getActiveLoanTermVariations()).thenReturn(Set.of(addedInstallment));
+        when(loan.getId()).thenReturn(415781L);
+        final ReschedulingDetailsDto details = new ReschedulingDetailsDto();
+        details.setNewInterestRate(BigDecimal.TEN);
+        final BulkRescheduleFilterDto filters = new BulkRescheduleFilterDto();
+        filters.setReviewedDueDateOverrideLoanIds(List.of(415781L));
+
+        assertThat(validationService.findCustomScheduleSkipReason(loan, details, filters))
+                .contains(BulkRescheduleValidationService.SKIP_CUSTOM_SCHEDULE);
     }
 
     @Test
@@ -244,7 +269,7 @@ class BulkRescheduleValidationServiceTest {
         when(priorRateChange.getTermType()).thenReturn(LoanTermVariationType.INTEREST_RATE_FROM_INSTALLMENT);
         when(loan.getActiveLoanTermVariations()).thenReturn(Set.of(priorRateChange));
 
-        assertThat(validationService.findCustomScheduleSkipReason(loan, new ReschedulingDetailsDto())).isEmpty();
+        assertThat(validationService.findCustomScheduleSkipReason(loan, new ReschedulingDetailsDto(), null)).isEmpty();
     }
 
     @Test

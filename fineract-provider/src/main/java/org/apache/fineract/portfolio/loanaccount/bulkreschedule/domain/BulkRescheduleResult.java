@@ -139,14 +139,49 @@ public class BulkRescheduleResult  extends AbstractPersistableCustom {
     @Column(name = "action_timestamp")
     private LocalDateTime actionTimestamp;
 
+    @Column(name = "retryable_failure", nullable = false)
+    private boolean retryableFailure;
+
+    @Column(name = "execution_actor_username", length = 100)
+    private String executionActorUsername;
+
+    @Column(name = "execution_timestamp")
+    private LocalDateTime executionTimestamp;
+
+    @Column(name = "rollback_actor_username", length = 100)
+    private String rollbackActorUsername;
+
+    @Column(name = "rollback_timestamp")
+    private LocalDateTime rollbackTimestamp;
+
+    @Column(name = "rollback_reason", columnDefinition = "LONGTEXT")
+    private String rollbackReason;
+
+    public void recordExecution() {
+        this.executionActorUsername = authenticatedUsername();
+        this.executionTimestamp = DateUtils.getLocalDateTimeOfSystem();
+    }
+
+    public void recordRollback(final String reason) {
+        this.rollbackActorUsername = authenticatedUsername();
+        this.rollbackTimestamp = DateUtils.getLocalDateTimeOfSystem();
+        this.rollbackReason = reason;
+    }
+
     @PrePersist
     @PreUpdate
     void recordResultWrite() {
-        final Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
-        if (authentication != null && authentication.isAuthenticated() && authentication.getPrincipal() instanceof AppUser actor) {
-            this.actorUsername = actor.getUsername();
+        final String username = authenticatedUsername();
+        if (username != null) {
+            this.actorUsername = username;
             this.actionTimestamp = DateUtils.getLocalDateTimeOfSystem();
         }
+    }
+
+    private static String authenticatedUsername() {
+        final Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        return authentication != null && authentication.isAuthenticated() && authentication.getPrincipal() instanceof AppUser actor
+                ? actor.getUsername() : null;
     }
 
     public enum BulkRescheduleResultStatus {
