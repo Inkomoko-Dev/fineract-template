@@ -369,7 +369,7 @@ public class TrancheMilestoneEligibilityService {
     }
 
     @CronTarget(jobName = JobName.REFRESH_TRANCHE_MILESTONE_STATUS)
-    public void refreshPastDeadline() {
+    public void refreshPastDeadline() throws org.apache.fineract.infrastructure.jobs.exception.JobExecutionException {
         final LocalDate today = DateUtils.getBusinessLocalDate();
         final List<Long> loanIds = this.jdbcTemplate.queryForList("SELECT l.id FROM m_loan l WHERE l.loan_status_id = 300 "
                 + "AND l.multi_disburse_loan = 1 "
@@ -381,16 +381,19 @@ public class TrancheMilestoneEligibilityService {
                 + "AND rs.installment = COALESCE(l.grace_on_principal_periods, 0) + 1 AND rs.duedate < ?)", Long.class, Date.valueOf(today));
         final TrancheMilestoneRefreshWorker worker = this.refreshWorker.getObject();
         int failed = 0;
+        final List<Throwable> failures = new java.util.ArrayList<>();
         for (final Long loanId : loanIds) {
             try {
                 worker.refreshOne(loanId);
             } catch (final RuntimeException ex) {
                 failed++;
+                failures.add(ex);
                 LOG.error("Tranche milestone refresh failed for loan {}", loanId, ex);
             }
         }
         if (failed > 0) {
             LOG.error("Tranche milestone refresh finished with {} failed loan(s) out of {}", failed, loanIds.size());
+            throw new org.apache.fineract.infrastructure.jobs.exception.JobExecutionException(failures);
         }
     }
 

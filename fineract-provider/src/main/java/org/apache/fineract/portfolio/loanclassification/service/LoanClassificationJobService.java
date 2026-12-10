@@ -27,6 +27,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.jobs.annotation.CronTarget;
+import org.apache.fineract.infrastructure.jobs.exception.JobExecutionException;
 import org.apache.fineract.infrastructure.jobs.service.JobName;
 import org.apache.fineract.portfolio.loanclassification.data.LoanClassificationArrearsBand;
 import org.apache.fineract.portfolio.loanclassification.data.LoanClassificationOutcome;
@@ -45,7 +46,7 @@ public class LoanClassificationJobService {
     private final JdbcTemplate jdbcTemplate;
 
     @CronTarget(jobName = JobName.CLASSIFY_LOANS)
-    public void classifyLoans() {
+    public void classifyLoans() throws JobExecutionException {
         final OffsetDateTime jobStart = DateUtils.getOffsetDateTimeOfTenant();
         expireOverridesFromPreviousRuns(jobStart);
         final Map<Long, List<LoanClassificationArrearsBand>> bandCache = new HashMap<>();
@@ -56,6 +57,7 @@ public class LoanClassificationJobService {
         int skippedOverride = 0;
         int failed = 0;
         final List<String> errors = new ArrayList<>();
+        final List<Throwable> failures = new ArrayList<>();
         while (true) {
             final List<LoanClassificationCandidateAssembler.Candidate> batch = this.candidateAssembler.loadPage(lastLoanId,
                     LoanClassificationCandidateAssembler.BATCH_SIZE);
@@ -80,6 +82,7 @@ public class LoanClassificationJobService {
                     }
                 } catch (final Exception ex) {
                     failed++;
+                    failures.add(ex);
                     log.error("Loan classification failed for loan {} and will continue with the rest of the batch", candidate.getLoanId(),
                             ex);
                     addError(errors, "loanId=" + candidate.getLoanId() + " exception=" + ex.getMessage());
@@ -104,6 +107,9 @@ public class LoanClassificationJobService {
         } else {
             log.info("Loan classification run processed {} loans ({} classified, {} flagged, {} skipped due to manual override, {} failed)",
                     processed, classified, flagged, skippedOverride, failed);
+        }
+        if (failed > 0) {
+            throw new JobExecutionException(failures);
         }
     }
 
