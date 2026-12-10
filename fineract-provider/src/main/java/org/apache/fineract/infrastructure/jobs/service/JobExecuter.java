@@ -18,13 +18,23 @@
  */
 package org.apache.fineract.infrastructure.jobs.service;
 
+import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
-import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
+import org.apache.fineract.infrastructure.core.domain.FineractContext;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
+import org.apache.fineract.infrastructure.jobs.exception.JobExecutionException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Component;
@@ -35,7 +45,7 @@ public class JobExecuter {
     public static final String ENTITY_COLLECTION = "entityCollection";
     public static final String EXCEPTION_BUILDER = "exceptionBuilder";
 
-    public <V> String executeJob(List<V> baseList, final JobRunner<List<V>> jobRunner) {
+    public <V> String executeJob(List<V> baseList, final JobRunner<List<V>> jobRunner) throws JobExecutionException {
         final StringBuilder sb = new StringBuilder();
         if (!baseList.isEmpty()) {
             int numberOfThreads = getNumberOfThreads();
@@ -44,35 +54,14 @@ public class JobExecuter {
                 jobRunner.runJob(baseList, sb);
             } else {
                 int subListSize = listSize / numberOfThreads;
-                List<StringBuilder> bufferes = new ArrayList<>(numberOfThreads);
-                try {
-                    List<Thread> threads = new ArrayList<>();
-                    List<List<V>> subLists = splitList(baseList, subListSize, numberOfThreads);
-                    for (List<V> subList : subLists) {
-                        final StringBuilder threadsb = new StringBuilder();
-                        bufferes.add(threadsb);
-                        if (subList.size() > 0) {
-                            Thread thread = new Thread(new JobRunnerThread<>(jobRunner, subList, threadsb));
-                            thread.start();
-                            threads.add(thread);
-                        }
-                    }
-                    for (Thread thread : threads) {
-                        thread.join();
-                    }
-                    for (StringBuilder threadsb : bufferes) {
-                        sb.append(threadsb.toString());
-                    }
-                } catch (InterruptedException e) {
-                    sb.append("Thread Interrupted for " + jobRunner.toString() + " : " + e.getMessage());
-                }
+                List<List<V>> subLists = splitList(baseList, subListSize, numberOfThreads);
+                runPartitions(subLists, jobRunner, sb, numberOfThreads);
             }
-
         }
         return sb.toString();
     }
 
-    public <K, V> String executeJob(Map<K, V> baseMap, final JobRunner<Map<K, V>> jobRunner) {
+    public <K, V> String executeJob(Map<K, V> baseMap, final JobRunner<Map<K, V>> jobRunner) throws JobExecutionException {
         final StringBuilder sb = new StringBuilder();
         if (!baseMap.isEmpty()) {
             int numberOfThreads = getNumberOfThreads();
@@ -82,64 +71,95 @@ public class JobExecuter {
             } else {
                 TreeMap<K, V> sortedMap = new TreeMap<>(baseMap);
                 int subCollectionSize = size / numberOfThreads;
-                List<StringBuilder> bufferes = new ArrayList<>(numberOfThreads);
                 List<SortedMap<K, V>> mapsList = splitMap(sortedMap, subCollectionSize, numberOfThreads);
-                List<Thread> threads = new ArrayList<>(mapsList.size());
-                try {
-                    for (SortedMap<K, V> map : mapsList) {
-                        final StringBuilder threadsb = new StringBuilder();
-                        bufferes.add(threadsb);
-                        if (!map.isEmpty()) {
-                            Thread thread = new Thread(new JobRunnerThread<>(jobRunner, map, threadsb));
-                            thread.start();
-                            threads.add(thread);
-                        }
-                    }
-
-                    for (Thread thread : threads) {
-                        thread.join();
-                    }
-                    for (StringBuilder threadsb : bufferes) {
-                        sb.append(threadsb.toString());
-                    }
-                } catch (InterruptedException e) {
-                    sb.append("Thread Interrupted for " + jobRunner.toString() + " : " + e.getMessage());
-                }
+                final List<Map<K, V>> partitions = new ArrayList<>(mapsList.size());
+                partitions.addAll(mapsList);
+                runPartitions(partitions, jobRunner, sb, numberOfThreads);
             }
-
         }
         return sb.toString();
     }
 
-    private static class JobRunnerThread<T> implements Runnable {
-
-        final FineractPlatformTenant tenant;
-        final T jobDetail;
-        final JobRunner<T> jobRunner;
-        final StringBuilder sb;
-        final Authentication auth;
-
-        public JobRunnerThread(final JobRunner<T> jobRunner, final T jobDetail, final StringBuilder sb) {
-            this.tenant = ThreadLocalContextUtil.getTenant();
-            this.jobRunner = jobRunner;
-            this.jobDetail = jobDetail;
-            this.sb = sb;
-            if (SecurityContextHolder.getContext() == null) {
-                this.auth = null;
-            } else {
-                this.auth = SecurityContextHolder.getContext().getAuthentication();
+    private <T> void runPartitions(final List<T> partitions, final JobRunner<T> jobRunner, final StringBuilder sb,
+            final int numberOfThreads) throws JobExecutionException {
+        final ExecutorService executorService = Executors.newFixedThreadPool(Math.min(numberOfThreads, partitions.size()));
+        final List<Future<String>> futures = new ArrayList<>();
+        final List<Throwable> failures = new ArrayList<>();
+        try {
+            final FineractContext context = captureContext();
+            final Map<String, Object> jobParams = ThreadLocalContextUtil.getJobParams();
+            final Authentication auth = SecurityContextHolder.getContext() == null ? null
+                    : SecurityContextHolder.getContext().getAuthentication();
+            for (final T partition : partitions) {
+                if (partition == null || isEmptyPartition(partition)) {
+                    continue;
+                }
+                final Callable<String> task = () -> {
+                    final StringBuilder threadSb = new StringBuilder();
+                    try {
+                        ThreadLocalContextUtil.init(context);
+                        ThreadLocalContextUtil.setJobParams(jobParams);
+                        if (auth != null) {
+                            SecurityContextHolder.getContext().setAuthentication(auth);
+                        }
+                        jobRunner.runJob(partition, threadSb);
+                    } finally {
+                        ThreadLocalContextUtil.clear();
+                        SecurityContextHolder.clearContext();
+                    }
+                    return threadSb.toString();
+                };
+                futures.add(executorService.submit(task));
+            }
+            for (final Future<String> future : futures) {
+                try {
+                    sb.append(future.get());
+                } catch (final InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    failures.add(ex);
+                    sb.append("Thread Interrupted for ").append(jobRunner).append(" : ").append(ex.getMessage());
+                } catch (final ExecutionException ex) {
+                    final Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    failures.add(cause);
+                    sb.append("Partition failed for ").append(jobRunner).append(" : ").append(cause.getMessage());
+                }
+            }
+        } finally {
+            executorService.shutdown();
+            try {
+                if (!executorService.awaitTermination(60, TimeUnit.SECONDS)) {
+                    executorService.shutdownNow();
+                }
+            } catch (final InterruptedException ex) {
+                executorService.shutdownNow();
+                Thread.currentThread().interrupt();
+                failures.add(ex);
             }
         }
-
-        @Override
-        public void run() {
-            ThreadLocalContextUtil.setTenant(tenant);
-            if (this.auth != null) {
-                SecurityContextHolder.getContext().setAuthentication(this.auth);
-            }
-            this.jobRunner.runJob(this.jobDetail, this.sb);
+        if (!failures.isEmpty()) {
+            throw new JobExecutionException(failures);
         }
+    }
 
+    private boolean isEmptyPartition(final Object partition) {
+        if (partition instanceof List) {
+            return ((List<?>) partition).isEmpty();
+        }
+        if (partition instanceof Map) {
+            return ((Map<?, ?>) partition).isEmpty();
+        }
+        return false;
+    }
+
+    private FineractContext captureContext() {
+        try {
+            return ThreadLocalContextUtil.getContext();
+        } catch (final IllegalArgumentException ex) {
+            // Caller thread may only have tenant set (legacy nested runners); still propagate what we can.
+            HashMap<BusinessDateType, LocalDate> businessDates = new HashMap<>();
+            return new FineractContext(ThreadLocalContextUtil.getDataSourceContext(), ThreadLocalContextUtil.getTenant(),
+                    ThreadLocalContextUtil.getAuthToken(), businessDates, ThreadLocalContextUtil.getActionContext());
+        }
     }
 
     private <V> List<List<V>> splitList(List<V> list, int size, int MaxSize) {

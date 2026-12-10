@@ -221,6 +221,7 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
     public void pauseScheduler() {
         final SchedulerDetail schedulerDetail = this.schedularWritePlatformService.retriveSchedulerDetail();
         if (!schedulerDetail.isSuspended()) {
+            pauseAllQuartzTriggers();
             schedulerDetail.updateSuspendedState(true);
             this.schedularWritePlatformService.updateSchedulerDetail(schedulerDetail);
         }
@@ -232,6 +233,7 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
         if (schedulerDetail.isSuspended()) {
             schedulerDetail.updateSuspendedState(false);
             this.schedularWritePlatformService.updateSchedulerDetail(schedulerDetail);
+            resumeAllQuartzTriggers();
             if (schedulerDetail.isExecuteInstructionForMisfiredJobs() && this.jobRecoveryService != null) {
                 this.jobRecoveryService.recoverDirtyAndMisfiredJobs();
                 // Refresh next_run_time from Quartz for jobs this node owns (incl. node_id=0).
@@ -257,6 +259,36 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
                         LOG.error("Error occured refreshing next run time for job {}", jobDetail.getJobName(), e);
                     }
                 }
+            }
+        }
+    }
+
+    private void pauseAllQuartzTriggers() {
+        for (final Map.Entry<String, Scheduler> entry : this.schedulers.entrySet()) {
+            final String name = entry.getKey();
+            if (name != null && name.startsWith("temp")) {
+                continue; // do not pause one-shot manual/temp schedulers
+            }
+            try {
+                entry.getValue().pauseAll();
+                LOG.info("Paused Quartz scheduler {}", name);
+            } catch (final SchedulerException e) {
+                LOG.error("Failed to pause Quartz scheduler {}", name, e);
+            }
+        }
+    }
+
+    private void resumeAllQuartzTriggers() {
+        for (final Map.Entry<String, Scheduler> entry : this.schedulers.entrySet()) {
+            final String name = entry.getKey();
+            if (name != null && name.startsWith("temp")) {
+                continue;
+            }
+            try {
+                entry.getValue().resumeAll();
+                LOG.info("Resumed Quartz scheduler {}", name);
+            } catch (final SchedulerException e) {
+                LOG.error("Failed to resume Quartz scheduler {}", name, e);
             }
         }
     }
