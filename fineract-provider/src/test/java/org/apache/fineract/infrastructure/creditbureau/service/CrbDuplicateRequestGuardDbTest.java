@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
 
 import java.io.File;
 import java.sql.Connection;
@@ -41,6 +42,7 @@ import liquibase.database.DatabaseFactory;
 import liquibase.database.jvm.JdbcConnection;
 import liquibase.resource.FileSystemResourceAccessor;
 import org.apache.fineract.infrastructure.creditbureau.data.CrbRequestType;
+import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -98,6 +100,26 @@ class CrbDuplicateRequestGuardDbTest {
     @AfterEach
     void shutdown() {
         pool.shutdownNow();
+    }
+
+    @Test
+    void loadsTheLatestVerificationAttemptOnMariaDb() throws Exception {
+        try (Connection connection = dataSource.getConnection()) {
+            Database database = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(connection));
+            FileSystemResourceAccessor files = new FileSystemResourceAccessor(
+                    new File("src/main/resources/db/changelog/tenant/custom-changelog"));
+            new Liquibase("CGLT-862_crb_verification_attempt.xml", files, database).update("");
+        }
+        jdbc.update("""
+                INSERT INTO m_crb_verification_attempt
+                    (id, loan_id, client_id, office_id, request_type, user_id, status, started_on_utc, deadline_on_utc)
+                VALUES ('earlier', 1, 2, 3, 'TRANSUNION_RWANDA', 1, 'FAILED', '2026-01-01 00:00:00', '2026-01-01 00:01:00'),
+                       ('latest', 1, 2, 3, 'TRANSUNION_RWANDA', 1, 'SUCCEEDED', '2026-01-01 00:02:00', '2026-01-01 00:03:00')
+                """);
+        var attempts = new CrbVerificationAttempts(jdbc, new DataSourceTransactionManager(dataSource),
+                mock(PlatformSecurityContext.class), 60L);
+        assertEquals(List.of(new CrbVerificationAttempts.AttemptStatus("latest", CrbRequestType.TRANSUNION_RWANDA, "SUCCEEDED")),
+                attempts.latest(1L, 2L, 3L, true));
     }
 
     private Long verify(CrbRequestType type, long loanId) {

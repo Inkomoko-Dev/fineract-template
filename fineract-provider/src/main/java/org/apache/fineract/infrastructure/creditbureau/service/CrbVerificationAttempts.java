@@ -126,11 +126,11 @@ public class CrbVerificationAttempts {
                     CASE WHEN status = 'PENDING' AND deadline_on_utc <= ? THEN 'TIMED_OUT' ELSE status END AS effective_status
                 FROM (
                     SELECT id, request_type, status, deadline_on_utc,
-                        ROW_NUMBER() OVER (PARTITION BY request_type ORDER BY started_on_utc DESC, id DESC) AS row_number
+                        ROW_NUMBER() OVER (PARTITION BY request_type ORDER BY started_on_utc DESC, id DESC) AS attempt_rank
                     FROM m_crb_verification_attempt
                     WHERE loan_id = ? AND client_id = ? AND office_id = ?
                 ) attempts
-                WHERE row_number = 1
+                WHERE attempt_rank = 1
                 """, (rs, row) -> new AttemptStatus(rs.getString("id"), CrbRequestType.valueOf(rs.getString("request_type")),
                 rs.getString("effective_status")), now(), loanId, clientId, officeId)
                 .stream().filter(attempt -> (attempt.type() == CrbRequestType.TRANSUNION_RWANDA) == rwanda).toList();
