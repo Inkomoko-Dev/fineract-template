@@ -53,6 +53,7 @@ public class CrbKenyaMetropolRequestData {
     private String serialNumber;
     private String trxId;
     private String createdOn;
+    private String createdOnUtc;
     private MetropolCrbCreditInfoEnchancedData metropolCrbCreditInfoEnchancedData;
 
     public CrbKenyaMetropolRequestData() {}

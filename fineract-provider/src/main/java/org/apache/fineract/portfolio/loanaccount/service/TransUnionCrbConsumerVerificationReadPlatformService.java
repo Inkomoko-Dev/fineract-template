@@ -31,7 +31,7 @@ public interface TransUnionCrbConsumerVerificationReadPlatformService {
 
     TransUnionRwandaCorporateVerificationData retrieveCorporate(Long clientId);
 
-    TransUnionRwandaCrbReportData fetchCrbReportForTransUnion(Integer loanId);
+    TransUnionRwandaCrbReportData fetchSavedReport(long loanId, long clientId, long officeId);
 
     TransUnionRwandaCrbSummaryReportData fetchCrbReportSummaryTransUnion(Integer headerId);
 

@@ -20,8 +20,10 @@ package org.apache.fineract.portfolio.loanaccount.service;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.ZoneOffset;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
+import org.apache.fineract.infrastructure.core.domain.JdbcSupport;
 import org.apache.fineract.portfolio.loanaccount.data.CrbKenyaMetropolRequestData;
 import org.apache.fineract.portfolio.loanaccount.data.MetropolAccountInfoData;
 import org.apache.fineract.portfolio.loanaccount.data.MetropolCrbCreditInfoEnchancedData;
@@ -41,7 +43,7 @@ public class MetropolCrbReadPlatformServiceImpl implements MetropolCrbReadPlatfo
     public CrbKenyaMetropolRequestData fetchIdentityVerificationDetails(Integer loanId) {
         try {
             final IdentityVerificationCreditMapper mapper = new IdentityVerificationCreditMapper();
-            final String sql = "SELECT " + mapper.schema() + " order by idty.id DESC LIMIT 1 ";
+            final String sql = "SELECT " + mapper.schema() + " ORDER BY idty.created_on_utc DESC, idty.id DESC LIMIT 1 ";
             return this.jdbcTemplate.queryForObject(sql, mapper, new Object[] { loanId });
         } catch (final EmptyResultDataAccessException e) {
             return new CrbKenyaMetropolRequestData();
@@ -52,7 +54,7 @@ public class MetropolCrbReadPlatformServiceImpl implements MetropolCrbReadPlatfo
     public MetropolCrbCreditInfoEnchancedData fetchCreditInfoEnhancedDetails(Integer loanId) {
         try {
             final MetropolCrbCreditInfoEnchancedMapper mapper = new MetropolCrbCreditInfoEnchancedMapper();
-            final String sql = "SELECT " + mapper.schema() + " order by cie.id DESC LIMIT 1 ";
+            final String sql = "SELECT " + mapper.schema() + " ORDER BY cie.created_on_utc DESC, cie.id DESC LIMIT 1 ";
             return this.jdbcTemplate.queryForObject(sql, mapper, new Object[] { loanId });
         } catch (final EmptyResultDataAccessException e) {
             // Optional association on the identity-verification GET — no report yet is a valid state.
@@ -91,7 +93,7 @@ public class MetropolCrbReadPlatformServiceImpl implements MetropolCrbReadPlatfo
                     + "       idty.serial_number  AS serialNumber, " + "       idty.trx_id         AS trxId, "
                     + "       idty.created_on_utc As createdOn " + " FROM m_metropol_crb_identity_report idty "
                     + "         INNER JOIN m_client mc on idty.client_id = mc.id "
-                    + "         INNER JOIN m_loan ml on idty.loan_id = ml.id " + "         WHERE idty.loan_id = ? ");
+                    + "         INNER JOIN m_loan ml on idty.loan_id = ml.id and idty.client_id = ml.client_id and ml.currency_code = 'KES' " + "         WHERE idty.loan_id = ? ");
             return sql.toString();
         }
 
@@ -122,9 +124,12 @@ public class MetropolCrbReadPlatformServiceImpl implements MetropolCrbReadPlatfo
             final String trxId = rs.getString("trxId");
             final String createdOn = rs.getString("createdOn");
 
-            return new CrbKenyaMetropolRequestData(id, clientId, loanId, citizenShip, clan, dateOfBirth, dateOfDeath, dateOfIssue,
+            var report = new CrbKenyaMetropolRequestData(id, clientId, loanId, citizenShip, clan, dateOfBirth, dateOfDeath, dateOfIssue,
                     ethnicGroup, family, firstName, gender, identityNumber, identityType, lastName, occupation, otherName, placeOfBirth,
                     placeOfDeath, placeOfLive, refOffice, serialNumber, trxId, createdOn);
+            var recorded = JdbcSupport.getLocalDateTime(rs, "createdOn");
+            report.setCreatedOnUtc(recorded == null ? null : recorded.atOffset(ZoneOffset.UTC).toString());
+            return report;
 
         }
     }
@@ -135,7 +140,7 @@ public class MetropolCrbReadPlatformServiceImpl implements MetropolCrbReadPlatfo
             final StringBuilder sql = new StringBuilder();
 
             sql.append("    cie.id                                    AS id, "
-                    + "       cie.loan_id                               AS loanId,  "
+                    + "       cie.created_on_utc                        AS reportCreatedOnUtc, " + "       cie.loan_id                               AS loanId,  "
                     + "       cie.client_id                             AS clientId,  "
                     + "       cie.report_type                           AS reportType,  "
                     + "       cie.api_code                              AS apiCode,  "
@@ -177,7 +182,8 @@ public class MetropolCrbReadPlatformServiceImpl implements MetropolCrbReadPlatfo
                     + "         LEFT JOIN m_metropol_number_of_enquiries mmnoe on cie.id = mmnoe.credit_info_enhanced_id  " + " "
                     + "           LEFT JOIN m_metropol_ppi_analysis ppi ON cie.id = ppi.credit_info_enhanced_id "
                     + "           LEFT JOIN m_metropol_verified_name mmvn on cie.id = mmvn.credit_info_enhanced_id "
-                    + "WHERE loan_id = ? ");
+                    + " INNER JOIN m_loan ml on cie.loan_id = ml.id and cie.client_id = ml.client_id and ml.currency_code = 'KES' "
+                    + " WHERE cie.loan_id = ? AND COALESCE(cie.has_error, false) = false ");
             return sql.toString();
         }
 
@@ -223,13 +229,16 @@ public class MetropolCrbReadPlatformServiceImpl implements MetropolCrbReadPlatfo
             final String verifiedNameOthername = rs.getString("verifiedNameOthername");
             final String verifiedNameSurname = rs.getString("verifiedNameSurname");
 
-            return new MetropolCrbCreditInfoEnchancedData(id, clientId, loanId, reportType, apiCode, apiCodeDescription, applicationRefNo,
+            var report = new MetropolCrbCreditInfoEnchancedData(id, clientId, loanId, reportType, apiCode, apiCodeDescription, applicationRefNo,
                     creditScore, delinquencyCode, hasError, hasFraud, identityNumber, identityType, isGuarantor, trxId,
                     lenderBankAccountNpa, lenderBankAccountPerforming, lenderBankAccountPerformingNpaHistory, lenderOtherAccountNpa,
                     lenderOtherAccountPerforming, lenderOtherAccountPerformingNpaHistory, bChecquesLast12Months, bChecquesLast3Months,
                     bChecquesLast6Months, creditApLast12Months, creditApLast3Months, creditApLast6Months, enquiriesApLast12Months,
                     enquiriesApLast3Months, enquiriesApLast6Months, ppiAnalysisMonth, ppiAnalysisPpi, ppiAnalysisPpiRank,
                     verifiedNameFirstName, verifiedNameOthername, verifiedNameSurname);
+            var recorded = JdbcSupport.getLocalDateTime(rs, "reportCreatedOnUtc");
+            report.setCreatedOnUtc(recorded == null ? null : recorded.atOffset(ZoneOffset.UTC).toString());
+            return report;
 
         }
     }
