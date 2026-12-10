@@ -932,14 +932,43 @@ public class CreditDecisionLoanService {
     // ------------------------------------------------------------------ failed scoring: retry and exception queue
 
     /**
-     * Sends again the requests that failed and whose retry time has come. Run by the scheduled job. Each application is
-     * handled on its own, so one that cannot be sent does not hold up the others. Returns how many were sent again.
+     * Outcome of {@link #retryDue()}: how many were resent vs how many still failed in this run.
      */
-    public int retryDue() {
+    public static final class RetryDueResult {
+        private final int sent;
+        private final int failed;
+        private final List<Throwable> errors;
+
+        public RetryDueResult(final int sent, final int failed, final List<Throwable> errors) {
+            this.sent = sent;
+            this.failed = failed;
+            this.errors = errors;
+        }
+
+        public int getSent() {
+            return sent;
+        }
+
+        public int getFailed() {
+            return failed;
+        }
+
+        public List<Throwable> getErrors() {
+            return errors;
+        }
+    }
+
+    /**
+     * Sends again the requests that failed and whose retry time has come. Run by the scheduled job. Each application is
+     * handled on its own, so one that cannot be sent does not hold up the others.
+     */
+    public RetryDueResult retryDue() {
         final List<Long> due = jdbc.queryForList("SELECT d.loan_id FROM m_loan_credit_decision d WHERE d.required = TRUE AND d.request_status = ? "
                 + "AND d.next_retry_on IS NOT NULL AND d.next_retry_on <= ? ORDER BY d.next_retry_on LIMIT " + MAX_EXCEPTIONS, Long.class,
                 CreditDecisionLoanData.FAILED, now());
         int sent = 0;
+        int failed = 0;
+        final List<Throwable> errors = new ArrayList<>();
         for (final Long loanId : due) {
             try {
                 send(loanId);
@@ -953,10 +982,12 @@ public class CreditDecisionLoanService {
                 }
             } catch (final RuntimeException e) {
                 // keep going with the rest, this one is tried again at its next turn
+                failed++;
+                errors.add(e);
                 log.warn("Automatic retry of the credit decision for loan {} failed", loanId, e);
             }
         }
-        return sent;
+        return new RetryDueResult(sent, failed, errors);
     }
 
     private static boolean sendInProgress(final GeneralPlatformDomainRuleException e) {
