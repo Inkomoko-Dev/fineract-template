@@ -18,6 +18,8 @@
  */
 package org.apache.fineract.infrastructure.jobs.service;
 
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -97,6 +99,30 @@ public class SchedularWritePlatformServiceJpaRepositoryImpl implements Schedular
             version = versionFromDB;
         }
         return version;
+    }
+
+    @Transactional
+    @Override
+    public Long allocateNextHistoryVersion(final Long jobId) {
+        final ScheduledJobDetail locked = this.scheduledJobDetailsRepository.findByJobIdWithLock(jobId);
+        if (locked == null) {
+            throw new JobNotFoundException(String.valueOf(jobId));
+        }
+        final Long versionFromDB = this.scheduledJobRunHistoryRepository.findMaxVersionByJobId(jobId);
+        return versionFromDB == null ? 1L : versionFromDB + 1L;
+    }
+
+    @Transactional
+    @Override
+    public int purgeOldJobRunHistory() {
+        final Date cutoff = Date.from(Instant.now().minus(SchedulerServiceConstants.JOB_RUN_HISTORY_RETENTION_DAYS, ChronoUnit.DAYS));
+        this.scheduledJobRunHistoryRepository.clearLastRunHistoryBefore(cutoff);
+        final int deleted = this.scheduledJobRunHistoryRepository.deleteOlderThan(cutoff);
+        if (deleted > 0) {
+            LOG.info("Purged {} job_run_history row(s) older than {} days (cutoff={})", deleted,
+                    SchedulerServiceConstants.JOB_RUN_HISTORY_RETENTION_DAYS, cutoff);
+        }
+        return deleted;
     }
 
     @Override
@@ -215,7 +241,7 @@ public class SchedularWritePlatformServiceJpaRepositoryImpl implements Schedular
                 + SchedulerServiceConstants.STALE_RUNNING_JOB_TTL_MS + "ms";
         LOG.error(message);
         final Date start = jobDetail.getPreviousRunStartTime() != null ? jobDetail.getPreviousRunStartTime() : new Date();
-        final Long version = fetchMaxVersionBy(jobDetail.getJobKey()) + 1;
+        final Long version = allocateNextHistoryVersion(jobDetail.getId());
         final Date end = new Date();
         final Long durationMs = Math.max(0L, end.getTime() - start.getTime());
         final ScheduledJobRunHistory history = new ScheduledJobRunHistory(jobDetail, version, start, end,
@@ -250,7 +276,7 @@ public class SchedularWritePlatformServiceJpaRepositoryImpl implements Schedular
             jobDetail.updateTriggerMisfired(true);
         }
         final Date now = new Date();
-        final Long version = fetchMaxVersionBy(jobKey) + 1;
+        final Long version = allocateNextHistoryVersion(jobDetail.getId());
         final ScheduledJobRunHistory history = new ScheduledJobRunHistory(jobDetail, version, now, now, status, message, triggerType,
                 message, triggeredByUserId, nodeId, 0L);
         this.scheduledJobRunHistoryRepository.saveAndFlush(history);

@@ -63,6 +63,11 @@ public class JobRecoveryService {
      */
     public int recoverDirtyAndMisfiredJobs() {
         this.schedularWritePlatformService.clearStaleCurrentlyRunningJobs();
+        try {
+            this.schedularWritePlatformService.purgeOldJobRunHistory();
+        } catch (final Exception ex) {
+            LOG.warn("job_run_history retention purge failed; continuing recovery", ex);
+        }
 
         final String tenantKey = tenantKey();
         final long now = System.currentTimeMillis();

@@ -52,4 +52,7 @@ public interface SchedulerServiceConstants {
 
     String RECOVERY_CORRELATION_ID = "RECOVERY_CORRELATION_ID";
 
+    /** Retain job_run_history rows newer than this many days. */
+    int JOB_RUN_HISTORY_RETENTION_DAYS = 90;
+
 }

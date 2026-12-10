@@ -37,6 +37,8 @@ import org.quartz.JobExecutionException;
 import org.quartz.JobKey;
 import org.quartz.JobListener;
 import org.quartz.Trigger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.mapping.GrantedAuthoritiesMapper;
 import org.springframework.security.core.authority.mapping.NullAuthoritiesMapper;
@@ -50,6 +52,8 @@ import org.springframework.stereotype.Component;
 @Component
 @RequiredArgsConstructor
 public class SchedulerJobListener implements JobListener {
+
+    private static final Logger LOG = LoggerFactory.getLogger(SchedulerJobListener.class);
 
     private final String name = SchedulerServiceConstants.DEFAULT_LISTENER_NAME;
     private final SchedularWritePlatformService schedularService;
@@ -94,7 +98,11 @@ public class SchedulerJobListener implements JobListener {
         final JobKey key = context.getJobDetail().getKey();
         final String jobKey = key.getName() + SchedulerServiceConstants.JOB_KEY_SEPERATOR + key.getGroup();
         final ScheduledJobDetail scheduledJobDetails = this.schedularService.findByJobKey(jobKey);
-        final Long version = this.schedularService.fetchMaxVersionBy(jobKey) + 1;
+        if (scheduledJobDetails == null) {
+            LOG.error("jobWasExecuted skipped history write; unknown jobKey={}", jobKey);
+            return;
+        }
+        final Long version = this.schedularService.allocateNextHistoryVersion(scheduledJobDetails.getId());
         String status = SchedulerServiceConstants.STATUS_SUCCESS;
         String errorMessage = null;
         String errorLog = null;

@@ -37,6 +37,18 @@ public interface SchedularWritePlatformService {
 
     Long fetchMaxVersionBy(String triggerKey);
 
+    /**
+     * Allocates the next job_run_history version under a pessimistic job-row lock to avoid duplicate versions.
+     */
+    Long allocateNextHistoryVersion(Long jobId);
+
+    /**
+     * Deletes job_run_history older than {@link SchedulerServiceConstants#JOB_RUN_HISTORY_RETENTION_DAYS}.
+     *
+     * @return number of history rows deleted
+     */
+    int purgeOldJobRunHistory();
+
     ScheduledJobDetail findByJobId(Long jobId);
 
     CommandProcessingResult updateJobDetail(Long jobId, JsonCommand command);

@@ -29,7 +29,8 @@ import javax.persistence.TemporalType;
 import org.apache.fineract.infrastructure.core.domain.AbstractPersistableCustom;
 
 @Entity
-@Table(name = "job_run_history")
+@Table(name = "job_run_history", uniqueConstraints = {
+        @javax.persistence.UniqueConstraint(name = "uk_job_run_history_job_version", columnNames = { "job_id", "version" }) })
 public class ScheduledJobRunHistory extends AbstractPersistableCustom {
 
     @ManyToOne
