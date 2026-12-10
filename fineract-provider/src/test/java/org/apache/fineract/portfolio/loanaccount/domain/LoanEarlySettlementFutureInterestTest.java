@@ -278,6 +278,40 @@ class LoanEarlySettlementFutureInterestTest {
     }
 
     @Test
+    void reversingAPayOffRestoresScheduleAndCancellation() {
+        final Loan loan = loanDueForSettlement(PRINCIPAL_FIRST);
+        accrueDailyThrough(loan, SETTLED_ON);
+        final LoanTransaction payOff = pay(loan, LoanTransactionType.PAY_OFF, SETTLED_ON, SETTLEMENT_AMOUNT, SETTLED_ON);
+
+        reverse(loan, payOff, SETTLED_ON.plusDays(1));
+
+        assertTrue(payOff.isReversed());
+        assertAmount("0.00", loan.getTotalInterestCancelled().getAmount());
+        assertTrue(activeCancellations(loan).isEmpty());
+        assertAmount("1250000.00", loan.getSummary().getTotalOutstanding());
+        assertTrue(loan.status().isActive());
+    }
+
+    @Test
+    void editingAPayOffKeepsItAPayOffAndKeepsTheCancellation() {
+        final Loan loan = loanDueForSettlement(PRINCIPAL_FIRST);
+        accrueDailyThrough(loan, SETTLED_ON);
+        final LoanTransaction payOff = pay(loan, LoanTransactionType.PAY_OFF, SETTLED_ON, SETTLEMENT_AMOUNT, SETTLED_ON);
+
+        businessDate(SETTLED_ON.plusDays(5));
+        final LoanTransaction edited = LoanTransaction.repaymentType(LoanTransactionType.PAY_OFF, loan.getOffice(),
+                Money.of(RWF, new BigDecimal(SETTLEMENT_AMOUNT)), null, SETTLED_ON, null);
+        attachReplacements(loan, loan.adjustExistingTransaction(edited, stateMachine(), payOff, new ArrayList<>(), new ArrayList<>(),
+                scheduleGeneratorDTO(), false));
+        reconcile(loan, edited, SETTLED_ON);
+
+        assertTrue(payOff.isReversed());
+        assertTrue(edited.isPayoff());
+        assertSettledAndClosed(loan, edited);
+        assertEquals(edited.getId(), activeCancellations(loan).get(0).getOriginalTransactionId());
+    }
+
+    @Test
     void retryingTheCancellationDoesNotDuplicateIt() {
         final Loan loan = loanDueForSettlement(PRINCIPAL_FIRST);
         accrueDailyThrough(loan, SETTLED_ON);

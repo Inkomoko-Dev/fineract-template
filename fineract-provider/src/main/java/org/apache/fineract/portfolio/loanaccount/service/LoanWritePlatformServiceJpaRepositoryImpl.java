@@ -1490,7 +1490,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         checkClientOrGroupActive(loan);
         final LoanTransaction transactionToAdjust = this.loanTransactionRepository.findById(transactionId)
                 .orElseThrow(() -> new LoanTransactionNotFoundException(transactionId));
-        if (transactionToAdjust.isRepaymentType() || transactionToAdjust.isRecoveryRepayment()) {
+        if (transactionToAdjust.isRepaymentType() || transactionToAdjust.isRecoveryRepayment() || transactionToAdjust.isPayoff()) {
             this.loanEventApiJsonValidator.validateRepaymentAdjustment(command.json());
         }
         businessEventNotifierService.notifyPreBusinessEvent(
@@ -1520,8 +1520,10 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
         final Money transactionAmountAsMoney = Money.of(loan.getCurrency(), transactionAmount);
         final PaymentDetail paymentDetail = this.paymentDetailWritePlatformService.createPaymentDetail(command, changes);
-        LoanTransaction newTransactionDetail = LoanTransaction.repayment(loan.getOffice(), transactionAmountAsMoney, paymentDetail,
-                transactionDate, txnExternalId);
+        LoanTransaction newTransactionDetail = transactionToAdjust.isPayoff()
+                ? LoanTransaction.repaymentType(LoanTransactionType.PAY_OFF, loan.getOffice(), transactionAmountAsMoney, paymentDetail,
+                        transactionDate, txnExternalId)
+                : LoanTransaction.repayment(loan.getOffice(), transactionAmountAsMoney, paymentDetail, transactionDate, txnExternalId);
         if (transactionToAdjust.isInterestWaiver()) {
             Money unrecognizedIncome = transactionAmountAsMoney.zero();
             Money interestComponent = transactionAmountAsMoney;
