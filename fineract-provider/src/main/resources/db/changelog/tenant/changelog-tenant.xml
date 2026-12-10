@@ -198,4 +198,5 @@
     <include file="parts/CGLT-774_job_scheduler_recovery.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-774_job_run_history_version_retention.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-774_kiva_repayment_staging_run.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-774_transunion_cursor_and_stagger.xml" relativeToChangelogFile="true"/>
 </databaseChangeLog>

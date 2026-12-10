@@ -55,6 +55,7 @@ import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.jobs.annotation.CronTarget;
 import org.apache.fineract.infrastructure.jobs.exception.JobExecutionException;
 import org.apache.fineract.infrastructure.jobs.service.JobName;
+import org.apache.fineract.infrastructure.jobs.service.JobPageCursorService;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
 import org.apache.fineract.portfolio.loanaccount.data.RwandaConsumerCreditData;
 import org.apache.fineract.portfolio.loanaccount.data.RwandaCorporateCreditData;
@@ -94,6 +95,7 @@ public class TransUnionCrbServiceImpl implements TransUnionCrbService {
     private final TransunionCrbCorporateLoggerRepository crbCorporateLoggerRepository;
     private  final CRBPostingLoggerRepository crbPostingLoggerRepository;
     private final PlatformSecurityContext context;
+    private final JobPageCursorService jobPageCursorService;
     @Autowired
     @Qualifier("transUnionCrbHttpClient")
     private OkHttpClient transUnionCrbHttpClient;
@@ -104,23 +106,26 @@ public class TransUnionCrbServiceImpl implements TransUnionCrbService {
 
     @Override
     @CronTarget(jobName = JobName.POST_RWANDA_CONSUMER_CREDIT_TO_TRANSUNION_CRB)
-    public void ConsumerCreditDataUploadToTransUnion() {
+    public void ConsumerCreditDataUploadToTransUnion() throws JobExecutionException {
 
         LOG.info("Starting Consumer Credit Data Upload To TransUnion CRB");
         final AppUser currentUser = this.context.authenticatedUser();
+        final String jobName = JobName.POST_RWANDA_CONSUMER_CREDIT_TO_TRANSUNION_CRB.toString();
 
         String batchId = UUID.randomUUID().toString();
         LocalDate date = LocalDate.now(ZoneId.systemDefault());
-        long lastLoanId = 0L;
+        long lastLoanId = this.jobPageCursorService.getLastId(jobName);
         final int pageSize = 500;
+        final List<Throwable> errors = new ArrayList<>();
 
         while (true) {
 
             Collection<TransUnionRwandaConsumerCreditData> records =
                     transUnionCrbPostConsumerCreditReadPlatformServiceImpl.retrieveAllConsumerCreditsPage(lastLoanId, pageSize);
-            LOG.info(">>>> Size for Consumer credit -> {}", records.size());
+            LOG.info(">>>> Size for Consumer credit -> {} afterLoanId={}", records.size(), lastLoanId);
 
             if (CollectionUtils.isEmpty(records)) {
+                this.jobPageCursorService.reset(jobName);
                 break;
             }
 
@@ -178,7 +183,7 @@ public class TransUnionCrbServiceImpl implements TransUnionCrbService {
                         );
                     }
 
-                    // TransUnion or network failure → retry later
+                    // TransUnion or network failure → continue-on-row and aggregate for job status
                     catch (CrbSystemException e) {
                         log.info("System error when posting consumer credit for loanId={}: {}", creditData.getLoanId(), e.getMessage());
                         saveCrbPostingLogger(
@@ -191,11 +196,11 @@ public class TransUnionCrbServiceImpl implements TransUnionCrbService {
                                 currentUser,
                                 date
                         );
-
-                        throw e;   // Quartz must retry
+                        errors.add(e);
                     }
 
                     lastLoanId = creditData.getLoanId();
+                    this.jobPageCursorService.saveLastId(jobName, lastLoanId);
 
                     Thread.sleep(200); // Sleep to respect rate limit
 
@@ -216,6 +221,9 @@ public class TransUnionCrbServiceImpl implements TransUnionCrbService {
 
         }
 
+        if (!errors.isEmpty()) {
+            throw new JobExecutionException(errors);
+        }
     }
 
     @Async
@@ -234,14 +242,16 @@ public class TransUnionCrbServiceImpl implements TransUnionCrbService {
 
     @Override
     @CronTarget(jobName = JobName.POST_RWANDA_CORPORATE_CREDIT_TO_TRANSUNION_CRB)
-    public void CorporateCreditDataUploadToTransUnion() {
+    public void CorporateCreditDataUploadToTransUnion() throws JobExecutionException {
 
         LOG.info("Starting Corporate Credit Data Upload To TransUnion CRB");
 
         final AppUser currentUser = this.context.authenticatedUser();
+        final String jobName = JobName.POST_RWANDA_CORPORATE_CREDIT_TO_TRANSUNION_CRB.toString();
 
-        long lastLoanId = 0L;
+        long lastLoanId = this.jobPageCursorService.getLastId(jobName);
         final int pageSize = 500;
+        final List<Throwable> errors = new ArrayList<>();
 
         String batchId = UUID.randomUUID().toString();
         LocalDate date = LocalDate.now(ZoneId.systemDefault());
@@ -249,9 +259,10 @@ public class TransUnionCrbServiceImpl implements TransUnionCrbService {
         while (true) {
             Collection<TransUnionRwandaCorporateCreditData> records =
                     transUnionCrbPostCorporateCreditReadPlatformServiceImpl.retrieveAllCorporateCreditsPage(lastLoanId, pageSize);
-            LOG.info(">>>> Size for Corporate credit -> {}", records.size());
+            LOG.info(">>>> Size for Corporate credit -> {} afterLoanId={}", records.size(), lastLoanId);
 
             if (CollectionUtils.isEmpty(records)) {
+                this.jobPageCursorService.reset(jobName);
                 break;
             }
 
@@ -311,7 +322,7 @@ public class TransUnionCrbServiceImpl implements TransUnionCrbService {
                         );
                     }
 
-                    // TransUnion / network / infra failure → retry later
+                    // TransUnion / network / infra failure → continue-on-row and aggregate for job status
                     catch (CrbSystemException e) {
 
                         saveCrbPostingLogger(
@@ -324,11 +335,11 @@ public class TransUnionCrbServiceImpl implements TransUnionCrbService {
                                 currentUser,
                                 date
                         );
-
-                        throw e; // Quartz must retry
+                        errors.add(e);
                     }
 
                     lastLoanId = creditData.getLoanId();
+                    this.jobPageCursorService.saveLastId(jobName, lastLoanId);
 
                     Thread.sleep(200);
 
@@ -349,6 +360,9 @@ public class TransUnionCrbServiceImpl implements TransUnionCrbService {
 
         }
 
+        if (!errors.isEmpty()) {
+            throw new JobExecutionException(errors);
+        }
     }
 
     void validateConsumerAddressForCrb(TransUnionRwandaConsumerCreditData creditData) {

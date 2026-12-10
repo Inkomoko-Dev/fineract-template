@@ -18,9 +18,11 @@
  */
 package org.apache.fineract.portfolio.loanaccount.service;
 
+import org.apache.fineract.infrastructure.jobs.exception.JobExecutionException;
+
 public interface TransUnionCrbService {
 
-    void ConsumerCreditDataUploadToTransUnion();
+    void ConsumerCreditDataUploadToTransUnion() throws JobExecutionException;
 
-    void CorporateCreditDataUploadToTransUnion();
+    void CorporateCreditDataUploadToTransUnion() throws JobExecutionException;
 }
