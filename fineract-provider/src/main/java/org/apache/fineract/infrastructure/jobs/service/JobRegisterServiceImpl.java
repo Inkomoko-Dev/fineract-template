@@ -21,19 +21,20 @@ package org.apache.fineract.infrastructure.jobs.service;
 import com.google.common.base.Splitter;
 import java.text.ParseException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.TimeZone;
 import javax.annotation.PostConstruct;
 import org.apache.fineract.infrastructure.core.config.FineractProperties;
 import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant;
 import org.apache.fineract.infrastructure.core.exception.PlatformInternalServerException;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
-import org.apache.fineract.infrastructure.jobs.annotation.CronMethodParser;
 import org.apache.fineract.infrastructure.jobs.annotation.CronMethodParser.ClassMethodNamesPair;
+import org.apache.fineract.infrastructure.jobs.annotation.CronTargetRegistry;
 import org.apache.fineract.infrastructure.jobs.domain.JobParameter;
 import org.apache.fineract.infrastructure.jobs.domain.JobParameterRepository;
 import org.apache.fineract.infrastructure.jobs.domain.ScheduledJobDetail;
@@ -99,6 +100,9 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
     @Autowired
     private FineractProperties fineractProperties;
 
+    @Autowired
+    private CronTargetRegistry cronTargetRegistry;
+
     // Circular: JobRecoveryService -> JobRegisterService
     private JobRecoveryService jobRecoveryService;
 
@@ -123,6 +127,7 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
             }
             final List<ScheduledJobDetail> scheduledJobDetails = this.schedularWritePlatformService
                     .retrieveAllJobs(fineractProperties.getNodeId());
+            assertCronTargetsMatchDatabase(scheduledJobDetails, tenant.getTenantIdentifier());
             for (final ScheduledJobDetail jobDetails : scheduledJobDetails) {
                 scheduleJob(jobDetails);
                 jobDetails.updateTriggerMisfired(false);
@@ -405,7 +410,7 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
 
     private JobDetail createJobDetail(final ScheduledJobDetail scheduledJobDetail) throws Exception {
         final FineractPlatformTenant tenant = ThreadLocalContextUtil.getTenant();
-        final ClassMethodNamesPair jobDetails = CronMethodParser.findTargetMethodDetails(scheduledJobDetail.getJobName());
+        final ClassMethodNamesPair jobDetails = this.cronTargetRegistry.findTargetMethodDetails(scheduledJobDetail.getJobName());
         if (jobDetails == null) {
             throw new IllegalArgumentException(
                     "Code has no @CronTarget with this job name (@see JobName); seems like DB/code are not in line: "
@@ -435,33 +440,66 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
         return jobParameterMap;
     }
 
-    private Object getBeanObject(final Class<?> classType) throws ClassNotFoundException {
-        final List<Class<?>> typesList = new ArrayList<>();
-        final Class<?>[] interfaceType = classType.getInterfaces();
-        if (interfaceType.length > 0) {
-            typesList.addAll(Arrays.asList(interfaceType));
-        } else {
-            Class<?> superclassType = classType;
-            while (!Object.class.getName().equals(superclassType.getSuperclass().getName())) {
-                superclassType = superclassType.getSuperclass();
+    private Object getBeanObject(final Class<?> classType) {
+        // Prefer type-safe Spring resolution; avoid fragile Object.toString() identity matching.
+        final String[] namesForExactType = this.applicationContext.getBeanNamesForType(classType);
+        if (namesForExactType.length == 1) {
+            return this.applicationContext.getBean(namesForExactType[0]);
+        }
+        if (namesForExactType.length > 1) {
+            for (final String beanName : namesForExactType) {
+                final Object bean = this.applicationContext.getBean(beanName);
+                if (bean.getClass().equals(classType)) {
+                    return bean;
+                }
             }
-            typesList.add(superclassType);
+            return this.applicationContext.getBean(namesForExactType[0]);
         }
-        final List<String> beanNames = new ArrayList<>();
-        for (final Class<?> clazz : typesList) {
-            beanNames.addAll(Arrays.asList(this.applicationContext.getBeanNamesForType(clazz)));
+        try {
+            return this.applicationContext.getBean(classType);
+        } catch (final Exception primary) {
+            final Class<?>[] interfaces = classType.getInterfaces();
+            for (final Class<?> iface : interfaces) {
+                final String[] names = this.applicationContext.getBeanNamesForType(iface);
+                for (final String beanName : names) {
+                    final Object bean = this.applicationContext.getBean(beanName);
+                    if (classType.isInstance(bean)) {
+                        return bean;
+                    }
+                }
+            }
+            throw new IllegalStateException("Unable to resolve Spring bean for cron target class " + classType.getName(), primary);
         }
-        Object targetObject = null;
-        for (final String beanName : beanNames) {
-            final Object nextObject = this.applicationContext.getBean(beanName);
-            String targetObjName = nextObject.toString();
-            targetObjName = targetObjName.substring(0, targetObjName.lastIndexOf("@"));
-            if (classType.getName().equals(targetObjName)) {
-                targetObject = nextObject;
-                break;
+    }
+
+    private void assertCronTargetsMatchDatabase(final List<ScheduledJobDetail> scheduledJobDetails, final String tenantIdentifier) {
+        if (this.cronTargetRegistry.isEmpty()) {
+            throw new IllegalStateException("CronTargetRegistry is empty; @CronTarget index failed to load before scheduler boot");
+        }
+        final List<String> missingInCode = new ArrayList<>();
+        for (final ScheduledJobDetail jobDetail : scheduledJobDetails) {
+            if (this.cronTargetRegistry.findTargetMethodDetails(jobDetail.getJobName()) == null) {
+                missingInCode.add(jobDetail.getJobName());
             }
         }
-        return targetObject;
+        if (!missingInCode.isEmpty()) {
+            throw new IllegalStateException("Tenant '" + tenantIdentifier
+                    + "' has job row(s) with no @CronTarget mapping (DB/code mismatch): " + missingInCode);
+        }
+        final Set<String> jobNameEnumValues = new HashSet<>();
+        for (final JobName jobName : JobName.values()) {
+            jobNameEnumValues.add(jobName.toString());
+            if (this.cronTargetRegistry.findTargetMethodDetails(jobName.toString()) == null) {
+                throw new IllegalStateException("JobName enum value has no @CronTarget method: " + jobName);
+            }
+        }
+        for (final String indexedName : this.cronTargetRegistry.getIndexedJobNames()) {
+            if (!jobNameEnumValues.contains(indexedName)) {
+                throw new IllegalStateException("@CronTarget JobName value is not in JobName enum: " + indexedName);
+            }
+        }
+        LOG.debug("Cron target assert OK for tenant {} ({} DB jobs, {} indexed targets)", tenantIdentifier, scheduledJobDetails.size(),
+                this.cronTargetRegistry.getIndexedJobNames().size());
     }
 
     private Trigger createTrigger(final ScheduledJobDetail scheduledJobDetails, final JobDetail jobDetail) throws ParseException {
