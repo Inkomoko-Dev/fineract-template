@@ -55,6 +55,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationListener;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.context.event.ContextClosedEvent;
 import org.springframework.scheduling.quartz.CronTriggerFactoryBean;
 import org.springframework.scheduling.quartz.MethodInvokingJobDetailFactoryBean;
@@ -98,6 +99,14 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
     @Autowired
     private FineractProperties fineractProperties;
 
+    // Circular: JobRecoveryService -> JobRegisterService
+    private JobRecoveryService jobRecoveryService;
+
+    @Autowired
+    public void setJobRecoveryService(@Lazy final JobRecoveryService jobRecoveryService) {
+        this.jobRecoveryService = jobRecoveryService;
+    }
+
     @PostConstruct
     public void loadAllJobs() {
         // If the instance is not Batch Enabled will not load the Jobs
@@ -117,6 +126,8 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
             for (final ScheduledJobDetail jobDetails : scheduledJobDetails) {
                 scheduleJob(jobDetails);
                 jobDetails.updateTriggerMisfired(false);
+                // Seed rows historically set is_mismatched_job=true; once scheduled on this node they are clean.
+                jobDetails.setIsMismatchedJob(false);
                 this.schedularWritePlatformService.saveOrUpdate(jobDetails);
             }
             final SchedulerDetail schedulerDetail = this.schedularWritePlatformService.retriveSchedulerDetail();
@@ -128,6 +139,10 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
     }
 
     public void executeJob(final ScheduledJobDetail scheduledJobDetail, String triggerType) {
+        executeJob(scheduledJobDetail, triggerType, null);
+    }
+
+    public void executeJob(final ScheduledJobDetail scheduledJobDetail, String triggerType, final String recoveryCorrelationId) {
         try {
             final JobDataMap jobDataMap = new JobDataMap();
             if (triggerType == null) {
@@ -137,6 +152,9 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
             final Long triggeredByUserId = currentUserId();
             if (SchedulerServiceConstants.TRIGGER_TYPE_APPLICATION.equals(triggerType) && triggeredByUserId != null) {
                 jobDataMap.put(SchedulerServiceConstants.TRIGGERED_BY_USER_ID, triggeredByUserId);
+            }
+            if (recoveryCorrelationId != null && !recoveryCorrelationId.isBlank()) {
+                jobDataMap.put(SchedulerServiceConstants.RECOVERY_CORRELATION_ID, recoveryCorrelationId);
             }
             jobDataMap.put(SchedulerServiceConstants.TENANT_IDENTIFIER, ThreadLocalContextUtil.getTenant().getTenantIdentifier());
             final String key = scheduledJobDetail.getJobKey();
@@ -209,33 +227,29 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
         if (schedulerDetail.isSuspended()) {
             schedulerDetail.updateSuspendedState(false);
             this.schedularWritePlatformService.updateSchedulerDetail(schedulerDetail);
-            if (schedulerDetail.isExecuteInstructionForMisfiredJobs()) {
+            if (schedulerDetail.isExecuteInstructionForMisfiredJobs() && this.jobRecoveryService != null) {
+                this.jobRecoveryService.recoverDirtyAndMisfiredJobs();
+                // Refresh next_run_time from Quartz for jobs this node owns (incl. node_id=0).
                 final List<ScheduledJobDetail> scheduledJobDetails = this.schedularWritePlatformService
                         .retrieveAllJobs(fineractProperties.getNodeId());
                 for (final ScheduledJobDetail jobDetail : scheduledJobDetails) {
-                    if (jobDetail.isTriggerMisfired() || jobDetail.getIsMismatchedJob()) {
-                        if (jobDetail.isActiveSchedular()) {
-                            executeJob(jobDetail, SchedulerServiceConstants.TRIGGER_TYPE_CRON);
-                            jobDetail.setIsMismatchedJob(false);
-                        }
-                        final String schedulerName = getSchedulerName(jobDetail);
-                        final Scheduler scheduler = this.schedulers.get(schedulerName);
-                        if (scheduler != null) {
-                            final String key = jobDetail.getJobKey();
-                            final JobKey jobKey = constructJobKey(key);
-                            try {
-                                final List<? extends Trigger> triggers = scheduler.getTriggersOfJob(jobKey);
-                                for (final Trigger trigger : triggers) {
-                                    if (trigger.getNextFireTime() != null && trigger.getNextFireTime().after(jobDetail.getNextRunTime())) {
-                                        jobDetail.updateNextRunTime(trigger.getNextFireTime());
-                                    }
-                                }
-                            } catch (final SchedulerException e) {
-                                LOG.error("Error occured.", e);
+                    final String schedulerName = getSchedulerName(jobDetail);
+                    final Scheduler scheduler = this.schedulers.get(schedulerName);
+                    if (scheduler == null || jobDetail.getJobKey() == null) {
+                        continue;
+                    }
+                    try {
+                        final JobKey jobKey = constructJobKey(jobDetail.getJobKey());
+                        final List<? extends Trigger> triggers = scheduler.getTriggersOfJob(jobKey);
+                        for (final Trigger trigger : triggers) {
+                            if (trigger.getNextFireTime() != null
+                                    && (jobDetail.getNextRunTime() == null || trigger.getNextFireTime().after(jobDetail.getNextRunTime()))) {
+                                jobDetail.updateNextRunTime(trigger.getNextFireTime());
+                                this.schedularWritePlatformService.saveOrUpdate(jobDetail);
                             }
                         }
-                        jobDetail.updateTriggerMisfired(false);
-                        this.schedularWritePlatformService.saveOrUpdate(jobDetail);
+                    } catch (final SchedulerException e) {
+                        LOG.error("Error occured refreshing next run time for job {}", jobDetail.getJobName(), e);
                     }
                 }
             }
@@ -265,6 +279,15 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
 
     @Override
     public void executeJob(final Long jobId) {
+        executeJobInternal(jobId, null, null);
+    }
+
+    @Override
+    public void executeRecoveredJob(final Long jobId, final String recoveryCorrelationId) {
+        executeJobInternal(jobId, SchedulerServiceConstants.TRIGGER_TYPE_CRON, recoveryCorrelationId);
+    }
+
+    private void executeJobInternal(final Long jobId, final String triggerType, final String recoveryCorrelationId) {
         final ScheduledJobDetail scheduledJobDetail = this.schedularWritePlatformService.findByJobId(jobId);
         if (scheduledJobDetail == null) {
             throw new JobNotFoundException(String.valueOf(jobId));
@@ -272,8 +295,9 @@ public class JobRegisterServiceImpl implements JobRegisterService, ApplicationLi
         final String nodeIdStored = scheduledJobDetail.getNodeId().toString();
 
         if (nodeIdStored.equals(fineractProperties.getNodeId()) || nodeIdStored.equals("0")) {
-            executeJob(scheduledJobDetail, null);
+            executeJob(scheduledJobDetail, triggerType, recoveryCorrelationId);
             scheduledJobDetail.setIsMismatchedJob(false);
+            scheduledJobDetail.updateTriggerMisfired(false);
             this.schedularWritePlatformService.saveOrUpdate(scheduledJobDetail);
         } else {
             scheduledJobDetail.setIsMismatchedJob(true);

@@ -44,4 +44,12 @@ public interface SchedulerServiceConstants {
     /** Jobs marked currently_running longer than this are treated as abandoned after a crash. */
     long STALE_RUNNING_JOB_TTL_MS = 2L * 60L * 60L * 1000L;
 
+    /** Cap dirty/misfire recoveries per sweep to avoid stampeding Quartz. */
+    int JOB_RECOVERY_MAX_PER_SWEEP = 5;
+
+    /** Minimum gap between recovery sweeps for the same tenant. */
+    long JOB_RECOVERY_MIN_INTERVAL_MS = 60_000L;
+
+    String RECOVERY_CORRELATION_ID = "RECOVERY_CORRELATION_ID";
+
 }

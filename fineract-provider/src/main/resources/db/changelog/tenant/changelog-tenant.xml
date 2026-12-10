@@ -195,4 +195,5 @@
     <include file="parts/CGLT-878_application_channel_field_name.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-882_loan_count_field_names.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-774_job_scheduler_observability.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-774_job_scheduler_recovery.xml" relativeToChangelogFile="true"/>
 </databaseChangeLog>

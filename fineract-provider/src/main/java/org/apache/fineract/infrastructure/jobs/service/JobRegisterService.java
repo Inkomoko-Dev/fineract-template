@@ -22,6 +22,11 @@ public interface JobRegisterService {
 
     void executeJob(Long jobId);
 
+    /**
+     * Runs a dirty/misfire recovery execution and tags the Quartz JobDataMap with a correlation id.
+     */
+    void executeRecoveredJob(Long jobId, String recoveryCorrelationId);
+
     void rescheduleJob(Long jobId);
 
     void pauseScheduler();
