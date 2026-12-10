@@ -372,6 +372,70 @@ class LoanEarlySettlementFutureInterestTest {
     }
 
     @Test
+    void rescheduleApprovalThatWipesRetainedInstalmentsKeepsTheCancellationRecordInStep() {
+        final Loan loan = shortSettledLikeLoan407050();
+
+        businessDate(SETTLED_ON.plusDays(10));
+        loan.rememberWhetherFutureInterestCancellationIsInStep();
+        final List<LoanRepaymentScheduleInstallment> rescheduled = new ArrayList<>();
+        for (final LoanRepaymentScheduleInstallment installment : installments(loan)) {
+            if (installment.getInstallmentNumber() <= PAID_INSTALMENTS + 1) {
+                loan.fetchRepaymentScheduleInstallment(installment.getInstallmentNumber()).resetDerivedComponents();
+                rescheduled.add(installment);
+            } else {
+                ReflectionTestUtils.setField(installment, "interestCharged", new BigDecimal("20000.00"));
+                rescheduled.add(installment);
+            }
+        }
+        loan.updateLoanSchedule(rescheduled);
+        attachReplacements(loan, loan.processTransactions());
+
+        assertAmount("186451.61", loan.getTotalInterestCancelled().getAmount());
+        assertAmount("186451.61", activeCancellationTotal(loan));
+        assertEquals(1, activeCancellations(loan).size());
+        assertEquals(SETTLED_ON, activeCancellations(loan).get(0).getTransactionDate());
+        assertAmount("18548.39", loan.getSummary().getTotalOutstanding());
+        assertTrue(loan.status().isActive());
+    }
+
+    @Test
+    void trancheRebuildThatChangesScheduledInterestKeepsTheCancellationRecordInStep() {
+        final Loan loan = loanDueForSettlement(PRINCIPAL_FIRST);
+        accrueDailyThrough(loan, SETTLED_ON);
+        repay(loan, SETTLED_ON, SETTLEMENT_AMOUNT, SETTLED_ON);
+
+        businessDate(SETTLED_ON.plusDays(10));
+        final List<LoanRepaymentScheduleInstallment> rebuilt = installments(loan);
+        for (final LoanRepaymentScheduleInstallment installment : rebuilt) {
+            if (installment.getInstallmentNumber() > PAID_INSTALMENTS + 1) {
+                ReflectionTestUtils.setField(installment, "interestCharged", new BigDecimal("20000.00"));
+            }
+        }
+        loan.updateLoanSchedule(rebuilt);
+        loan.processPostDisbursementTransactions();
+
+        assertAmount("186451.61", loan.getTotalInterestCancelled().getAmount());
+        assertAmount("186451.61", activeCancellationTotal(loan));
+        assertEquals(1, activeCancellations(loan).size());
+        assertEquals(SETTLED_ON, activeCancellations(loan).get(0).getTransactionDate());
+    }
+
+    @Test
+    void payOffBelowTheEarnedInterestStillCancelsTheCurrentInstalmentsUnearnedTail() {
+        final Loan loan = loanDueForSettlement(PRINCIPAL_FIRST);
+        accrueDailyThrough(loan, SETTLED_ON);
+
+        final LoanTransaction payOff = pay(loan, LoanTransactionType.PAY_OFF, SETTLED_ON, "10000.00", SETTLED_ON);
+
+        assertAmount("10000.00", payOff.getInterestPortion(RWF).getAmount());
+        assertAmount(UNEARNED, loan.getTotalInterestCancelled().getAmount());
+        assertAmount(UNEARNED, activeCancellationTotal(loan));
+        assertAmount("8548.39", loan.getSummary().getTotalInterestOutstanding());
+        assertAmount(PRINCIPAL_OUTSTANDING, loan.getSummary().getTotalPrincipalOutstanding());
+        assertTrue(loan.status().isActive());
+    }
+
+    @Test
     void replayLeavesCancellationDriftThatPredatesItForTheApprovedCorrection() {
         final Loan loan = shortSettledLikeLoan407050();
         for (final LoanTransaction cancellation : activeCancellations(loan)) {

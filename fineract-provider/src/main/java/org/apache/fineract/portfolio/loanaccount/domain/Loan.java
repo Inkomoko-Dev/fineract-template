@@ -6452,6 +6452,8 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
             mapEntry.getValue().updateLoan(this);
             addLoanTransaction(mapEntry.getValue());
         }
+        updateLoanSummaryDerivedFields();
+        keepFutureInterestCancellationInStep();
 
         return changedTransactionDetail;
     }
@@ -6887,6 +6889,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
     }
 
     public void processPostDisbursementTransactions() {
+        rememberWhetherFutureInterestCancellationIsInStep();
         final LoanRepaymentScheduleTransactionProcessor loanRepaymentScheduleTransactionProcessor = this.transactionProcessorFactory
                 .determineProcessor(this.transactionProcessingStrategy);
         final List<LoanTransaction> allNonContraTransactionsPostDisbursement = retreiveListOfTransactionsPostDisbursement();
@@ -6900,6 +6903,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
 
             updateLoanSummaryDerivedFields();
         }
+        keepFutureInterestCancellationInStep();
     }
 
     private LoanScheduleDTO getRecalculatedSchedule(final ScheduleGeneratorDTO generatorDTO) {
@@ -8234,7 +8238,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
         }
     }
 
-    private void rememberWhetherFutureInterestCancellationIsInStep() {
+    public void rememberWhetherFutureInterestCancellationIsInStep() {
         if (this.futureInterestCancellationInStepBeforeScheduleChange == null) {
             final Money recorded = getActiveFutureInterestCancellationTotal();
             this.futureInterestCancellationInStepBeforeScheduleChange = recorded.isGreaterThanZero()

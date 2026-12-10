@@ -542,8 +542,7 @@ public final class LoanRepaymentScheduleInstallment extends AbstractAuditableCus
 
         this.interestPaid = defaultToNullIfZero(this.interestPaid);
 
-        // Only cancel once the earned interest has been settled in full.
-        if (interestPortionOfTransaction.isGreaterThanOrEqualTo(interestPayable) && cancellableInterest.isGreaterThanZero()) {
+        if (cancellableInterest.isGreaterThanZero()) {
             this.interestCancelled = getInterestCancelled(currency).plus(cancellableInterest).getAmount();
             this.interestCancelled = defaultToNullIfZero(this.interestCancelled);
         }
