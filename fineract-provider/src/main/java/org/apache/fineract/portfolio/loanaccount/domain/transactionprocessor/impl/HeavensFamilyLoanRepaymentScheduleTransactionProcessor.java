@@ -86,7 +86,7 @@ public class HeavensFamilyLoanRepaymentScheduleTransactionProcessor extends Abst
         // CGLT-562: once a loan is past its maturity date nothing is genuinely "in advance" any more - every period
         // has run and its interest is fully earned. Replaying history (e.g. after a disbursement-charge edit) through
         // the prepayment handler would retro-forgo interest the borrower already paid, so use the on-time handler.
-        if (currentInstallment.isLoanPastMaturity()) {
+        if (currentInstallment.isMaturedReplayOf(loanTransaction)) {
             return handleTransactionThatIsOnTimePaymentOfInstallment(currentInstallment, loanTransaction, paymentInAdvance,
                     transactionMappings);
         }

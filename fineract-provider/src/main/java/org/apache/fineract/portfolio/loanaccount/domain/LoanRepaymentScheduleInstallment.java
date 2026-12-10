@@ -228,6 +228,25 @@ public final class LoanRepaymentScheduleInstallment extends AbstractAuditableCus
         return maturityDate != null && DateUtils.getBusinessLocalDate().isAfter(maturityDate);
     }
 
+    public boolean isMaturedReplayOf(final LoanTransaction loanTransaction) {
+        return isLoanPastMaturity() && !loanTransaction.isBeingEntered()
+                && !wasSettledWithFutureInterestCancellationOn(loanTransaction.getTransactionDate());
+    }
+
+    private boolean wasSettledWithFutureInterestCancellationOn(final LocalDate date) {
+        final Loan owningLoan = getLoan();
+        if (owningLoan == null || owningLoan.getLoanTransactions() == null) {
+            return false;
+        }
+        for (final LoanTransaction transaction : owningLoan.getLoanTransactions()) {
+            if (LoanTransactionType.FUTURE_INTEREST_CANCELLATION.equals(transaction.getTypeOf())
+                    && transaction.getTransactionDate().isEqual(date)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public Integer getInstallmentNumber() {
         return this.installmentNumber;
     }
@@ -535,12 +554,41 @@ public final class LoanRepaymentScheduleInstallment extends AbstractAuditableCus
     public Money getInterestPayableOnEarlySettlement(final MonetaryCurrency currency, final LocalDate asOfDate) {
         final Money interestOutstanding = getInterestOutstanding(currency);
         final Money proRataEarned = calculateAccruedInterestToDate(currency, asOfDate);
-        final Money recognisedInGl = getAccruedInterestOutstanding(currency);
+        final Money recognisedInGl = getAccruedInterestOutstandingAsOf(currency, asOfDate);
         final Money payable = recognisedInGl.isGreaterThan(proRataEarned) ? recognisedInGl : proRataEarned;
         if (payable.isLessThanZero()) {
             return Money.zero(currency);
         }
         return payable.isGreaterThan(interestOutstanding) ? interestOutstanding : payable;
+    }
+
+    private Money getAccruedInterestOutstandingAsOf(final MonetaryCurrency currency, final LocalDate asOfDate) {
+        return getAccruedInterestOutstanding(currency).minus(getInterestAccruedAfter(currency, asOfDate));
+    }
+
+    public Money getInterestAccruedAfter(final MonetaryCurrency currency, final LocalDate date) {
+        Money total = Money.zero(currency);
+        final Loan owningLoan = getLoan();
+        if (owningLoan == null || date == null || owningLoan.getLoanTransactions() == null) {
+            return total;
+        }
+        for (final LoanTransaction transaction : owningLoan.getLoanTransactions()) {
+            if (isAccrualDatedAfter(transaction, date)) {
+                total = total.plus(transaction.getInterestPortion(currency));
+            }
+        }
+        return total;
+    }
+
+    public boolean isAccrualDatedAfter(final LoanTransaction transaction, final LocalDate date) {
+        final LocalDate transactionDate = transaction.getTransactionDate();
+        return transaction.isAccrual() && transactionDate.isAfter(date) && transactionDate.isAfter(this.fromDate)
+                && !transactionDate.isAfter(this.dueDate);
+    }
+
+    public Money getInterestAccruable(final MonetaryCurrency currency) {
+        return getInterestCharged(currency).minus(getInterestWaived(currency)).minus(getInterestWrittenOff(currency))
+                .minus(getInterestCancelled(currency));
     }
 
     public Money getCancellableFutureInterest(final MonetaryCurrency currency, final LocalDate asOfDate) {
