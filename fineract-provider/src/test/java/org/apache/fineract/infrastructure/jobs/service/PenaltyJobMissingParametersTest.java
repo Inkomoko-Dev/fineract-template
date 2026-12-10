@@ -86,7 +86,7 @@ class PenaltyJobMissingParametersTest {
 
     @Test
     void emptyParameterMapFailsFast() {
-        assertThatThrownBy(() -> service.applyChargeForOverdueLoans(Collections.emptyMap())).isInstanceOf(NullPointerException.class)
-                .as("null/missing thread-pool-size must not complete as SUCCESS");
+        // Missing thread-pool-size must fail loudly rather than completing as SUCCESS.
+        assertThatThrownBy(() -> service.applyChargeForOverdueLoans(Collections.emptyMap())).isInstanceOf(NumberFormatException.class);
     }
 }

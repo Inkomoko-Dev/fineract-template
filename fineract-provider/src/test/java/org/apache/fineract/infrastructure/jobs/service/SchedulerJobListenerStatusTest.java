@@ -103,7 +103,7 @@ class SchedulerJobListenerStatusTest {
             field.setAccessible(true);
             return field.get(target);
         } catch (final ReflectiveOperationException e) {
-            throw new AssertionError(e);
+            throw new LinkageError(e.getMessage(), e);
         }
     }
 }

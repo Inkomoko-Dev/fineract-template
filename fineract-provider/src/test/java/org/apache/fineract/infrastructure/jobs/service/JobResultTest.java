@@ -40,7 +40,7 @@ class JobResultTest {
     }
 
     @Test
-    void throwIfFailuresIsNoOpWhenClean() {
+    void throwIfFailuresIsNoOpWhenClean() throws JobExecutionException {
         final JobResult result = new JobResult();
         result.processedOne();
         result.throwIfFailures();
