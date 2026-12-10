@@ -553,7 +553,7 @@ public class CreditDecisionLoanService {
             // (CGLT-876 D-01).
             events.publishEvent(new CreditDecisionOutcomeRecorded(loanId, decision, reasonCodes, liveMode,
                     routing.isHeld() && !killForcedIc, publisherFineractContext(), SecurityContextHolder.getContext()));
-        } else if (dispatchedOk && awaitingDecision(reply, failure)) {
+        } else if (dispatchedOk && awaitingDecision(failure)) {
             // CGLT-877 TC-16: engine accepted the payload but a final decision is not ready yet.
             markSentWaiting(loanId, loan, profile, requestId, requestJson, replyJson, replyMs, now, assessedPreviousLoanAmount);
             final LogEntryData sentEntry = entry(loan, profile, "AWAITING", null, null, null, replyMs,
@@ -643,13 +643,21 @@ public class CreditDecisionLoanService {
 
     /**
      * After {@link #markSentWaiting} flipped the row to SENT, put a prior DECIDED outcome back when the new reply cannot
-     * be applied (conflict or replay). Otherwise only record the note.
+     * be applied (conflict or replay). When there is no prior decision to restore, mark FAILED so the loan is not left
+     * "waiting for a decision" with retry/alert cleared (CGLT-877 D-14).
      */
     private void restorePriorDecisionAfterUnusableReply(final Long loanId, final DecisionRow earlier, final Timestamp now,
             final String errorMessage) {
         if (earlier == null || !CreditDecisionLoanData.DECIDED.equals(earlier.requestStatus)) {
-            jdbc.update("UPDATE m_loan_credit_decision SET error_message = ?, last_attempt_on = ? WHERE loan_id = ?",
-                    errorMessage == null ? null : truncate(errorMessage, MAX_NOTE), now, loanId);
+            final int failures = (earlier == null ? 0 : earlier.failureCount) + 1;
+            final String note = errorMessage == null
+                    ? "The engine's reply could not be applied, and there was no prior decision to keep"
+                    : errorMessage;
+            jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, decision = NULL, score = NULL, "
+                    + "error_message = ?, last_attempt_on = ?, failure_count = ?, next_retry_on = NULL, alerted_on = ?, "
+                    + "assessment_status = ?, workflow_state = ? WHERE loan_id = ?",
+                    CreditDecisionLoanData.FAILED, truncate(note, MAX_NOTE), now, failures, now,
+                    CreditDecisionEngineReply.STATUS_FAILED, "BLOCKED_CONFLICT", loanId);
             return;
         }
         jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, decision = ?, score = ?, reason_codes = ?, risk_tier = ?, "
@@ -698,18 +706,12 @@ public class CreditDecisionLoanService {
                 assessedPreviousLoanAmount, loanId);
     }
 
-    /** True when the engine accepted the dispatch but a usable final decision is not available yet. */
-    private static boolean awaitingDecision(final CreditDecisionEngineReply reply, final String failure) {
-        if (reply == null) {
-            return true;
-        }
-        if (CreditDecisionEngineReply.STATUS_INCOMPLETE.equalsIgnoreCase(reply.getAssessmentStatus())) {
-            return true;
-        }
-        if (reply.getDecision() == null || reply.getDecision().isBlank()) {
-            return true;
-        }
-        // Unusable completed replies (bad contract) stay FAILED; only "still waiting" messages stay SENT.
+    /**
+     * True when the engine accepted the dispatch but a usable final decision is not available yet (empty 2xx body /
+     * explicit wait). Wrong-request replies and unusable completed contracts must stay FAILED — treating them as SENT
+     * clears error/retry/alert and leaves a silent wait with no way out (CGLT-877 D-14).
+     */
+    static boolean awaitingDecision(final String failure) {
         return failure != null && failure.toLowerCase(Locale.ROOT).contains("waiting");
     }
 

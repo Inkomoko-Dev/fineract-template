@@ -19,8 +19,10 @@
 package org.apache.fineract.portfolio.creditdecision.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 
@@ -34,6 +36,18 @@ class CreditDecisionLoanServiceQaHelpersTest {
         final String c = "{\"requestId\":\"req_aaa\",\"loanId\":1,\"parameters\":{\"amount\":200}}";
         assertEquals(CreditDecisionLoanService.contentFingerprint(a), CreditDecisionLoanService.contentFingerprint(b));
         assertNotEquals(CreditDecisionLoanService.contentFingerprint(a), CreditDecisionLoanService.contentFingerprint(c));
+    }
+
+    @Test
+    void awaitingDecisionOnlyForExplicitWaitMessages() {
+        // CGLT-877 D-14: wrong-request / unusable contracts must not look like "waiting".
+        assertTrue(CreditDecisionLoanService.awaitingDecision("Waiting for the decision engine to return a scoring decision"));
+        assertFalse(CreditDecisionLoanService
+                .awaitingDecision("The decision engine's reply does not answer this request, so it is not used for this application"));
+        assertFalse(CreditDecisionLoanService.awaitingDecision(
+                "The engine returned the recommendation 'MAYBE'. Expected AUTO_APPROVE, IC_REVIEW_REQUIRED or INELIGIBLE"));
+        assertFalse(CreditDecisionLoanService.awaitingDecision("The engine did not finish scoring (assessment status INCOMPLETE)"));
+        assertFalse(CreditDecisionLoanService.awaitingDecision(null));
     }
 
     @Test
