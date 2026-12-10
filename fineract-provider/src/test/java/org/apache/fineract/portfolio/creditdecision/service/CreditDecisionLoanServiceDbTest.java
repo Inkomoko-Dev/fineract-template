@@ -1265,9 +1265,46 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(CreditDecisionLoanData.NOT_SENT,
                 jdbc.queryForObject("SELECT request_status FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId));
         assertNotNull(jdbc.queryForObject("SELECT error_message FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId));
+        assertNull(jdbc.queryForObject("SELECT request_id FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId),
+                "CGLT-877 D-16: hold clears request_id so the next Send is a fresh attempt");
+        assertNull(jdbc.queryForObject("SELECT decision_id FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId));
         assertTrue(service.isOnExceptionQueue(loanId));
         assertTrue(jdbc.queryForObject("SELECT reason_codes FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId)
                 .contains(CreditDecisionReasonCodes.REVALIDATION_CONCURRENT_LOANS));
+    }
+
+    @Test
+    void aResendAfterRevalidationHoldUsesAFreshRequestIdAndCanDecideAgain() {
+        // CGLT-877 D-16: after GO is held at revalidation, reusing the old requestId collides with the prior log decision
+        // ("first reply still stands") even though the loan has no current decision.
+        final long loanId = readyApplication();
+        jdbc.update("INSERT INTO m_credit_decision_version_rule (version_id, scope, scope_key, rule_key, rule_value) "
+                + "SELECT v.id, 'GLOBAL', '*', 'maxConcurrentLoans', 0 FROM m_credit_decision_profile_version v WHERE v.status = 'ACTIVE'");
+        engine.script.add(reply("{\"decisionId\":\"dec_before_hold\",\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":\"proceed\","
+                + "\"score\":720}"));
+        final LoanDecisionData first = service.send(loanId);
+        final String firstRequestId = first.getRequestId();
+        assertEquals("AUTO_APPROVE", first.getDecision());
+        assertEquals("dec_before_hold", first.getDecisionId());
+
+        final Long clientId = jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, loanId);
+        loan("ACTIVE-OTHER-D16", clientId, product, 300, "10000");
+        assertFalse(service.revalidateAutomation(loanId));
+
+        // Simulate a pre-fix hold that left request_id / decision_id in place (QA loan 438498 style).
+        jdbc.update("UPDATE m_loan_credit_decision SET request_id = ?, decision_id = ?, request_json = ? WHERE loan_id = ?", firstRequestId,
+                "dec_before_hold", first.getRequestJson(), loanId);
+
+        engine.script.add(reply("{\"decisionId\":\"dec_after_hold\",\"recommendation\":\"IC_REVIEW_REQUIRED\",\"recommendedAction\":\"review\","
+                + "\"score\":610}"));
+        final LoanDecisionData second = service.send(loanId);
+
+        assertNotEquals(firstRequestId, second.getRequestId(), "must mint a new requestId after revalidation hold");
+        assertEquals(CreditDecisionLoanData.DECIDED, second.getRequestStatus());
+        assertEquals("IC_REVIEW_REQUIRED", second.getDecision());
+        assertEquals("dec_after_hold", second.getDecisionId());
+        assertNull(second.getErrorMessage());
+        assertFalse(outcomes(loanId).isEmpty());
     }
 
     @Test
