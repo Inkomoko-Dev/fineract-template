@@ -358,6 +358,7 @@ public class WhatsAppCampaignWritePlatformServiceImpl implements WhatsAppCampaig
         if (campaigns == null) {
             return;
         }
+        final List<Throwable> errors = new ArrayList<>();
         for (final WhatsAppCampaign campaign : campaigns) {
             final LocalDateTime tenantDateNow = tenantDateTime();
             final LocalDateTime nextTriggerDate = campaign.getNextTriggerDate();
@@ -367,9 +368,18 @@ public class WhatsAppCampaignWritePlatformServiceImpl implements WhatsAppCampaig
             LOG.info("WhatsApp campaign schedule check tenant={} trigger={} job={}", tenantDateNow, nextTriggerDate,
                     JobName.UPDATE_WHATSAPP_OUTBOUND_WITH_CAMPAIGN_MESSAGE.name());
             if (nextTriggerDate.isBefore(tenantDateNow)) {
-                insertDirectCampaignIntoOutboundTable(campaign);
-                updateTriggerDates(campaign.getId());
+                try {
+                    insertDirectCampaignIntoOutboundTable(campaign);
+                    // Only advance after enqueue completed without materialization failure.
+                    updateTriggerDates(campaign.getId());
+                } catch (final RuntimeException e) {
+                    LOG.error("WhatsApp campaign {} outbound materialization failed; trigger not advanced", campaign.getId(), e);
+                    errors.add(e);
+                }
             }
+        }
+        if (!errors.isEmpty()) {
+            throw new JobExecutionException(errors);
         }
     }
 
@@ -410,15 +420,18 @@ public class WhatsAppCampaignWritePlatformServiceImpl implements WhatsAppCampaig
             runReportObject = getRunReportByServiceImpl(campaignParams.get("reportName"), queryParamForRunReport);
         } catch (final IOException | RuntimeException e) {
             LOG.error("Error running audience report for WhatsApp campaign {}.", campaign.getId(), e);
-            return;
+            throw new GeneralPlatformDomainRuleException("error.msg.whatsapp.campaign.materialization.failed",
+                    "WhatsApp campaign " + campaign.getId() + " audience report failed: " + e.getMessage());
         }
 
         if (runReportObject == null) {
-            return;
+            throw new GeneralPlatformDomainRuleException("error.msg.whatsapp.campaign.materialization.failed",
+                    "WhatsApp campaign " + campaign.getId() + " audience report returned no result set");
         }
 
         int enqueued = 0;
         int skipped = 0;
+        int rowFailures = 0;
         for (final HashMap<String, Object> entry : runReportObject) {
             try {
                 if (enqueueCampaignRow(campaign, entry)) {
@@ -428,10 +441,15 @@ public class WhatsAppCampaignWritePlatformServiceImpl implements WhatsAppCampaig
                 }
             } catch (final IOException | RuntimeException e) {
                 skipped++;
+                rowFailures++;
                 LOG.error("Skipping recipient for WhatsApp campaign {}; the remaining recipients are unaffected.", campaign.getId(), e);
             }
         }
         LOG.info("WhatsApp campaign {} enqueued {} message(s), skipped {}.", campaign.getId(), enqueued, skipped);
+        if (!runReportObject.isEmpty() && enqueued == 0 && rowFailures > 0) {
+            throw new GeneralPlatformDomainRuleException("error.msg.whatsapp.campaign.enqueue.failed",
+                    "WhatsApp campaign " + campaign.getId() + " failed to enqueue any of " + runReportObject.size() + " recipient(s)");
+        }
     }
 
     private boolean enqueueCampaignRow(final WhatsAppCampaign campaign, final HashMap<String, Object> entry) throws IOException {

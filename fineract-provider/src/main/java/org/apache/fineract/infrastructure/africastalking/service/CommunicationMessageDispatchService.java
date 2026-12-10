@@ -45,12 +45,17 @@ public class CommunicationMessageDispatchService {
     private final AfricasTalkingProperties properties;
 
     @Transactional
-    public void dispatchPendingMessages() {
+    public int dispatchPendingMessages() {
         final var pendingMessages = communicationMessageRepository.findTop200ByStatusAndChannelOrderByCreatedDateAsc(
                 CommunicationMessageStatus.PENDING, org.apache.fineract.infrastructure.africastalking.domain.CommunicationChannel.WHATSAPP);
+        int terminalFailures = 0;
         for (final CommunicationMessage message : pendingMessages) {
             dispatchMessage(message);
+            if (message.getStatus() == CommunicationMessageStatus.FAILED) {
+                terminalFailures++;
+            }
         }
+        return terminalFailures;
     }
 
     @Transactional

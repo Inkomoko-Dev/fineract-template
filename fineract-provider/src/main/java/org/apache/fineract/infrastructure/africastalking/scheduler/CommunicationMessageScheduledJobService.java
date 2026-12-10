@@ -18,9 +18,11 @@
  */
 package org.apache.fineract.infrastructure.africastalking.scheduler;
 
+import java.util.List;
 import lombok.RequiredArgsConstructor;
 import org.apache.fineract.infrastructure.africastalking.service.CommunicationMessageDispatchService;
 import org.apache.fineract.infrastructure.jobs.annotation.CronTarget;
+import org.apache.fineract.infrastructure.jobs.exception.JobExecutionException;
 import org.apache.fineract.infrastructure.jobs.service.JobName;
 import org.springframework.stereotype.Service;
 
@@ -31,7 +33,11 @@ public class CommunicationMessageScheduledJobService {
     private final CommunicationMessageDispatchService communicationMessageDispatchService;
 
     @CronTarget(jobName = JobName.SEND_WHATSAPP_MESSAGES)
-    public void sendPendingWhatsAppMessages() {
-        communicationMessageDispatchService.dispatchPendingMessages();
+    public void sendPendingWhatsAppMessages() throws JobExecutionException {
+        final int failed = communicationMessageDispatchService.dispatchPendingMessages();
+        if (failed > 0) {
+            throw new JobExecutionException(List.of(new IllegalStateException(
+                    "WhatsApp dispatch finished with " + failed + " terminal failure(s)")));
+        }
     }
 }

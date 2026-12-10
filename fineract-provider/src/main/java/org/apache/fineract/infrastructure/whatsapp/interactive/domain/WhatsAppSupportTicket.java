@@ -88,6 +88,9 @@ public class WhatsAppSupportTicket extends AbstractPersistableCustom {
     @Column(name = "sla_due_at")
     private LocalDateTime slaDueAt;
 
+    @Column(name = "sla_notified_at")
+    private LocalDateTime slaNotifiedAt;
+
     @Column(name = "first_response_at")
     private LocalDateTime firstResponseAt;
 
