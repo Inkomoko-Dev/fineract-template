@@ -1037,7 +1037,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         final String causeMessage = mostSpecificCause != null && mostSpecificCause.getMessage() != null
                 ? mostSpecificCause.getMessage() : dve.getMessage();
         throw new PlatformDataIntegrityException("error.msg.loan.reschedule.unknown.data.integrity.issue",
-                "Unable to persist loan reschedule request: " + causeMessage);
+                "Unable to persist loan reschedule request: " + causeMessage, dve);
     }
 
     /**

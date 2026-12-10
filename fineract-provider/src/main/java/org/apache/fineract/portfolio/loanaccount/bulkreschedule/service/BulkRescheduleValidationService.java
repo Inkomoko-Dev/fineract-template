@@ -83,11 +83,14 @@ public class BulkRescheduleValidationService {
         return loanOffice != null && officeIds.contains(loanOffice.getId());
     }
 
-    public Optional<String> findCustomScheduleSkipReason(final Loan loan, final ReschedulingDetailsDto details) {
+    public Optional<String> findCustomScheduleSkipReason(final Loan loan, final ReschedulingDetailsDto details,
+            final BulkRescheduleFilterDto filters) {
+        final List<Long> reviewedLoanIds = filters == null ? null : filters.getReviewedDueDateOverrideLoanIds();
+        final boolean reviewedRateOnly = reviewedLoanIds != null && reviewedLoanIds.contains(loan.getId()) && isRateOnly(details);
         final Set<LoanTermVariations> variations = loan.getActiveLoanTermVariations();
         if (variations != null && variations.stream().map(LoanTermVariations::getTermType)
                 .anyMatch(type -> type != LoanTermVariationType.INVALID && type != LoanTermVariationType.INTEREST_RATE_FROM_INSTALLMENT
-                        && !(type == LoanTermVariationType.DUE_DATE && isRateOnly(details)))) {
+                        && !(type == LoanTermVariationType.DUE_DATE && reviewedRateOnly))) {
             return Optional.of(SKIP_CUSTOM_SCHEDULE);
         }
         return Optional.empty();

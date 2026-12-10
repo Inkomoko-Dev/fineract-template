@@ -60,10 +60,19 @@ public interface BulkRescheduleResultRepository extends JpaRepository<BulkResche
     long countByExecutionIdAndStatus(@Param("executionId") Long executionId,
             @Param("status") BulkRescheduleResultStatus status);
 
-    @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("UPDATE BulkRescheduleResult r SET r.status = :previewMatched, r.errorMessage = null "
-            + "WHERE r.execution.id = :executionId AND r.status = :failed AND r.rescheduleRequestId IS NULL")
-    int resetUncommittedFailures(@Param("executionId") Long executionId,
+    @Query("SELECT COUNT(r) FROM BulkRescheduleResult r WHERE r.execution.id = :executionId AND (r.status = :pending "
+            + "OR (r.status = :failed AND r.retryableFailure = true AND r.rescheduleRequestId IS NULL))")
+    long countRecoverableExecutionRows(@Param("executionId") Long executionId, @Param("pending") BulkRescheduleResultStatus pending,
+            @Param("failed") BulkRescheduleResultStatus failed);
+
+    default long countRecoverableExecutionRows(Long executionId) {
+        return countRecoverableExecutionRows(executionId, BulkRescheduleResultStatus.PREVIEW_MATCHED, BulkRescheduleResultStatus.FAILED);
+    }
+
+    @Modifying(flushAutomatically = true)
+    @Query("UPDATE BulkRescheduleResult r SET r.status = :previewMatched, r.errorMessage = null, r.retryableFailure = false "
+            + "WHERE r.execution.id = :executionId AND r.status = :failed AND r.retryableFailure = true AND r.rescheduleRequestId IS NULL")
+    int resetRetryableFailures(@Param("executionId") Long executionId,
             @Param("failed") BulkRescheduleResultStatus failed,
             @Param("previewMatched") BulkRescheduleResultStatus previewMatched);
 

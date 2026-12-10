@@ -86,8 +86,8 @@ public class BulkReschedulePreviewWorker {
             result.setNewInterestRate(loanDetails.getNewInterestRate());
             populateSnapshot(result, loan, loanDetails);
             final InterestMethod interestMethod = LoanBulkRescheduleSpecification.parseInterestMethod(filters.getInterestMethod());
-            final Optional<String> skipReason = validationService.findAlreadyAtTargetSkipReason(loan, loanDetails.getNewInterestRate(),
-                    interestMethod).or(() -> validationService.findCustomScheduleSkipReason(loan, loanDetails))
+            final Optional<String> skipReason = validationService.findCustomScheduleSkipReason(loan, loanDetails, filters)
+                    .or(() -> validationService.findAlreadyAtTargetSkipReason(loan, loanDetails.getNewInterestRate(), interestMethod))
                     .or(() -> validationService.findMatchingMismatchReason(loan, filters));
             if (skipReason.isPresent()) {
                 markSkipped(result, skipReason.get());

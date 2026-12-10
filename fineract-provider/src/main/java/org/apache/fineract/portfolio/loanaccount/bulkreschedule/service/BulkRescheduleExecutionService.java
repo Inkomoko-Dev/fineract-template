@@ -30,6 +30,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
@@ -207,16 +208,29 @@ public class BulkRescheduleExecutionService {
                     tasks.add(loanExecutor.submit(() -> processLoanResult(executionId, resultId, loanId, reschedulingDetails,
                             context, securityContext)));
                 }
+                boolean taskFailed = false;
                 for (Future<?> task : tasks) {
-                    progressService.renewLease(executionId, workerToken);
-                    try {
-                        task.get();
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IllegalStateException("Bulk reschedule execution was interrupted", e);
-                    } catch (ExecutionException e) {
-                        log.error("Unexpected error while processing a bulk reschedule loan in execution {}", executionId, e);
+                    while (true) {
+                        try {
+                            task.get(1, TimeUnit.MINUTES);
+                            break;
+                        } catch (TimeoutException e) {
+                            if (!progressService.renewLease(executionId, workerToken)) {
+                                log.warn("Execution {} lost its worker lease; stopping this worker", executionId);
+                                return buildExecutionResponse(bulkRescheduleExecutionRepository.findById(executionId).orElseThrow(), false);
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException("Bulk reschedule execution was interrupted", e);
+                        } catch (ExecutionException e) {
+                            taskFailed = true;
+                            log.error("Unexpected error while processing a bulk reschedule loan in execution {}", executionId, e);
+                            break;
+                        }
                     }
+                }
+                if (taskFailed) {
+                    break;
                 }
                 if (!progressService.renewLease(executionId, workerToken)) {
                     log.warn("Execution {} lost its worker lease; stopping this worker", executionId);
@@ -263,16 +277,19 @@ public class BulkRescheduleExecutionService {
         try {
             ThreadLocalContextUtil.init(copyContext(context));
             applySecurityContext(securityContext);
-            loanWorker.executeLoan(executionId, resultId, reschedulingDetails);
+            BulkRescheduleLockRetry.run(() -> loanWorker.executeLoan(executionId, resultId, reschedulingDetails));
         } catch (Exception e) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IllegalStateException("Bulk reschedule loan processing interrupted", e);
+            }
             log.error("Error processing loan {} in execution {}: {}", loanId, executionId, e.getMessage(), e);
             try {
                 if (ThreadLocalContextUtil.getTenant() == null) {
                     ThreadLocalContextUtil.init(copyContext(context));
                 }
-                failureService.markFailed(resultId, executionId, loanId, e);
+                BulkRescheduleLockRetry.run(() -> failureService.markFailed(resultId, executionId, loanId, e));
             } catch (Exception persistFailure) {
-                log.error("Could not persist failure for loan {} in execution {}", loanId, executionId, persistFailure);
+                throw new IllegalStateException("Could not persist failure for loan " + loanId, persistFailure);
             }
         } finally {
             if (!inheritedContext) {
@@ -419,7 +436,7 @@ public class BulkRescheduleExecutionService {
                 if (ThreadLocalContextUtil.getTenant() == null) {
                     ThreadLocalContextUtil.init(copyContext(context));
                 }
-                loanWorker.markRollbackFailed(executionId, resultId, workerToken, e);
+                loanWorker.markRollbackFailed(executionId, resultId, workerToken, rollbackReason, e);
             } catch (Exception persistFailure) {
                 throw new IllegalStateException("Could not persist rollback failure for loan " + loanId, persistFailure);
             }

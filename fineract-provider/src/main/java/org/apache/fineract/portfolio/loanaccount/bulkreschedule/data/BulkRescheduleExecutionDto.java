@@ -20,6 +20,7 @@ package org.apache.fineract.portfolio.loanaccount.bulkreschedule.data;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import lombok.Builder;
 import lombok.Data;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
@@ -32,6 +33,7 @@ public class BulkRescheduleExecutionDto {
     private Long id;
     private Long officeId;
     private String officeName;
+    private List<Long> reviewedDueDateOverrideLoanIds;
     private String status;
     private String mode;
     private Long createdById;
