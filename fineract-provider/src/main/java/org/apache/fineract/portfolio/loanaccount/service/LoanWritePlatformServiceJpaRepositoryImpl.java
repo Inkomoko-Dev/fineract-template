@@ -2739,8 +2739,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                     PaymentDetailConstants.topUpPaymentTypeName, loan.getTopupLoanDetails().getLoanIdToClose());
             return null;
         }
-        final PaymentDetail paymentDetail = PaymentDetail.instance(topUpPayment.get(), null, null, null, loan.getAccountNumber(), null,
-                null);
+        final PaymentDetail paymentDetail = PaymentDetail.instance(topUpPayment.get(), null, null, null, loan.getAccountNumber(), null);
         this.paymentDetailWritePlatformService.persistPaymentDetail(paymentDetail);
         return paymentDetail;
     }
