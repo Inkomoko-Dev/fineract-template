@@ -72,12 +72,19 @@ class CrbDuplicateRequestGuardDbTest {
                 System.getenv().getOrDefault("CRB_GUARD_TEST_JDBC_USER", "root"),
                 System.getenv().getOrDefault("CRB_GUARD_TEST_JDBC_PASSWORD", ""));
         jdbc = new JdbcTemplate(dataSource);
-        jdbc.execute("SET FOREIGN_KEY_CHECKS = 0");
-        for (String table : jdbc.queryForList("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()",
-                String.class)) {
-            jdbc.execute("DROP TABLE IF EXISTS `" + table + "`");
-        }
-        jdbc.execute("SET FOREIGN_KEY_CHECKS = 1");
+        DataSourceTransactionManager transactionManager = new DataSourceTransactionManager(dataSource);
+        commandTransaction = new TransactionTemplate(transactionManager);
+        commandTransaction.executeWithoutResult(status -> {
+            jdbc.execute("SET FOREIGN_KEY_CHECKS = 0");
+            try {
+                for (String table : jdbc.queryForList("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()",
+                        String.class)) {
+                    jdbc.execute("DROP TABLE IF EXISTS `" + table + "`");
+                }
+            } finally {
+                jdbc.execute("SET FOREIGN_KEY_CHECKS = 1");
+            }
+        });
         jdbc.execute("CREATE TABLE m_loan (id BIGINT AUTO_INCREMENT PRIMARY KEY)");
         jdbc.execute("CREATE TABLE crb_bureau_report (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT NOT NULL)");
         jdbc.update("INSERT INTO m_loan (id) VALUES (1), (2)");
@@ -89,8 +96,6 @@ class CrbDuplicateRequestGuardDbTest {
             new Liquibase("CGLT-647_crb_request_guard.xml", files, database).update("");
         }
 
-        DataSourceTransactionManager transactionManager = new DataSourceTransactionManager(dataSource);
-        commandTransaction = new TransactionTemplate(transactionManager);
         env = new MockEnvironment();
         guard = new CrbDuplicateRequestGuard(jdbc, transactionManager, env);
         bureauCalls = new AtomicInteger();
@@ -99,7 +104,9 @@ class CrbDuplicateRequestGuardDbTest {
 
     @AfterEach
     void shutdown() {
-        pool.shutdownNow();
+        if (pool != null) {
+            pool.shutdownNow();
+        }
     }
 
     @Test
@@ -123,10 +130,10 @@ class CrbDuplicateRequestGuardDbTest {
     }
 
     private Long verify(CrbRequestType type, long loanId) {
-        return commandTransaction.execute(status -> {
+        return CrbDuplicateRequestGuard.retryOnStaleSnapshot(() -> commandTransaction.execute(status -> {
             jdbc.queryForObject("SELECT COUNT(*) FROM crb_bureau_report", Integer.class);
             return guard.acquire(type, loanId).orElseGet(() -> callBureau(type, loanId));
-        });
+        }));
     }
 
     private Long callBureau(CrbRequestType type, long loanId) {
@@ -198,11 +205,14 @@ class CrbDuplicateRequestGuardDbTest {
 
     @Test
     void aFailedBureauCallDoesNotBlockTheRetry() {
-        assertThrows(IllegalStateException.class, () -> commandTransaction.execute(status -> {
-            guard.acquire(CrbRequestType.TRANSUNION_RWANDA, 1L);
-            bureauCalls.incrementAndGet();
-            throw new IllegalStateException("bureau unavailable");
-        }));
+        assertThrows(IllegalStateException.class,
+                () -> CrbDuplicateRequestGuard.retryOnStaleSnapshot(() -> commandTransaction.execute(status -> {
+                    jdbc.queryForObject("SELECT COUNT(*) FROM crb_bureau_report", Integer.class);
+                    guard.acquire(CrbRequestType.TRANSUNION_RWANDA, 1L);
+                    bureauCalls.incrementAndGet();
+                    throw new IllegalStateException("bureau unavailable");
+                })));
+        assertEquals(1, bureauCalls.get());
 
         verify(CrbRequestType.TRANSUNION_RWANDA, 1L);
 

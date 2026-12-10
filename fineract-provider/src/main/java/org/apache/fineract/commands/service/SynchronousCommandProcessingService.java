@@ -43,6 +43,7 @@ import org.apache.fineract.infrastructure.core.data.CommandProcessingResultBuild
 import org.apache.fineract.infrastructure.core.serialization.ToApiJsonSerializer;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
+import org.apache.fineract.infrastructure.creditbureau.service.CrbDuplicateRequestGuard.StaleGuardSnapshotException;
 import org.apache.fineract.infrastructure.hooks.event.HookEvent;
 import org.apache.fineract.infrastructure.hooks.event.HookEventSource;
 import org.apache.fineract.infrastructure.ingestion.LogReporter;
@@ -79,6 +80,9 @@ public class SynchronousCommandProcessingService implements CommandProcessingSer
         final CommandProcessingResult result;
         try {
             result = handler.processCommand(command);
+        } catch (StaleGuardSnapshotException e) {
+            // Let the command entry point restart with a fresh snapshot before publishing a failure.
+            throw e;
         } catch (Throwable t) {
             // publish error event
             publishErrorEvent(wrapper, command, t);
