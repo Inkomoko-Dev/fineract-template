@@ -504,12 +504,21 @@ public class CreditDecisionLoanService {
             applyReplyContract(logged, reply, workflowState);
             final Long logId = profiles.recordLog(logged);
             if (logged.isDuplicateConflict()) {
-                final String note = "The engine sent a different reply for decision " + reply.getDecisionId()
-                        + " from the one already recorded. Both are kept in the log for investigation, and the first reply still stands.";
+                final boolean hadDecided = earlier != null && CreditDecisionLoanData.DECIDED.equals(earlier.requestStatus);
+                final String note = hadDecided
+                        ? "The engine sent a different reply for decision " + reply.getDecisionId()
+                                + " from the one already recorded. Both are kept in the log for investigation, and the first reply still stands."
+                        : "The engine sent a conflicting reply for decision " + reply.getDecisionId()
+                                + " that is already on file from an earlier attempt. This application has no current decision to keep; send again.";
                 // markSentWaiting already flipped the row to SENT — put a prior DECIDED outcome back so the loan is not
                 // left "waiting for a decision" with the old decision still attached (CGLT-876 D-11).
                 restorePriorDecisionAfterUnusableReply(loanId, earlier, now, note);
                 event(loanId, CreditDecisionLoanData.EVENT_ROUTED, truncate(note, MAX_NOTE), null, null, logId);
+                if (!hadDecided) {
+                    // CGLT-877 D-16: conflict with nothing to restore must surface as a failed send, not a silent wait.
+                    events.publishEvent(new CreditDecisionScoringFailed(loanId, loan.accountNo, truncate(note, MAX_NOTE),
+                            (earlier == null ? 0 : earlier.failureCount) + 1, true));
+                }
                 return status(loanId);
             }
             if (logged.isReplay()) {
@@ -625,6 +634,8 @@ public class CreditDecisionLoanService {
      * SENT / NOT_SENT); otherwise issue a new id so changed application data is distinguishable from a duplicate resend.
      * CGLT-876 D-11: after DECIDED, every Send is a new assessment attempt — never reuse the prior requestId (reusing it
      * makes a different stub/engine reply collide on decisionId and leave the loan stuck as SENT).
+     * CGLT-877 D-16: after revalidation withdraws DECIDED → NOT_SENT, a leftover decisionId means the prior scoring
+     * attempt is finished — mint a new requestId (reusing it collides with the log and every Send fails as conflict).
      */
     private static String resolveRequestId(final DecisionRow earlier, final LoanRow loan, final String profileLabel,
             final CreditDecisionRequestBuilder.Built built) {
@@ -632,6 +643,11 @@ public class CreditDecisionLoanService {
             return newRequestId();
         }
         if (CreditDecisionLoanData.DECIDED.equals(earlier.requestStatus)) {
+            return newRequestId();
+        }
+        // Withdrawn prior outcome (revalidation / unresolved IC): NOT_SENT but decision_id still set on older rows.
+        if (earlier.decisionId != null && !earlier.decisionId.isBlank()
+                && CreditDecisionLoanData.NOT_SENT.equals(earlier.requestStatus)) {
             return newRequestId();
         }
         final String candidate = payload(earlier.requestId, loan, profileLabel, built);
@@ -1733,9 +1749,12 @@ public class CreditDecisionLoanService {
         final ActiveProfileData profile = profiles.activeForProduct(loan.productId);
         final String reasons = appendReason(earlier.reasonCodes, code);
         // NOT_SENT + error_message matches the exception-queue HELD criteria used for missing-data holds.
+        // Clear request_id / decision_id so the next Send is a fresh assessment (CGLT-877 D-16: reusing them collides
+        // with the prior log decision and every Send fails as "first reply still stands" with no current decision).
         jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, decision = NULL, score = NULL, reason_codes = ?, "
-                + "error_message = ?, last_attempt_on = ?, next_retry_on = NULL, alerted_on = ?, send_started_on = NULL "
-                + "WHERE loan_id = ?", CreditDecisionLoanData.NOT_SENT, reasons, truncate(message, MAX_NOTE), now, now, loanId);
+                + "error_message = ?, last_attempt_on = ?, next_retry_on = NULL, alerted_on = ?, send_started_on = NULL, "
+                + "request_id = NULL, decision_id = NULL WHERE loan_id = ?",
+                CreditDecisionLoanData.NOT_SENT, reasons, truncate(message, MAX_NOTE), now, now, loanId);
         final LogEntryData held = entry(loan, profile, "HELD", null, null, reasons, null,
                 CreditDecisionReasonCodes.IC_LEVEL_UNRESOLVED.equals(code) ? "IC level unresolved - fix matrix/config and send again"
                         : "Revalidation failed - fix the issue and send again",
