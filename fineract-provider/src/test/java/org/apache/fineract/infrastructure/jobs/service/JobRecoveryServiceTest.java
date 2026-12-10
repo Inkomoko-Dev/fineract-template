@@ -76,10 +76,10 @@ class JobRecoveryServiceTest {
         final List<ScheduledJobDetail> recoverable = new ArrayList<>();
         for (int i = 0; i < SchedulerServiceConstants.JOB_RECOVERY_MAX_PER_SWEEP + 2; i++) {
             final ScheduledJobDetail detail = org.mockito.Mockito.mock(ScheduledJobDetail.class);
-            when(detail.isActiveSchedular()).thenReturn(true);
-            when(detail.getId()).thenReturn((long) i + 1);
-            when(detail.getJobName()).thenReturn("Job-" + i);
-            when(detail.getNodeId()).thenReturn(0);
+            org.mockito.Mockito.lenient().when(detail.isActiveSchedular()).thenReturn(true);
+            org.mockito.Mockito.lenient().when(detail.getId()).thenReturn((long) i + 1);
+            org.mockito.Mockito.lenient().when(detail.getJobName()).thenReturn("Job-" + i);
+            org.mockito.Mockito.lenient().when(detail.getNodeId()).thenReturn(0);
             recoverable.add(detail);
         }
         when(scheduledJobDetailRepository.findRecoverableJobs(1)).thenReturn(recoverable);
