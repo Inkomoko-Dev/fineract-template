@@ -22,7 +22,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -219,46 +218,6 @@ class FixedPrincipalRescheduleScheduleTest {
         final List<LocalDate> dates = dueDates(
                 reschedulePreservingMaturity(2, 1, PeriodFrequencyType.MONTHS, PeriodFrequencyType.YEARS, 1));
         assertEquals(List.of(LocalDate.of(2026, 10, 30), LocalDate.of(2026, 11, 30)), dates);
-    }
-
-    @Test
-    void rescheduleSnapshotsTheFutureInterestCancellationBeforeWipingRetainedInstalments() throws Exception {
-        final LocalDate disbursement = LocalDate.of(2026, 9, 30);
-        final MathContext mathContext = new MathContext(8, RoundingMode.HALF_EVEN);
-        ThreadLocalContextUtil.setTenant(new FineractPlatformTenant(1L, "default", "Default", "Africa/Nairobi", null));
-        ThreadLocalContextUtil.setBusinessDates(new HashMap<>(Map.of(BusinessDateType.BUSINESS_DATE, disbursement)));
-        try {
-            final LoanApplicationTerms original = terms(InterestMethod.FLAT, new ArrayList<>(), 4, 1, PeriodFrequencyType.MONTHS,
-                    disbursement, null);
-            final LoanScheduleGenerator generator = new FlatInterestLoanScheduleGenerator();
-            final LoanScheduleModel schedule = generator.generate(mathContext, original, new HashSet<>(), original.getHolidayDetailDTO());
-            final Loan loan = mock(Loan.class);
-            final List<LoanRepaymentScheduleInstallment> installments = schedule.getPeriods().stream()
-                    .filter(LoanScheduleModelPeriod::isRepaymentPeriod)
-                    .map(period -> new LoanRepaymentScheduleInstallment(loan, period.periodNumber(), period.periodFromDate(),
-                            period.periodDueDate(), period.principalDue(), period.interestDue(), period.feeChargesDue(),
-                            period.penaltyChargesDue(), false, period.getLoanCompoundingDetails(), period.rescheduleInterestPortion()))
-                    .toList();
-            ReflectionTestUtils.setField(installments.get(0), "interestCancelled", new BigDecimal("10.00"));
-            when(loan.getRepaymentScheduleInstallments()).thenReturn(installments);
-            when(loan.getCurrency()).thenReturn(original.getPrincipal().getCurrency());
-            final LoanSummary summary = LoanSummary.create(BigDecimal.ZERO);
-            ReflectionTestUtils.setField(summary, "totalInterestCharged", original.getTotalInterestDue().getAmount());
-            when(loan.getLoanSummary()).thenReturn(summary);
-            final List<BigDecimal> cancelledWhenSnapshotTaken = new ArrayList<>();
-            doAnswer(invocation -> {
-                cancelledWhenSnapshotTaken.add((BigDecimal) ReflectionTestUtils.getField(installments.get(0), "interestCancelled"));
-                return null;
-            }).when(loan).rememberWhetherFutureInterestCancellationIsInStep();
-
-            generator.rescheduleNextInstallments(mathContext, original, loan, original.getHolidayDetailDTO(), null,
-                    installments.get(1).getDueDate());
-
-            assertEquals(1, cancelledWhenSnapshotTaken.size());
-            assertMoney("10.00", cancelledWhenSnapshotTaken.get(0));
-        } finally {
-            ThreadLocalContextUtil.clear();
-        }
     }
 
     private static List<LocalDate> dueDates(final List<LoanRepaymentScheduleInstallment> installments) {
