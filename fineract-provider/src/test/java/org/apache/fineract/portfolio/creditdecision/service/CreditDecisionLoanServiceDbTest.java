@@ -700,6 +700,20 @@ class CreditDecisionLoanServiceDbTest {
     }
 
     @Test
+    void anEmptyAcceptedReplyStaysSentWaitingForADecision() {
+        // CGLT-877 TC-16: HTTP 2xx with an empty body is dispatch-accepted, not a usable decision yet.
+        final long loanId = readyApplication();
+        engine.script.add(new CreditDecisionEngineTransport.Response(202, " "));
+
+        final LoanDecisionData waiting = service.send(loanId);
+
+        assertEquals(CreditDecisionLoanData.SENT, waiting.getRequestStatus());
+        assertNull(waiting.getDecision());
+        assertNull(waiting.getErrorMessage());
+        assertEquals(List.of(), outcomes(loanId));
+    }
+
+    @Test
     void aConflictingReplyForAKnownDecisionIsKeptAndDoesNotDecideTheOtherApplication() {
         final long first = readyApplication();
         engine.script.add(reply("{\"decisionId\":\"dec_dup\",\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":\"proceed\","
@@ -711,7 +725,8 @@ class CreditDecisionLoanServiceDbTest {
                 + "\"score\":300}"));
         final LoanDecisionData other = service.send(second);
 
-        assertFalse(CreditDecisionLoanData.DECIDED.equals(other.getRequestStatus()));
+        assertEquals(CreditDecisionLoanData.FAILED, other.getRequestStatus(),
+                "conflict with no prior decision must not stay SENT / waiting (CGLT-877 D-14)");
         assertTrue(other.getErrorMessage().contains("different reply"), other.getErrorMessage());
         assertEquals(List.of(), outcomes(second), "the conflicting reply does not decide the second application");
         assertEquals("BLOCKED_CONFLICT", jdbc.queryForObject(
