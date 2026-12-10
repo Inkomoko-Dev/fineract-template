@@ -80,7 +80,6 @@ import org.apache.fineract.infrastructure.dataqueries.service.ReadReportingServi
 import org.apache.fineract.infrastructure.jobs.annotation.CronTarget;
 import org.apache.fineract.infrastructure.jobs.exception.JobExecutionException;
 import org.apache.fineract.infrastructure.jobs.service.JobName;
-import org.apache.fineract.infrastructure.reportmailingjob.helper.IPv4Helper;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
 import org.apache.fineract.portfolio.calendar.service.CalendarUtils;
 import org.apache.fineract.portfolio.client.domain.Client;
@@ -93,6 +92,7 @@ import org.apache.fineract.useradministration.domain.AppUser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.NonTransientDataAccessException;
 import org.springframework.orm.jpa.JpaSystemException;
@@ -119,6 +119,12 @@ public class EmailCampaignWritePlatformCommandHandlerImpl implements EmailCampai
     private final SavingsAccountRepository savingsAccountRepository;
     private final EmailMessageJobEmailService emailMessageJobEmailService;
     private final FineractProperties fineractProperties;
+
+    /**
+     * When false, Execute Email skips sending (local/dev). Replaces the old IPv4Helper local-IP probe.
+     */
+    @Value("${fineract.email.campaign.execute-enabled:true}")
+    private boolean emailCampaignExecuteEnabled;
 
     @Autowired
     public EmailCampaignWritePlatformCommandHandlerImpl(final PlatformSecurityContext context,
@@ -267,7 +273,8 @@ public class EmailCampaignWritePlatformCommandHandlerImpl implements EmailCampai
                 }
             }
         } catch (final IOException e) {
-            // TODO throw something here
+            throw new PlatformDataIntegrityException("error.msg.email.campaign.materialization.failed",
+                    "Email campaign materialization failed: " + e.getMessage());
         }
 
     }
@@ -300,7 +307,8 @@ public class EmailCampaignWritePlatformCommandHandlerImpl implements EmailCampai
                 }
             }
         } catch (final IOException e) {
-            // TODO throw something here
+            throw new PlatformDataIntegrityException("error.msg.email.campaign.materialization.failed",
+                    "Email campaign materialization failed: " + e.getMessage());
         }
 
     }
@@ -326,6 +334,7 @@ public class EmailCampaignWritePlatformCommandHandlerImpl implements EmailCampai
     public void storeTemplateMessageIntoEmailOutBoundTable() throws JobExecutionException {
         final Collection<EmailCampaignData> emailCampaignDataCollection = this.emailCampaignReadPlatformService
                 .retrieveAllScheduleActiveCampaign();
+        final List<Throwable> errors = new ArrayList<>();
         if (emailCampaignDataCollection != null) {
             for (EmailCampaignData emailCampaignData : emailCampaignDataCollection) {
                 LocalDateTime tenantDateNow = tenantDateTime();
@@ -333,11 +342,19 @@ public class EmailCampaignWritePlatformCommandHandlerImpl implements EmailCampai
 
                 LOG.info("tenant time {} trigger time {}", tenantDateNow, nextTriggerDate);
                 if (nextTriggerDate.isBefore(tenantDateNow)) {
-                    insertDirectCampaignIntoEmailOutboundTable(emailCampaignData.getParamValue(), emailCampaignData.getEmailSubject(),
-                            emailCampaignData.getMessage(), emailCampaignData.getCampaignName(), emailCampaignData.getId());
-                    this.updateTriggerDates(emailCampaignData.getId());
+                    try {
+                        insertDirectCampaignIntoEmailOutboundTable(emailCampaignData.getParamValue(), emailCampaignData.getEmailSubject(),
+                                emailCampaignData.getMessage(), emailCampaignData.getCampaignName(), emailCampaignData.getId());
+                        this.updateTriggerDates(emailCampaignData.getId());
+                    } catch (final RuntimeException e) {
+                        LOG.error("Email campaign {} materialization failed; trigger not advanced", emailCampaignData.getId(), e);
+                        errors.add(e);
+                    }
                 }
             }
+        }
+        if (!errors.isEmpty()) {
+            throw new JobExecutionException(errors);
         }
     }
 
@@ -514,7 +531,8 @@ public class EmailCampaignWritePlatformCommandHandlerImpl implements EmailCampai
                 }
             }
         } catch (final IOException e) {
-            // TODO throw something here
+            throw new PlatformDataIntegrityException("error.msg.email.campaign.preview.failed",
+                    "Email campaign preview materialization failed: " + e.getMessage());
         }
 
         return campaignMessage;
@@ -591,16 +609,17 @@ public class EmailCampaignWritePlatformCommandHandlerImpl implements EmailCampai
     @Override
     @CronTarget(jobName = JobName.EXECUTE_EMAIL)
     public void sendEmailMessage() throws JobExecutionException {
-        if (IPv4Helper.applicationIsNotRunningOnLocalMachine()) { // remove when
-                                                                  // testing
-                                                                  // locally
-            final List<EmailMessage> emailMessages = this.emailMessageRepository
-                    .findByStatusType(EmailMessageStatusType.PENDING.getValue()); // retrieve
-                                                                                  // all
-                                                                                  // pending
-                                                                                  // message
+        if (!this.emailCampaignExecuteEnabled) {
+            LOG.info("Execute Email skipped because fineract.email.campaign.execute-enabled=false");
+            return;
+        }
+        final List<EmailMessage> emailMessages = this.emailMessageRepository
+                .findByStatusType(EmailMessageStatusType.PENDING.getValue()); // retrieve
+                                                                              // all
+                                                                              // pending
+                                                                              // message
 
-            for (final EmailMessage emailMessage : emailMessages) {
+        for (final EmailMessage emailMessage : emailMessages) {
 
                 if (isValidEmail(emailMessage.getEmailAddress())) {
 
@@ -724,8 +743,6 @@ public class EmailCampaignWritePlatformCommandHandlerImpl implements EmailCampai
                         this.emailMessageRepository.save(emailMessage);
                     }
                 }
-            }
-
         }
 
     }
