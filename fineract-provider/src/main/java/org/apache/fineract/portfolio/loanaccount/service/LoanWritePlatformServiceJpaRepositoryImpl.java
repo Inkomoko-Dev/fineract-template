@@ -3566,20 +3566,20 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         final LocalDate transactionDate = DateUtils.getBusinessLocalDate();
         final TransactionTemplate perLoanTx = new TransactionTemplate(this.transactionManager);
         perLoanTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-        final List<Throwable> errors = new ArrayList<>();
+        final org.apache.fineract.infrastructure.jobs.service.JobResult jobResult = new org.apache.fineract.infrastructure.jobs.service.JobResult();
 
         for (final Long loanId : this.loanRepository.findResidualClosureCandidateIds()) {
             try {
                 perLoanTx.executeWithoutResult(status -> processOneResidualLoanClosure(loanId, transactionDate));
+                jobResult.processedOne();
             } catch (final RuntimeException ex) {
                 LOG.error("Residual loan closure failed for loanId={}", loanId, ex);
-                errors.add(ex);
+                jobResult.failedOne(ex);
             }
         }
 
-        if (!errors.isEmpty()) {
-            throw new JobExecutionException(errors);
-        }
+        LOG.info("Residual loan closures {}", jobResult.summary());
+        jobResult.throwIfFailures();
     }
 
     private void processOneResidualLoanClosure(final Long loanId, final LocalDate transactionDate) {

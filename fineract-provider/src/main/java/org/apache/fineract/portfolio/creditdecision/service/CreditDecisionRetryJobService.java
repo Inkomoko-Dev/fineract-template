@@ -23,6 +23,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.jobs.annotation.CronTarget;
 import org.apache.fineract.infrastructure.jobs.exception.JobExecutionException;
 import org.apache.fineract.infrastructure.jobs.service.JobName;
+import org.apache.fineract.infrastructure.jobs.service.JobResult;
 import org.springframework.stereotype.Service;
 
 /**
@@ -44,12 +45,16 @@ public class CreditDecisionRetryJobService {
             log.info("Processed {} pending automatic credit decision start(s) from the outbox", started);
         }
         final CreditDecisionLoanService.RetryDueResult result = service.retryDue();
+        final JobResult jobResult = new JobResult();
+        for (int i = 0; i < result.getSent(); i++) {
+            jobResult.processedOne();
+        }
+        for (final Throwable error : result.getErrors()) {
+            jobResult.failedOne(error);
+        }
         if (result.getSent() > 0) {
-            log.info("Sent {} failed credit decision request(s) again", result.getSent());
+            log.info("Sent {} failed credit decision request(s) again ({})", result.getSent(), jobResult.summary());
         }
-        if (result.getFailed() > 0) {
-            log.error("Credit decision retry job failed for {} request(s)", result.getFailed());
-            throw new JobExecutionException(result.getErrors());
-        }
+        jobResult.throwIfFailures();
     }
 }
