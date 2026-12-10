@@ -1469,7 +1469,6 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
             }
         }
         validateNoDuplicateInstallmentNumbers(newInstallments);
-        rememberWhetherFutureInterestCancellationIsInStep();
         this.repaymentScheduleInstallments.clear();
         newInstallments.forEach(this::addLoanRepaymentScheduleInstallment);
 
@@ -3505,6 +3504,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
      * Ability to regenerate the repayment schedule based on the loans current details/state.
      */
     public void regenerateRepaymentSchedule(final ScheduleGeneratorDTO scheduleGeneratorDTO) {
+        rememberWhetherFutureInterestCancellationIsInStep();
         final LoanScheduleModel loanSchedule = regenerateScheduleModel(scheduleGeneratorDTO);
         if (loanSchedule == null) {
             return;
