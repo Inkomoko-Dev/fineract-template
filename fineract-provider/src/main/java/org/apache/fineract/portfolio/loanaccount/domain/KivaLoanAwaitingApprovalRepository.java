@@ -20,8 +20,21 @@ package org.apache.fineract.portfolio.loanaccount.domain;
 
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+import org.springframework.transaction.annotation.Transactional;
 
 public interface KivaLoanAwaitingApprovalRepository
         extends JpaRepository<KivaLoanAwaitingApproval, Long>, JpaSpecificationExecutor<KivaLoanAwaitingApproval> {
 
+    @Transactional
+    @Modifying
+    @Query("delete from KivaLoanAwaitingApproval k where k.stagingRunId is null or k.stagingRunId <> :stagingRunId")
+    int deleteOtherStagingRuns(@Param("stagingRunId") String stagingRunId);
+
+    @Transactional
+    @Modifying
+    @Query("delete from KivaLoanAwaitingApproval k where k.stagingRunId = :stagingRunId")
+    int deleteByStagingRunId(@Param("stagingRunId") String stagingRunId);
 }

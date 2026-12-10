@@ -25,5 +25,9 @@ public interface KivaLoanAwaitingApprovalReadPlatformService {
 
     Collection<KivaLoanAwaitingApprovalData> retrieveAllKivaLoanAwaitingApproval();
 
+    Collection<KivaLoanAwaitingApprovalData> retrieveAllKivaLoanAwaitingApproval(String stagingRunId);
+
     Collection<KivaLoanAwaitingApprovalData> retrieveNotReportedLoans();
+
+    Collection<KivaLoanAwaitingApprovalData> retrieveNotReportedLoans(String stagingRunId);
 }
