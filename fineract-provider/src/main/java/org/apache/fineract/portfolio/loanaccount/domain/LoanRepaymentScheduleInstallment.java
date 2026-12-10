@@ -233,6 +233,11 @@ public final class LoanRepaymentScheduleInstallment extends AbstractAuditableCus
                 && !wasSettledWithFutureInterestCancellationOn(loanTransaction.getTransactionDate());
     }
 
+    public boolean isBookedAsSettlement(final LoanTransaction loanTransaction) {
+        return !loanTransaction.isReplayOfBookedTransaction()
+                || wasSettledWithFutureInterestCancellationOn(loanTransaction.getTransactionDate());
+    }
+
     private boolean wasSettledWithFutureInterestCancellationOn(final LocalDate date) {
         final Loan owningLoan = getLoan();
         if (owningLoan == null || owningLoan.getLoanTransactions() == null) {

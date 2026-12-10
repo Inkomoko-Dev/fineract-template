@@ -167,6 +167,7 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
                      * has changed.<br>
                      **/
                     final LoanTransaction newLoanTransaction = LoanTransaction.copyTransactionProperties(loanTransaction);
+                    newLoanTransaction.markAsReplayOfBookedTransaction();
 
                     // Reset derived component of new loan transaction and
                     // re-process transaction
@@ -421,18 +422,24 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
     private boolean isEarlySettlementOfRemainingPrincipal(final LoanTransaction loanTransaction,
             final LoanRepaymentScheduleInstallment currentInstallment, final List<LoanRepaymentScheduleInstallment> installments,
             final Money payment) {
-        if (loanTransaction.isPayoff()) {
+        final MonetaryCurrency currency = payment.getCurrency();
+        final boolean bookedAsSettlement = currentInstallment.isBookedAsSettlement(loanTransaction);
+        if (bookedAsSettlement && loanTransaction.isPayoff()) {
             return true;
         }
-        final MonetaryCurrency currency = payment.getCurrency();
-        Money principalToSettle = Money.zero(currency);
+        final LocalDate transactionDate = loanTransaction.getTransactionDate();
+        Money amountToSettle = Money.zero(currency);
         for (final LoanRepaymentScheduleInstallment installment : installments) {
             if (installment.getInstallmentNumber() < currentInstallment.getInstallmentNumber() || installment.isObligationsMet()) {
                 continue;
             }
-            principalToSettle = principalToSettle.plus(installment.getPrincipalOutstanding(currency));
+            amountToSettle = amountToSettle.plus(installment.getPrincipalOutstanding(currency));
+            if (!bookedAsSettlement) {
+                amountToSettle = amountToSettle.plus(installment.getInterestPayableOnEarlySettlement(currency, transactionDate))
+                        .plus(installment.getFeeChargesOutstanding(currency)).plus(installment.getPenaltyChargesOutstanding(currency));
+            }
         }
-        return principalToSettle.isGreaterThanZero() && payment.isGreaterThanOrEqualTo(principalToSettle);
+        return amountToSettle.isGreaterThanZero() && payment.isGreaterThanOrEqualTo(amountToSettle);
     }
 
     private void cancelUnearnedInterestOfLaterInstallments(final LoanRepaymentScheduleInstallment currentInstallment,

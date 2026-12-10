@@ -126,6 +126,9 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
     @Transient
     private boolean beingEntered;
 
+    @Transient
+    private boolean replayOfBookedTransaction;
+
     @Column(name = "is_reversal", nullable = false)
     private boolean reversalTransaction;
 
@@ -293,6 +296,14 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
 
     public boolean isBeingEntered() {
         return this.beingEntered;
+    }
+
+    public void markAsReplayOfBookedTransaction() {
+        this.replayOfBookedTransaction = true;
+    }
+
+    public boolean isReplayOfBookedTransaction() {
+        return this.replayOfBookedTransaction;
     }
 
     public static LoanTransaction copyTransactionProperties(final LoanTransaction loanTransaction) {

@@ -5981,6 +5981,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
         final Money scheduleCancelled = getTotalInterestCancelled();
         final Money activeCancelled = getActiveFutureInterestCancellationTotal();
         if (scheduleCancelled.isEqualTo(activeCancelled)) {
+            linkFutureInterestCancellationTo(settlingTransaction);
             return null;
         }
         for (final LoanTransaction transaction : this.loanTransactions) {
@@ -8216,6 +8217,20 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
         final LoanTransaction settlingTransaction = findLiveSettlementOfFutureInterestCancellation();
         if (settlingTransaction != null) {
             reconcileFutureInterestCancellation(settlingTransaction, settlingTransaction.getTransactionDate());
+        }
+    }
+
+    private void linkFutureInterestCancellationTo(final LoanTransaction settlingTransaction) {
+        if (settlingTransaction.isReversed() || settlingTransaction.getId() == null
+                || !(settlingTransaction.isRepaymentType() || settlingTransaction.isPayoff())) {
+            return;
+        }
+        for (final LoanTransaction transaction : this.loanTransactions) {
+            if (transaction.isFutureInterestCancellation() && transaction.isNotReversed()
+                    && transaction.getTransactionDate().isEqual(settlingTransaction.getTransactionDate())
+                    && !settlingTransaction.getId().equals(transaction.getOriginalTransactionId())) {
+                transaction.setOriginalTransactionId(settlingTransaction.getId());
+            }
         }
     }
 

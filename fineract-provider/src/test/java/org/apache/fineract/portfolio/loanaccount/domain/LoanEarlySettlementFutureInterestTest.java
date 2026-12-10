@@ -411,6 +411,43 @@ class LoanEarlySettlementFutureInterestTest {
         assertTrue(loan.status().isClosedObligationsMet(), "paying the shortfall must close the loan, but was " + loan.status());
     }
 
+    @Test
+    void replayDoesNotTurnALegacyPaymentOfAllPrincipalIntoASettlement() {
+        final Loan loan = loanDueForSettlement(PRINCIPAL_FIRST);
+        accrueDailyThrough(loan, SETTLED_ON);
+        businessDate(SETTLED_ON.plusDays(10));
+        final LoanTransaction legacy = LoanTransaction.repayment(loan.getOffice(), Money.of(RWF, new BigDecimal(PRINCIPAL_OUTSTANDING)),
+                null, SETTLED_ON, null);
+        legacy.updateLoan(loan);
+        loan.addLoanTransaction(legacy);
+        persist(loan);
+
+        attachReplacements(loan, loan.reprocessTransactions());
+        attachReplacements(loan, loan.reprocessTransactions());
+
+        assertAmount("0.00", loan.getTotalInterestCancelled().getAmount());
+        assertTrue(activeCancellations(loan).isEmpty());
+        assertAmount("250000.00", loan.getSummary().getTotalOutstanding());
+    }
+
+    @Test
+    void editingTheSettlementWithTheSameValuesKeepsTheCancellationLinkedToTheLivePayment() {
+        final Loan loan = loanDueForSettlement(PRINCIPAL_FIRST);
+        accrueDailyThrough(loan, SETTLED_ON);
+        final LoanTransaction settlement = repay(loan, SETTLED_ON, SETTLEMENT_AMOUNT, SETTLED_ON);
+
+        businessDate(SETTLED_ON.plusDays(5));
+        final LoanTransaction edited = LoanTransaction.repayment(loan.getOffice(), Money.of(RWF, new BigDecimal(SETTLEMENT_AMOUNT)), null,
+                SETTLED_ON, null);
+        attachReplacements(loan, loan.adjustExistingTransaction(edited, stateMachine(), settlement, new ArrayList<>(), new ArrayList<>(),
+                scheduleGeneratorDTO(), false));
+        reconcile(loan, edited, SETTLED_ON);
+
+        assertTrue(settlement.isReversed());
+        assertSettledAndClosed(loan, edited);
+        assertEquals(edited.getId(), activeCancellations(loan).get(0).getOriginalTransactionId());
+    }
+
     private Loan shortSettledLikeLoan407050() {
         final Loan loan = loanDueForSettlement(PRINCIPAL_FIRST);
         accrueDailyThrough(loan, SETTLED_ON);
