@@ -58,6 +58,12 @@ public class PostHookForLoanJournalEntriesBatchTest {
     @Mock
     private AccountingProcessorHelper helper;
 
+    @Mock
+    private org.apache.fineract.infrastructure.hooks.domain.HookRepository hookRepository;
+
+    @Mock
+    private org.apache.fineract.infrastructure.Odoo.OdooJournalDispatchClaim odooJournalDispatchClaim;
+
     @InjectMocks
     private JournalEntryWritePlatformServiceJpaRepositoryImpl service;
 
