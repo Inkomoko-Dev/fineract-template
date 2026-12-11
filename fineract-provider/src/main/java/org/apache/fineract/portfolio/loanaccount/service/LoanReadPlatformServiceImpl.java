@@ -3602,10 +3602,10 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
     }
 
     @Override
-    public LoanTransactionData retrieveLoanPayoffTemplate(Long loanId) {
+    public LoanTransactionData retrieveLoanPayoffTemplate(final Long loanId, final LocalDate requestedPayoffDate) {
         // Use the prepayment calculation to ensure only accrued interest is included
         // This prevents overcharging clients with future/unearned interest on loan payoff
-        final LocalDate payoffDate = DateUtils.getBusinessLocalDate();
+        final LocalDate payoffDate = requestedPayoffDate == null ? DateUtils.getBusinessLocalDate() : requestedPayoffDate;
         final LoanTransactionData loanTransactionData = this.retrieveLoanPrePaymentTemplate(LoanTransactionType.PAY_OFF, loanId,
                 payoffDate);
 

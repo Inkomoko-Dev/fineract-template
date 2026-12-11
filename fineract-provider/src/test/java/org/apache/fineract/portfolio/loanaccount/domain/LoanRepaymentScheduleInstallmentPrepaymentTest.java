@@ -86,15 +86,15 @@ class LoanRepaymentScheduleInstallmentPrepaymentTest {
     }
 
     @Test
-    void payAccruedInterestCancelsUnearnedOnlyWhenAccruedInterestFullyPaid() {
+    void payAccruedInterestCancelsUnearnedEvenWhenEarnedInterestIsOnlyPartlyPaid() {
         final LoanRepaymentScheduleInstallment installment = installmentWithInterest("1000.00", "100.00");
 
         final Money paid = installment.payAccruedInterestComponentAndCancelUnearned(MID_PERIOD_DATE, Money.of(KES, new BigDecimal("20.00")));
 
         assertAmount("20.00", paid.getAmount());
         assertAmount("20.00", installment.getInterestPaid(KES).getAmount());
-        assertAmount("80.00", installment.getInterestOutstanding(KES).getAmount());
-        assertAmount("0.00", installment.getInterestCancelled(KES).getAmount());
+        assertAmount("30.00", installment.getInterestOutstanding(KES).getAmount());
+        assertAmount("50.00", installment.getInterestCancelled(KES).getAmount());
         assertAmount("0.00", installment.getInterestWrittenOff(KES).getAmount());
     }
 

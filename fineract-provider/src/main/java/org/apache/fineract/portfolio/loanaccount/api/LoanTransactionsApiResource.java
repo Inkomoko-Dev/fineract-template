@@ -163,7 +163,9 @@ public class LoanTransactionsApiResource {
         } else if (is(commandParam, "partialwriteoff")) {
             transactionData = this.loanReadPlatformService.retrieveLoanPartialWriteoffTemplate(loanId);
         } else if (is(commandParam, "payoff")) {
-            transactionData = this.loanReadPlatformService.retrieveLoanPayoffTemplate(loanId);
+            final LocalDate payoffDate = transactionDateParam == null ? DateUtils.getBusinessLocalDate()
+                    : transactionDateParam.getDate("transactionDate", dateFormat, locale);
+            transactionData = this.loanReadPlatformService.retrieveLoanPayoffTemplate(loanId, payoffDate);
         } else if (is(commandParam, "close-rescheduled")) {
             transactionData = this.loanReadPlatformService.retrieveNewClosureDetails();
         } else if (is(commandParam, "close")) {

@@ -260,6 +260,7 @@ class LoanFutureInterestCancellationReplayTest {
     private Loan stuckLikeLoan421314() {
         final Loan loan = paidOffLoan();
         ReflectionTestUtils.setField(loan, "expectedMaturityDate", PAYOFF_DATE);
+        withoutFutureInterestCancellationRows(loan);
         reverse(loan, liveRepaymentOn(loan, FIRST_DUE));
         repay(loan, FIRST_DUE, INSTALMENT, REVERSAL_DATE);
         ReflectionTestUtils.setField(loan, "expectedMaturityDate", CONTRACTUAL_MATURITY);
@@ -267,6 +268,12 @@ class LoanFutureInterestCancellationReplayTest {
         ReflectionTestUtils.setField(loan, "closedOnDate", PAYOFF_DATE);
         ReflectionTestUtils.setField(loan, "actualMaturityDate", PAYOFF_DATE);
         return loan;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void withoutFutureInterestCancellationRows(final Loan loan) {
+        ((List<LoanTransaction>) ReflectionTestUtils.getField(loan, "loanTransactions"))
+                .removeIf(transaction -> transaction.getTypeOf() == LoanTransactionType.FUTURE_INTEREST_CANCELLATION);
     }
 
     private LoanTransaction repay(final Loan loan, final LocalDate transactionDate, final String amount, final LocalDate businessDate) {
