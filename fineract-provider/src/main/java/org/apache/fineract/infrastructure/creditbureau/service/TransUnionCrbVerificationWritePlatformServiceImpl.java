@@ -29,6 +29,7 @@ import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import javax.xml.bind.JAXBContext;
 import javax.xml.bind.JAXBException;
@@ -37,9 +38,7 @@ import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
 import lombok.RequiredArgsConstructor;
-import okhttp3.HttpUrl;
 import okhttp3.MediaType;
-import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
@@ -112,6 +111,7 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
     private final TransunionCrbAccountRepository transunionCrbAccountRepository;
     private final LoanRepositoryWrapper loanRepositoryWrapper;
     private final CrbDuplicateRequestGuard crbDuplicateRequestGuard;
+    private final CrbVerificationAttempts verificationAttempts;
     private final CreditDecisionAutoStart creditDecisionAutoStart;
 
     @Autowired
@@ -121,6 +121,10 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
     public CommandProcessingResult loanVerificationToTransUnionRwanda(Long loanId, JsonCommand command) {
         Loan loan = this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId);
 
+        if (!"RWF".equals(loan.getCurrencyCode())) {
+            throw new GeneralPlatformDomainRuleException("error.msg.crb.transunion.unsupported.loan",
+                    "TransUnion Rwanda verification requires a Rwandan franc loan.");
+        }
         Client clientObj = this.clientRepositoryWrapper.findOneWithNotFoundDetection(loan.getClientId());
 
         TransUnionRwandaConsumerVerificationData getProduct123 = null;
@@ -135,76 +139,68 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
             this.creditDecisionAutoStart.scheduleIfHeld(loanId);
             return new CommandProcessingResultBuilder()
                     .withCommandId(command.commandId())
-                    .withEntityId(clientObj.getId())
-                    .withResourceIdAsString(recentReportId.get().toString()).build();
+                    .withEntityId(clientObj.getId()).withClientId(clientObj.getId()).withLoanId(loanId)
+                    .withOfficeId(loan.getOfficeId()).withResourceIdAsString(recentReportId.get().toString()).build();
         }
 
         TransunionCrbHeader existingHeader = this.transunionCrbHeaderRepository
                 .findLatestByClientId(clientObj.getId())
-                .stream().findFirst().orElse(null);
+                .stream().filter(header -> header.getLoanId() != null
+                        && "RWF".equals(header.getLoanId().getCurrencyCode())
+                        && Objects.equals(loan.getOfficeId(), header.getLoanId().getOfficeId())
+                        && Objects.equals(loan.getClientId(), header.getLoanId().getClientId()))
+                .findFirst().orElse(null);
 
         if (existingHeader != null && !isReportExpired(existingHeader)) {
             LOG.info("Skipping TransUnion Rwanda call - valid report (id={}) already exists for client {}, generated on {}",
                     existingHeader.getId(), clientObj.getId(), existingHeader.getCreatedDate());
 
+            this.verificationAttempts.recordReuse(loan, command, existingHeader.getId());
+            this.crbDuplicateRequestGuard.complete(CrbRequestType.TRANSUNION_RWANDA, loanId, existingHeader.getId());
             this.creditDecisionAutoStart.scheduleIfHeld(loanId);
             return new CommandProcessingResultBuilder()
                     .withCommandId(command.commandId())
-                    .withEntityId(clientObj.getId())
-                    .withResourceIdAsString(existingHeader.getId().toString()).build();
+                    .withEntityId(clientObj.getId()).withClientId(clientObj.getId()).withLoanId(loanId)
+                    .withOfficeId(loan.getOfficeId()).withResourceIdAsString(existingHeader.getId().toString()).build();
         }
 
         if (clientObj.getLegalForm().equals(LegalForm.PERSON.getValue())) {
             isClient = true;
             getProduct123 = this.transUnionCrbClientVerificationReadPlatformService.retrieveConsumer(clientObj.getId());
             requestToCrb = convertConsumerDataToJAXBRequest(getProduct123);
-            LOG.info("Verifying clients to TransUnion Rwanda Request :: >> " + getProduct123.toString());
         } else {
             isClient = false;
             getProduct168 = this.transUnionCrbClientVerificationReadPlatformService.retrieveCorporate(clientObj.getId());
             requestToCrb = convertCorporateDataToJAXBRequest(getProduct168);
-            LOG.info("Verifying clients to TransUnion Rwanda Request :: >> " + getProduct168.toString());
         }
 
-        HttpUrl.Builder urlBuilder = HttpUrl.parse(getConfigProperty("fineract.integrations.transUnion.crb.soap.verifyClient"))
-                .newBuilder();
-        String url = urlBuilder.build().toString();
-
-        OkHttpClient client = new OkHttpClient();
-        Response response = null;
-        String resObject = null;
-
+        String url = getConfigProperty("fineract.integrations.transUnion.crb.soap.verifyClient");
         RequestBody formBody = RequestBody.create(MediaType.parse(FORM_URL_CONTENT_TYPE), requestToCrb);
-
         Request request = new Request.Builder().url(url).header("Authorization",
                 "Basic " + base64EncodeCredentials(getConfigProperty("fineract.integrations.transUnion.crb.soap.transportLevel.username"),
                         getConfigProperty("fineract.integrations.transUnion.crb.soap.transportLevel.password")))
-                .header("Content-Type", "application/xml ").header("Content-Type", "text/xml ").post(formBody).build();
-        try {
-            response = client.newCall(request).execute();
-            resObject = response.body().string();
-
-            if (response.isSuccessful()) {
-                LOG.info("Response from TransUnion Rwanda :: >> " + resObject);
-                if (isClient) {
-                    transunionCrbHeader = saveConsumerVerificationReport(clientObj, loan, resObject);
-                } else {
-                    transunionCrbHeader = saveCorporateVerificationReport(clientObj, loan, resObject);
-                }
-                if (transunionCrbHeader != null) {
-                    this.crbDuplicateRequestGuard.complete(CrbRequestType.TRANSUNION_RWANDA, loanId, transunionCrbHeader.getId());
-                    this.creditDecisionAutoStart.scheduleIfHeld(loanId);
-                }
-
+                .header("Content-Type", "application/xml").header("Content-Type", "text/xml").post(formBody).build();
+        String attemptId = this.verificationAttempts.start(loan, CrbRequestType.TRANSUNION_RWANDA, command);
+        try (Response response = this.verificationAttempts.providerClient().newCall(request).execute()) {
+            if (!response.isSuccessful() || response.body() == null) {
+                throw new IOException("TransUnion verification returned no successful response");
             }
-
-            return new CommandProcessingResultBuilder() //
-                    .withCommandId(command.commandId()) //
-                    .withEntityId(clientObj.getId())
-                    .withResourceIdAsString(transunionCrbHeader != null ? transunionCrbHeader.getId().toString() : null).build();
+            String responseBody = response.body().string();
+            transunionCrbHeader = isClient ? saveConsumerVerificationReport(clientObj, loan, responseBody)
+                    : saveCorporateVerificationReport(clientObj, loan, responseBody);
+            if (transunionCrbHeader == null) {
+                throw new IOException("TransUnion response did not contain a report header");
+            }
+            this.verificationAttempts.complete(attemptId, transunionCrbHeader.getId());
+            this.crbDuplicateRequestGuard.complete(CrbRequestType.TRANSUNION_RWANDA, loanId, transunionCrbHeader.getId());
+            this.creditDecisionAutoStart.scheduleIfHeld(loanId);
+            return new CommandProcessingResultBuilder().withCommandId(command.commandId()).withEntityId(clientObj.getId()).withClientId(clientObj.getId()).withLoanId(loanId)
+                    .withOfficeId(loan.getOfficeId()).withResourceIdAsString(transunionCrbHeader.getId().toString()).withClientId(clientObj.getId())
+                    .withLoanId(loanId).withOfficeId(loan.getOfficeId()).build();
         } catch (Exception e) {
+            LOG.warn("TransUnion verification attempt {} failed ({})", attemptId, e.getClass().getSimpleName());
             throw new GeneralPlatformDomainRuleException("error.msg.crb.client.verification.failed",
-                    "Failed to Verify consumer credit . Response code From TransUnion :- " + e.getMessage());
+                    "CRB verification could not be completed. Reference: " + attemptId);
         }
     }
 
@@ -331,11 +327,10 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
             String request = stringWriter.toString();
             request = request.replaceFirst("<\\?xml [^>]*\\?>", "");
 
-            LOG.info(" unmarshal Consumer verification Response to Pojo :: >> " + request);
             return request;
         } catch (JAXBException e) {
             e.printStackTrace();
-            LOG.error("Failure to unmarshal consumer credit :: >> " + e.getMessage());
+            LOG.warn("Could not parse TransUnion verification response ({})", e.getClass().getSimpleName());
         }
         return null;
     }
@@ -364,11 +359,10 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
             String request = stringWriter.toString();
             request = request.replaceFirst("<\\?xml [^>]*\\?>", "");
 
-            LOG.info(" unmarshal Consumer verification Response to Pojo :: >> " + request);
             return request;
         } catch (JAXBException e) {
             e.printStackTrace();
-            LOG.error("Failure to unmarshal consumer credit :: >> " + e.getMessage());
+            LOG.warn("Could not parse TransUnion verification response ({})", e.getClass().getSimpleName());
         }
         return null;
     }
@@ -427,7 +421,6 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
                     product123Response.setRecentEnquiryListData(extractRecentEnquiryList(getProduct123ResponseElement));
                     product123Response.setPhysicalAddressListDataList(extractPhysicalAddressList(getProduct123ResponseElement));
                     product123Response.setPostalAddressListDataList(extractPostalAddressList(getProduct123ResponseElement));
-                    LOG.info("Response from TransUnion Rwanda  product123Response:: >> " + product123Response);
                     return product123Response;
                 } else {
                     throw new GeneralPlatformDomainRuleException("error.msg.crb.consumer.verification.failed",
@@ -468,7 +461,6 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
                     product168Response.setCorporateProfile(extractCorporateProfile(getProduct168ResponseElement));
                     product168Response.setSummaryData(extractSummaryData(getProduct168ResponseElement));
                     product168Response.setAccountListData(extractAccountList(getProduct168ResponseElement));
-                    LOG.info("Response from TransUnion Rwanda  product168Response:: >> " + product168Response.toString());
                     return product168Response;
                 } else {
                     throw new GeneralPlatformDomainRuleException("error.msg.crb.corporate.verification.failed",
@@ -476,7 +468,7 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
                 }
             }
         } catch (Exception e) {
-            LOG.info("Response from TransUnion Rwanda  Extraction:: >> " + e.getMessage());
+            LOG.warn("Could not extract TransUnion verification response ({})", e.getClass().getSimpleName());
         }
 
         return product168Response;

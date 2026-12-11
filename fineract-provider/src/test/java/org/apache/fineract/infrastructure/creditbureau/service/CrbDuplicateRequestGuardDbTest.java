@@ -22,9 +22,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.sql.Connection;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -40,7 +44,12 @@ import liquibase.database.Database;
 import liquibase.database.DatabaseFactory;
 import liquibase.database.jvm.JdbcConnection;
 import liquibase.resource.FileSystemResourceAccessor;
+import org.apache.fineract.infrastructure.core.api.JsonCommand;
+import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.creditbureau.data.CrbRequestType;
+import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.apache.fineract.portfolio.loanaccount.domain.Loan;
+import org.apache.fineract.useradministration.domain.AppUser;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -70,12 +79,19 @@ class CrbDuplicateRequestGuardDbTest {
                 System.getenv().getOrDefault("CRB_GUARD_TEST_JDBC_USER", "root"),
                 System.getenv().getOrDefault("CRB_GUARD_TEST_JDBC_PASSWORD", ""));
         jdbc = new JdbcTemplate(dataSource);
-        jdbc.execute("SET FOREIGN_KEY_CHECKS = 0");
-        for (String table : jdbc.queryForList("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()",
-                String.class)) {
-            jdbc.execute("DROP TABLE IF EXISTS `" + table + "`");
-        }
-        jdbc.execute("SET FOREIGN_KEY_CHECKS = 1");
+        DataSourceTransactionManager transactionManager = new DataSourceTransactionManager(dataSource);
+        commandTransaction = new TransactionTemplate(transactionManager);
+        commandTransaction.executeWithoutResult(status -> {
+            jdbc.execute("SET FOREIGN_KEY_CHECKS = 0");
+            try {
+                for (String table : jdbc.queryForList("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()",
+                        String.class)) {
+                    jdbc.execute("DROP TABLE IF EXISTS `" + table + "`");
+                }
+            } finally {
+                jdbc.execute("SET FOREIGN_KEY_CHECKS = 1");
+            }
+        });
         jdbc.execute("CREATE TABLE m_loan (id BIGINT AUTO_INCREMENT PRIMARY KEY)");
         jdbc.execute("CREATE TABLE crb_bureau_report (id BIGINT AUTO_INCREMENT PRIMARY KEY, loan_id BIGINT NOT NULL)");
         jdbc.update("INSERT INTO m_loan (id) VALUES (1), (2)");
@@ -85,10 +101,9 @@ class CrbDuplicateRequestGuardDbTest {
             FileSystemResourceAccessor files = new FileSystemResourceAccessor(
                     new File("src/main/resources/db/changelog/tenant/custom-changelog"));
             new Liquibase("CGLT-647_crb_request_guard.xml", files, database).update("");
+            new Liquibase("CGLT-862_crb_verification_attempt.xml", files, database).update("");
         }
 
-        DataSourceTransactionManager transactionManager = new DataSourceTransactionManager(dataSource);
-        commandTransaction = new TransactionTemplate(transactionManager);
         env = new MockEnvironment();
         guard = new CrbDuplicateRequestGuard(jdbc, transactionManager, env);
         bureauCalls = new AtomicInteger();
@@ -97,14 +112,56 @@ class CrbDuplicateRequestGuardDbTest {
 
     @AfterEach
     void shutdown() {
-        pool.shutdownNow();
+        if (pool != null) {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void loadsTheLatestVerificationAttemptOnMariaDb() throws Exception {
+        jdbc.update("""
+                INSERT INTO m_crb_verification_attempt
+                    (id, loan_id, client_id, office_id, request_type, user_id, status, started_on_utc, deadline_on_utc)
+                VALUES ('earlier', 1, 2, 3, 'TRANSUNION_RWANDA', 1, 'FAILED', '2026-01-01 00:00:00', '2026-01-01 00:01:00'),
+                       ('latest', 1, 2, 3, 'TRANSUNION_RWANDA', 1, 'SUCCEEDED', '2026-01-01 00:02:00', '2026-01-01 00:03:00')
+                """);
+        var attempts = new CrbVerificationAttempts(jdbc, commandTransaction.getTransactionManager(), mock(PlatformSecurityContext.class),
+                60L);
+        assertEquals(List.of(new CrbVerificationAttempts.AttemptStatus("latest", CrbRequestType.TRANSUNION_RWANDA, "SUCCEEDED")),
+                attempts.latest(1L, 2L, 3L, true));
+    }
+
+    @Test
+    void completesAnAttemptCreatedAfterTheMariaDbReportSnapshot() throws Exception {
+        var loan = mock(Loan.class);
+        when(loan.getId()).thenReturn(1L);
+        when(loan.getClientId()).thenReturn(2L);
+        when(loan.getOfficeId()).thenReturn(3L);
+        var user = mock(AppUser.class);
+        when(user.getId()).thenReturn(1L);
+        var context = mock(PlatformSecurityContext.class);
+        when(context.authenticatedUser()).thenReturn(user);
+        var attempts = new CrbVerificationAttempts(jdbc, commandTransaction.getTransactionManager(), context, 60L);
+        var command = JsonCommand.fromExistingCommand(5L, "{}", null, null, "LOAN", 1L, null, null, null, null, null);
+
+        var attemptId = commandTransaction.execute(status -> {
+            assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM m_crb_verification_attempt", Integer.class));
+            var id = attempts.start(loan, CrbRequestType.TRANSUNION_RWANDA, command);
+            jdbc.update("INSERT INTO crb_bureau_report (id, loan_id) VALUES (7, 1)");
+            attempts.complete(id, 7L);
+            return id;
+        });
+
+        assertEquals(List.of(new CrbVerificationAttempts.AttemptStatus(attemptId, CrbRequestType.TRANSUNION_RWANDA, "SUCCEEDED")),
+                attempts.latest(1L, 2L, 3L, true));
+        assertEquals(7L, jdbc.queryForObject("SELECT report_id FROM m_crb_verification_attempt WHERE id = ?", Long.class, attemptId));
     }
 
     private Long verify(CrbRequestType type, long loanId) {
-        return commandTransaction.execute(status -> {
+        return CrbDuplicateRequestGuard.retryOnStaleSnapshot(() -> commandTransaction.execute(status -> {
             jdbc.queryForObject("SELECT COUNT(*) FROM crb_bureau_report", Integer.class);
             return guard.acquire(type, loanId).orElseGet(() -> callBureau(type, loanId));
-        });
+        }));
     }
 
     private Long callBureau(CrbRequestType type, long loanId) {
@@ -175,16 +232,56 @@ class CrbDuplicateRequestGuardDbTest {
     }
 
     @Test
-    void aFailedBureauCallDoesNotBlockTheRetry() {
-        assertThrows(IllegalStateException.class, () -> commandTransaction.execute(status -> {
-            guard.acquire(CrbRequestType.TRANSUNION_RWANDA, 1L);
-            bureauCalls.incrementAndGet();
-            throw new IllegalStateException("bureau unavailable");
-        }));
+    void failedBureauCallSuppressesAnOverlappingSubmissionUntilTheWindowExpires() throws Exception {
+        var type = CrbRequestType.TRANSUNION_RWANDA;
+        var loan = mock(Loan.class);
+        when(loan.getId()).thenReturn(1L);
+        when(loan.getClientId()).thenReturn(2L);
+        when(loan.getOfficeId()).thenReturn(3L);
+        var user = mock(AppUser.class);
+        when(user.getId()).thenReturn(1L);
+        var context = mock(PlatformSecurityContext.class);
+        when(context.authenticatedUser()).thenReturn(user);
+        var attempts = new CrbVerificationAttempts(jdbc, commandTransaction.getTransactionManager(), context, 60L);
+        var command = JsonCommand.fromExistingCommand(5L, "{}", null, null, "LOAN", 1L, null, null, null, null, null);
+        var called = new CountDownLatch(1);
+        var fail = new CountDownLatch(1);
 
-        verify(CrbRequestType.TRANSUNION_RWANDA, 1L);
+        var first = pool.submit(() -> assertThrows(IllegalStateException.class,
+                () -> CrbDuplicateRequestGuard.retryOnStaleSnapshot(() -> commandTransaction.execute(status -> {
+                    jdbc.queryForObject("SELECT COUNT(*) FROM crb_bureau_report", Integer.class);
+                    guard.acquire(type, 1L);
+                    attempts.start(loan, type, command);
+                    bureauCalls.incrementAndGet();
+                    called.countDown();
+                    await(fail);
+                    throw new IllegalStateException("bureau unavailable");
+                }))));
+        try {
+            assertTrue(called.await(10, TimeUnit.SECONDS));
+            var duplicate = pool.submit(() -> assertThrows(GeneralPlatformDomainRuleException.class, () -> verify(type, 1L)));
+            fail.countDown();
+            first.get(10, TimeUnit.SECONDS);
+            duplicate.get(10, TimeUnit.SECONDS);
+        } finally {
+            fail.countDown();
+        }
+        assertEquals(1, bureauCalls.get());
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM m_crb_verification_attempt", Integer.class));
 
+        jdbc.update("UPDATE m_crb_verification_attempt SET finished_on_utc = ? WHERE loan_id = 1",
+                LocalDateTime.now(ZoneOffset.UTC).minusMinutes(2));
+        verify(type, 1L);
         assertEquals(2, bureauCalls.get());
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
     }
 
     @Test

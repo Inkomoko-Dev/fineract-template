@@ -38,6 +38,7 @@ public class TransUnionRwandaCrbReportData {
     private String requestNo;
     private String requester;
     private LocalDate createdOnDate;
+    private String createdOnUtc;
     private String personalCrn;
     private String dateOfBirth;
     private String fullName;

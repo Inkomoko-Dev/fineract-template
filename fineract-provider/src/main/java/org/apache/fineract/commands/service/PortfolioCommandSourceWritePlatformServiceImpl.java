@@ -42,6 +42,7 @@ import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRu
 import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
+import org.apache.fineract.infrastructure.creditbureau.service.CrbDuplicateRequestGuard;
 import org.apache.fineract.infrastructure.jobs.service.SchedulerJobRunnerReadService;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
 import org.apache.fineract.portfolio.client.domain.Client;
@@ -155,7 +156,8 @@ public class PortfolioCommandSourceWritePlatformServiceImpl implements Portfolio
     private CommandProcessingResult processCommand(final CommandWrapper wrapper, final JsonCommand command,
             final boolean isApprovedByChecker) {
         try {
-            return this.processAndLogCommandService.processAndLogCommand(wrapper, command, isApprovedByChecker);
+            return CrbDuplicateRequestGuard.retryOnStaleSnapshot(
+                    () -> this.processAndLogCommandService.processAndLogCommand(wrapper, command, isApprovedByChecker));
         } catch (final PessimisticLockingFailureException exception) {
             if (RescheduleLoansApiConstants.ENTITY_NAME.equals(wrapper.entityName()) && !wrapper.isBulkRescheduleResource()
                     && exception.getMostSpecificCause() instanceof SQLException sqlException

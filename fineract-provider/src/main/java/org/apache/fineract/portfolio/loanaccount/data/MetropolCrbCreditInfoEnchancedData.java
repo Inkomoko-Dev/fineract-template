@@ -31,6 +31,7 @@ public class MetropolCrbCreditInfoEnchancedData {
     private String apiCode;
     private String apiCodeDescription;
     private String applicationRefNo;
+    private String createdOnUtc;
     private String creditScore;
     private String delinquencyCode;
     private Boolean hasError;
