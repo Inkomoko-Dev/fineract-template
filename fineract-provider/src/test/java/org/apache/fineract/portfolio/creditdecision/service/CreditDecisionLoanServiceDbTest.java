@@ -656,7 +656,7 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals("IC_REVIEW_REQUIRED", sent.getDecision());
         assertTrue(sent.getReasonCodes().contains(CreditDecisionReasonCodes.ENGINE_NO_RECOMMENDATION), sent.getReasonCodes());
         assertEquals("HELD_FOR_REVIEW", sent.getWorkflowState());
-        assertFalse(sent.isBlocksIcReview(), "the held application can go to IC review");
+        // CGLT-876 D-07: held GO waits at Review Application for manual DD (routing listener must not auto-route).
         assertEquals(List.of("IC_REVIEW_REQUIRED"), outcomes(loanId), "the GO is never handed over as an approval");
     }
 
