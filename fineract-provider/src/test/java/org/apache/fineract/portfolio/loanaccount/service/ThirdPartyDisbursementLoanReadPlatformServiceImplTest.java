@@ -21,12 +21,38 @@ package org.apache.fineract.portfolio.loanaccount.service;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import java.math.BigDecimal;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanStatus;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionType;
 import org.junit.jupiter.api.Test;
 
 class ThirdPartyDisbursementLoanReadPlatformServiceImplTest {
+
+    @Test
+    void returnsTheHistoricalCancellationAsNonCash() throws SQLException {
+        final ResultSet row = mock(ResultSet.class);
+        when(row.getInt("transactionType")).thenReturn(LoanTransactionType.FUTURE_INTEREST_CANCELLATION.getValue());
+        when(row.getLong("transactionId")).thenReturn(3554241L);
+        when(row.findColumn("originalTransactionId")).thenReturn(2);
+        when(row.getLong(2)).thenReturn(3554240L);
+        when(row.getBigDecimal("amount")).thenReturn(new BigDecimal("682.59"));
+        when(row.getBigDecimal("interestPortion")).thenReturn(new BigDecimal("682.59"));
+
+        final var entry = ThirdPartyDisbursementLoanReadPlatformServiceImpl.mapRepayment(row);
+        assertEquals("FUTURE_INTEREST_CANCELLATION", entry.getTransactionType());
+        assertEquals(3554241L, entry.getTransactionId());
+        assertEquals(3554240L, entry.getOriginalTransactionId());
+        assertEquals(BigDecimal.ZERO, entry.getAmount());
+        assertEquals(BigDecimal.ZERO, entry.getInterestPortion());
+        assertEquals(new BigDecimal("682.59"), entry.getInterestCancelled());
+    }
 
     @Test
     void parsesNumericStatus() {

@@ -160,15 +160,21 @@ public class ThirdPartyDisbursementLoanReadPlatformServiceImpl implements ThirdP
                 .append("tr.amount as amount, tr.principal_portion_derived as principalPortion, ")
                 .append("tr.interest_portion_derived as interestPortion, tr.fee_charges_portion_derived as feePortion, ")
                 .append("tr.penalty_charges_portion_derived as penaltyPortion, tr.outstanding_loan_balance_derived as outstandingBalance, ")
-                .append("l.currency_code as currencyCode, tr.is_reversed as reversed, tr.is_reversal as reversalTransaction ")
+                .append("l.currency_code as currencyCode, tr.is_reversed as reversed, tr.is_reversal as reversalTransaction, ")
+                .append("tr.transaction_type_enum as transactionType ")
                 .append("from m_loan_transaction tr join m_loan l on l.id = tr.loan_id ")
                 .append("join m_product_loan lp on lp.id = l.product_id where l.id = ? ")
                 .append("and lp.enable_third_party_disbursement = true ")
-                .append("and upper(trim(l.third_party_disbursement_provider)) = ? ")
-                .append("and tr.transaction_type_enum = ? ");
+                .append("and upper(trim(l.third_party_disbursement_provider)) = ? ");
         params.add(loanId);
         params.add(normalizedProvider);
         params.add(LoanTransactionType.REPAYMENT.getValue());
+        if ("KIFIYA".equals(normalizedProvider)) {
+            sql.append("and tr.transaction_type_enum in (?, ?) ");
+            params.add(LoanTransactionType.FUTURE_INTEREST_CANCELLATION.getValue());
+        } else {
+            sql.append("and tr.transaction_type_enum = ? ");
+        }
         if (fromDate != null) {
             sql.append("and tr.transaction_date >= ? ");
             params.add(fromDate);
@@ -182,12 +188,20 @@ public class ThirdPartyDisbursementLoanReadPlatformServiceImpl implements ThirdP
         }
         sql.append("order by tr.transaction_date asc, tr.created_on_utc asc, tr.id asc ");
         sql.append(this.sqlGenerator.limit(safeLimit, safeOffset));
-        return this.paginationHelper.fetchPage(this.jdbcTemplate, sql.toString(), params.toArray(), (rs, rowNum) ->
-                new ThirdPartyDisbursementRepaymentData(rs.getLong("transactionId"), JdbcSupport.getLong(rs, "originalTransactionId"),
-                        JdbcSupport.getLocalDate(rs, "transactionDate"), rs.getBigDecimal("amount"),
-                        rs.getBigDecimal("principalPortion"), rs.getBigDecimal("interestPortion"), rs.getBigDecimal("feePortion"),
-                        rs.getBigDecimal("penaltyPortion"), rs.getBigDecimal("outstandingBalance"), rs.getString("currencyCode"),
-                        rs.getBoolean("reversed"), rs.getBoolean("reversalTransaction")));
+        return this.paginationHelper.fetchPage(this.jdbcTemplate, sql.toString(), params.toArray(),
+                (rs, rowNum) -> mapRepayment(rs));
+    }
+
+    static ThirdPartyDisbursementRepaymentData mapRepayment(final ResultSet rs) throws SQLException {
+        final LoanTransactionType type = LoanTransactionType.fromInt(rs.getInt("transactionType"));
+        final boolean cancellation = type.isFutureInterestCancellation();
+        final BigDecimal amount = rs.getBigDecimal("amount");
+        final BigDecimal interest = rs.getBigDecimal("interestPortion");
+        return new ThirdPartyDisbursementRepaymentData(rs.getLong("transactionId"), JdbcSupport.getLong(rs, "originalTransactionId"),
+                JdbcSupport.getLocalDate(rs, "transactionDate"), cancellation ? BigDecimal.ZERO : amount,
+                rs.getBigDecimal("principalPortion"), cancellation ? BigDecimal.ZERO : interest, rs.getBigDecimal("feePortion"),
+                rs.getBigDecimal("penaltyPortion"), rs.getBigDecimal("outstandingBalance"), rs.getString("currencyCode"),
+                rs.getBoolean("reversed"), rs.getBoolean("reversalTransaction"), type.name(), cancellation ? amount : null);
     }
 
     private String requireProvider(final String provider) {
