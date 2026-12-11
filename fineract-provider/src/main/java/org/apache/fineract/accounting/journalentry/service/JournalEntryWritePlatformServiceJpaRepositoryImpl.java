@@ -620,8 +620,10 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
 
             payload.addProperty("localIp", localIpAddress);
 
-            if (journalHookActive && !odooJournalDispatchClaim.claim(Long.valueOf(transactionId)))
+            if (journalHookActive && !odooJournalDispatchClaim.claim(Long.valueOf(transactionId))) {
+                log.info("Odoo idempotency match: loan transaction {} is already on its way to Odoo, webhook not sent", transactionId);
                 continue;
+            }
 
             postWebHook(payload,currentUser);
 

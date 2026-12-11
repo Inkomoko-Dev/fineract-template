@@ -1158,7 +1158,8 @@ public class OdooServiceImpl implements OdooService {
         LOG.debug("Number of Transactions to post: {}", loanTransactionNotPostedToOdooInstanceData.size());
         for (LoanTransactionNotPostedToOdooInstanceData transaction : loanTransactionNotPostedToOdooInstanceData) {
             if (!dispatchClaim.claim(transaction.getLoanTransactionId())) {
-                LOG.debug("Loan transaction {} is already on its way to Odoo, not sent again", transaction.getLoanTransactionId());
+                LOG.info("Odoo idempotency match: loan transaction {} is already on its way to Odoo, not sent again",
+                        transaction.getLoanTransactionId());
                 continue;
             }
             List<JournalEntry> JE = this.journalEntryRepository.findJournalEntriesByIsOddoPosted(false,
