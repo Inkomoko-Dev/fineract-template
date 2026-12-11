@@ -162,6 +162,7 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
     public void withdrawFromRedraw(Long accountId, CommandProcessingResultBuilder builderResult, LocalDate transactionDate,
             BigDecimal transactionAmount, PaymentDetail paymentDetail, String noteText, String txnExternalId) {
         var user = this.context.authenticatedUser();
+        this.loanRepositoryWrapper.assertRedrawOutsideSettlement(this.loanRepositoryWrapper.findOneForUpdate(accountId));
         final var loan = this.loanAccountAssembler.assembleFrom(accountId);
         checkClientOrGroupActive(loan);
         final var withdrawAmount = Money.of(loan.getCurrency(), transactionAmount);
@@ -524,6 +525,7 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
             final LocalDate transactionDate, final BigDecimal transactionAmount, final PaymentDetail paymentDetail, final String noteText,
             final String txnExternalId) {
         boolean isAccountTransfer = true;
+        this.loanRepositoryWrapper.assertRedrawOutsideSettlement(this.loanRepositoryWrapper.findOneForUpdate(accountId));
         final Loan loan = this.loanAccountAssembler.assembleFrom(accountId);
         checkClientOrGroupActive(loan);
         var currentUser = this.context.authenticatedUser();
@@ -724,6 +726,11 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
     @Override
     public CommandProcessingResultBuilder creditBalanceRefund(Long loanId, LocalDate transactionDate, BigDecimal transactionAmount,
             String noteText, String externalId) {
+        final Loan loan = this.loanRepositoryWrapper.findOneForUpdate(loanId);
+        if (loan.hasSettledStatus()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.excess.refund.controlled.workflow.required",
+                    "Use the controlled excess refund workflow for a settled loan.");
+        }
         return creditBalanceRefund(loanId, transactionDate, transactionAmount, noteText, externalId, null);
     }
 

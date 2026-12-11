@@ -1257,6 +1257,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         lock.lock();
         try {
             final AppUser currentUser = getAppUserIfPresent();
+            this.loanRepositoryWrapper.findOneForUpdate(loanId);
             final Loan loan = this.loanAssembler.assembleFrom(loanId);
             if (loan.getLoanStatus() != 300 && isRecoveryRepayment != true) {
                 throw new GeneralPlatformDomainRuleException("error.msg.loan.not.in.active.status.repayment.or.waiver.is.not.allowed",
@@ -1374,13 +1375,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 // Don't react to this exception because If messaging fails, RpPayment Transaction shouldn't rollback
             }
 
-            // CGLT-592: only sweep a genuine overpayment into the redraw account once the loan is fully
-            // settled. Sweeping a transient/false surplus while a balance is still outstanding creates a
-            // spurious deposit redraw that then flips an active loan to OVERPAID (closed with arrears).
-            if (loan.isGenuineOverpaymentReadyForRedraw()) {
-                loanRepositoryWrapper.updateRedrawAmount(loan, currentUser, loanId, loan.getTotalOverpaid(), true, transactionDate,
-                        paymentDetail);
-            }
+            // Settlement surplus remains in overpayment liability for the controlled refund workflow.
             // update account to cache these value. They will be used on GLIM Overview Table and used to post Loan
             // Account
             // to CRB TransUnion
