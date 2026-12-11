@@ -39,4 +39,6 @@ public class ThirdPartyDisbursementRepaymentData {
     private final String currencyCode;
     private final boolean reversed;
     private final boolean reversalTransaction;
+    private final String transactionType;
+    private final BigDecimal interestCancelled;
 }

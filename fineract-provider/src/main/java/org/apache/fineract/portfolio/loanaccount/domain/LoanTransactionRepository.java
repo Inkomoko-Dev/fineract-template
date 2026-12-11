@@ -20,12 +20,26 @@ package org.apache.fineract.portfolio.loanaccount.domain;
 
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Optional;
+import javax.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 public interface LoanTransactionRepository extends JpaRepository<LoanTransaction, Long>, JpaSpecificationExecutor<LoanTransaction> {
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+            select tx from LoanTransaction tx
+            where tx.id = :transactionId and tx.loan.id = :loanId
+                and tx.typeOf = :#{#type.value} and tx.reversed = false and tx.reversalTransaction = false
+                and upper(trim(tx.loan.thirdPartyDisbursementProvider)) = :provider
+                and tx.loan.loanProduct.enableThirdPartyDisbursement = true
+            """)
+    Optional<LoanTransaction> findActivePartnerTransactionForUpdate(@Param("loanId") Long loanId,
+            @Param("transactionId") Long transactionId, @Param("provider") String provider, @Param("type") LoanTransactionType type);
 
     @Query("select tx from LoanTransaction tx where tx.loan.id = :loanId AND tx.typeOf = 2 ORDER BY tx.id DESC")
     List<LoanTransaction> findLastLoanTransaction(@Param("loanId") Long loanId);
