@@ -6678,6 +6678,16 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
                 && totalOutstandingAmount.compareTo(BigDecimal.ZERO) == 0;
     }
 
+    public boolean hasSettledStatus() {
+        return status().isOverpaid() || status().isClosedObligationsMet();
+    }
+
+    public boolean isSettledForExcessRefund() {
+        return hasSettledStatus() && this.summary != null && this.summary.getTotalOutstanding() != null
+                && this.summary.getTotalOutstanding().signum() == 0
+                && getRepaymentScheduleInstallments().stream().allMatch(installment -> installment.getTotalOutstanding(getCurrency()).isZero());
+    }
+
     public void updateIsInterestRecalculationEnabled() {
         this.loanRepaymentScheduleDetail.updateIsInterestRecalculationEnabled(isInterestRecalculationEnabledForProduct());
     }

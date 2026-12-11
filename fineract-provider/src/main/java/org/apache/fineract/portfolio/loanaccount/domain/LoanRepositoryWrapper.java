@@ -273,8 +273,21 @@ public class LoanRepositoryWrapper {
         return loan;
     }
 
+    public BigDecimal retrieveRedrawBalance(final Long loanId) {
+        return this.loanRedrawAccountRepository.findByLoanId(loanId).map(LoanRedrawAccount::getRedrawBalance)
+                .orElse(BigDecimal.ZERO);
+    }
+
+    public void assertRedrawOutsideSettlement(final Loan loan) {
+        if (loan.hasSettledStatus()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.excess.refund.redraw.reconciliation.required",
+                    "Settled-loan redraw is on hold. Finance must reconcile the balance before payout.");
+        }
+    }
+
     public void updateRedrawAmount(Loan loan, AppUser user, Long loanId, BigDecimal transactionAmount, final boolean isDeposit,
             LocalDate transactionDate, PaymentDetail paymentDetail) {
+        assertRedrawOutsideSettlement(loan);
         if (isDeposit && this.loanExcessRefundRepository.existsByLoanIdAndStatusEnumIn(loanId,
                 LoanExcessRefundStatus.openStatusEnumValues())) {
             throw new GeneralPlatformDomainRuleException("error.msg.excess.refund.blocks.deposit.redraw",

@@ -396,11 +396,21 @@ public class ExcessRefundWritePlatformService {
     }
 
     private void validateOverpaymentAmount(final Loan loan, final BigDecimal amount) {
+        if (!loan.isSettledForExcessRefund()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.excess.refund.loan.not.settled",
+                    "The loan must be fully settled before an excess refund can proceed.");
+        }
+        final BigDecimal redraw = this.loanRepository.retrieveRedrawBalance(loan.getId());
+        if (redraw.signum() > 0) {
+            throw new GeneralPlatformDomainRuleException("error.msg.excess.refund.redraw.reconciliation.required",
+                    "This loan has a redraw balance. Finance must reconcile it before an excess refund can proceed.");
+        }
         final BigDecimal overpaid = loan.getTotalOverpaid() == null ? BigDecimal.ZERO : loan.getTotalOverpaid();
         if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0 || amount.compareTo(overpaid) > 0) {
             throw new GeneralPlatformDomainRuleException("error.msg.excess.refund.insufficient.overpayment",
                     "Refund amount must be > 0 and <= loan overpayment (" + overpaid + ").");
         }
+        this.glPoster.assertLiabilityAvailable(loan, amount);
     }
 
     private void assertNoOpenRefund(final Long loanId) {

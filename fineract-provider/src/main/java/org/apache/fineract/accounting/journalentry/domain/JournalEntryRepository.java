@@ -18,6 +18,7 @@
  */
 package org.apache.fineract.accounting.journalentry.domain;
 
+import java.math.BigDecimal;
 import java.util.List;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
@@ -26,6 +27,14 @@ import org.springframework.data.repository.query.Param;
 
 public interface JournalEntryRepository
         extends JpaRepository<JournalEntry, Long>, JpaSpecificationExecutor<JournalEntry>, JournalEntryRepositoryCustom {
+
+    @Query(value = """
+            SELECT COALESCE(SUM(CASE WHEN j.type_enum = 1 THEN j.amount ELSE -j.amount END), 0)
+            FROM acc_gl_journal_entry j
+            JOIN m_loan_transaction t ON t.id = j.loan_transaction_id
+            WHERE t.loan_id = :loanId AND j.account_id = :accountId
+            """, nativeQuery = true)
+    BigDecimal calculateLoanLiabilityBalance(@Param("loanId") Long loanId, @Param("accountId") Long accountId);
 
     @Query("select journalEntry from JournalEntry journalEntry where journalEntry.transactionId= :transactionId and journalEntry.reversed=false and journalEntry.manualEntry=true")
     List<JournalEntry> findUnReversedManualJournalEntriesByTransactionId(@Param("transactionId") String transactionId);

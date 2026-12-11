@@ -161,6 +161,37 @@ class ExcessRefundWritePlatformServiceTest {
     }
 
     @Test
+    void rejectsActiveLoanEvenWithAnAdvance() {
+        final Loan loan = org.mockito.Mockito.mock(Loan.class);
+        when(this.loanRepository.findOneForUpdate(5L)).thenReturn(loan);
+        when(loan.getOfficeId()).thenReturn(1L);
+        when(this.officeHierarchyService.validateUserAccessToOffice(this.checker, 1L)).thenReturn(true);
+
+        assertThatThrownBy(() -> this.service.create(createRequest())).hasMessageContaining("fully settled");
+        verify(this.refundRepository, never()).saveAndFlush(any());
+    }
+
+    @Test
+    void blocksSettledLoanWithLegacyRedrawBeforeCreatingRefund() {
+        final Loan loan = org.mockito.Mockito.mock(Loan.class);
+        when(this.loanRepository.findOneForUpdate(5L)).thenReturn(loan);
+        when(loan.getId()).thenReturn(5L);
+        when(loan.getOfficeId()).thenReturn(1L);
+        when(loan.isSettledForExcessRefund()).thenReturn(true);
+        when(this.officeHierarchyService.validateUserAccessToOffice(this.checker, 1L)).thenReturn(true);
+        when(this.loanRepository.retrieveRedrawBalance(5L)).thenReturn(new BigDecimal("500"));
+
+        assertThatThrownBy(() -> this.service.create(createRequest())).hasMessageContaining("Finance must reconcile");
+        verify(this.refundRepository, never()).saveAndFlush(any());
+    }
+
+    private JsonCommand createRequest() {
+        final String json = "{\"loanId\":5,\"amount\":500,\"locale\":\"en\"}";
+        return JsonCommand.fromExistingCommand(1L, json, JsonParser.parseString(json), new FromJsonHelper(),
+                "EXCESS_REFUND", null, null, null, null, null, null, null, null, null, null, null);
+    }
+
+    @Test
     void sendToPaymentHubKeepsClaimPendingWhenSubmitThrows() throws Exception {
         final LoanExcessRefund refund = new LoanExcessRefund();
         setEntityId(refund, 20L);
@@ -180,6 +211,8 @@ class ExcessRefundWritePlatformServiceTest {
         final Loan loan = org.mockito.Mockito.mock(Loan.class);
         when(loan.getOfficeId()).thenReturn(1L);
         when(this.loanRepository.findOneWithNotFoundDetection(5L)).thenReturn(loan);
+        when(loan.isSettledForExcessRefund()).thenReturn(true);
+        when(loanRepository.retrieveRedrawBalance(loan.getId())).thenReturn(BigDecimal.ZERO);
         when(loan.getTotalOverpaid()).thenReturn(new BigDecimal("100.00"));
         when(this.loanRepository.findOneForUpdate(5L)).thenReturn(loan);
         when(this.officeHierarchyService.validateUserAccessToOffice(this.checker, 1L)).thenReturn(true);
@@ -224,6 +257,8 @@ class ExcessRefundWritePlatformServiceTest {
 
         final Loan loan = org.mockito.Mockito.mock(Loan.class);
         when(loan.getOfficeId()).thenReturn(1L);
+        when(loan.isSettledForExcessRefund()).thenReturn(true);
+        when(loanRepository.retrieveRedrawBalance(loan.getId())).thenReturn(BigDecimal.ZERO);
         when(loan.getTotalOverpaid()).thenReturn(new BigDecimal("100.00"));
         when(this.loanRepository.findOneForUpdate(5L)).thenReturn(loan);
         when(this.loanRepository.findOneWithNotFoundDetection(5L)).thenReturn(loan);

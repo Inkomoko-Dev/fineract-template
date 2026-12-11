@@ -60,6 +60,7 @@ import org.apache.fineract.accounting.provisioning.domain.ProvisioningEntry;
 import org.apache.fineract.accounting.rule.domain.AccountingRule;
 import org.apache.fineract.accounting.rule.domain.AccountingRuleRepository;
 import org.apache.fineract.accounting.rule.exception.AccountingRuleNotFoundException;
+import org.apache.fineract.infrastructure.Odoo.OdooService;
 import org.apache.fineract.infrastructure.core.api.JsonCommand;
 import org.apache.fineract.infrastructure.core.data.ApiParameterError;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
@@ -91,6 +92,7 @@ import org.apache.fineract.portfolio.loanaccount.service.EntityDisbursementDefau
 import org.apache.fineract.portfolio.paymentdetail.domain.PaymentDetail;
 import org.apache.fineract.portfolio.paymentdetail.service.PaymentDetailWritePlatformService;
 import org.apache.fineract.useradministration.domain.AppUser;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -140,9 +142,10 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
     private final LoanTransactionRepository loanTransactionRepository;
     private final EntityDisbursementDefaultsService entityDisbursementDefaultsService;
     private final ClientAddressLocationValidator clientAddressLocationValidator;
+    private final ObjectProvider<OdooService> odooService;
 
     // transaction types createJournalEntriesForLoan actually posts to Odoo, shared with the real-time notifier below
-    private static final List<Long> ODOO_POSTABLE_TRANSACTION_TYPES = Arrays.asList(1L, 2L, 4L, 5L, 6L, 8L, 9L, 10L, 19L, 26L, 27L, 31L, 33L);
+    private static final List<Long> ODOO_POSTABLE_TRANSACTION_TYPES = Arrays.asList(1L, 2L, 4L, 5L, 6L, 8L, 9L, 10L, 19L, 20L, 26L, 27L, 31L, 33L);
 
     @Value("${app.local-ip}")
     private String localIpAddress;
@@ -544,6 +547,12 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
             // a waiver alongside a reversal and a replacement for every repayment it reallocates.
             if(!ODOO_POSTABLE_TRANSACTION_TYPES.contains(paymentTypeId.id()))
                 continue; // not a transaction to post
+
+            if (LoanTransactionType.CREDIT_BALANCE_REFUND.getValue().longValue() == paymentTypeId.id()) {
+                // Keep real-time refunds on the same journal delivery path as the scheduled retry.
+                this.odooService.getObject().postJournalEntryToOddoTask(Long.valueOf(transactionId));
+                continue;
+            }
 
             List<JournalEntry> journalEntries = glJournalEntryRepository.findJournalEntriesByLoanTransactionId("L" + transactionId);
 
