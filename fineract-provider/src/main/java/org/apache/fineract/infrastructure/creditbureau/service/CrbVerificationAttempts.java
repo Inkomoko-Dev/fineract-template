@@ -79,10 +79,8 @@ public class CrbVerificationAttempts {
 
             @Override
             public void afterCompletion(int status) {
-                // A completed report changes this row inside the committing report transaction.
-                // Any remaining pending row belongs to an attempt that ended without a saved report.
-                try {
-                    independentTransaction.executeWithoutResult(transaction -> {
+                if (status != STATUS_COMMITTED) {
+                    finalizeAttempt(id, () -> {
                         LocalDateTime finished = now();
                         jdbc.update("""
                                 UPDATE m_crb_verification_attempt
@@ -91,8 +89,6 @@ public class CrbVerificationAttempts {
                                 WHERE id = ? AND status = 'PENDING'
                                 """, finished, finished, id);
                     });
-                } catch (RuntimeException e) {
-                    LOG.warn("Could not finalize CRB attempt {} ({})", id, e.getClass().getSimpleName());
                 }
             }
         });
@@ -100,11 +96,28 @@ public class CrbVerificationAttempts {
     }
 
     public void complete(String id, long reportId) {
-        jdbc.update("""
-                UPDATE m_crb_verification_attempt
-                SET status = 'SUCCEEDED', report_id = ?, finished_on_utc = ?
-                WHERE id = ? AND status = 'PENDING'
-                """, reportId, now(), id);
+        // The pending row was committed independently after the command snapshot started. Update it only after the report commits.
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+
+            @Override
+            public void afterCompletion(int status) {
+                if (status == STATUS_COMMITTED) {
+                    finalizeAttempt(id, () -> jdbc.update("""
+                            UPDATE m_crb_verification_attempt
+                            SET status = 'SUCCEEDED', report_id = ?, finished_on_utc = ?
+                            WHERE id = ? AND status = 'PENDING'
+                            """, reportId, now(), id));
+                }
+            }
+        });
+    }
+
+    private void finalizeAttempt(String id, Runnable update) {
+        try {
+            independentTransaction.executeWithoutResult(transaction -> update.run());
+        } catch (RuntimeException e) {
+            LOG.warn("Could not finalize CRB attempt {} ({})", id, e.getClass().getSimpleName());
+        }
     }
 
     /** Associates a report reused by a deliberate verification with the requesting application. */
