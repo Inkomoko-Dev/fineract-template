@@ -1308,6 +1308,59 @@ class CreditDecisionLoanServiceDbTest {
     }
 
     @Test
+    void aResendFromFailedWithADecidedRequestIdMintsAFreshId() {
+        // CGLT-877 D-16 (partly-fixed bounce): FAILED that still holds a requestId which already got a decision must
+        // not reuse that id — otherwise every Send conflicts and the "send again" note just loops.
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"decisionId\":\"dec_failed_loop\",\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":\"proceed\","
+                + "\"score\":720}"));
+        final LoanDecisionData first = service.send(loanId);
+        final String firstRequestId = first.getRequestId();
+        assertEquals(CreditDecisionLoanData.DECIDED, first.getRequestStatus());
+
+        jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, decision = NULL, score = NULL, decision_id = NULL, "
+                + "error_message = ?, assessment_status = ?, workflow_state = ? WHERE loan_id = ?",
+                CreditDecisionLoanData.FAILED, "This application has no current decision to keep; send again.",
+                CreditDecisionEngineReply.STATUS_FAILED, "BLOCKED_CONFLICT", loanId);
+        assertEquals(firstRequestId,
+                jdbc.queryForObject("SELECT request_id FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId));
+
+        engine.script.add(reply("{\"decisionId\":\"dec_after_failed\",\"recommendation\":\"IC_REVIEW_REQUIRED\",\"recommendedAction\":\"review\","
+                + "\"score\":610}"));
+        final LoanDecisionData second = service.send(loanId);
+
+        assertNotEquals(firstRequestId, second.getRequestId(), "FAILED resend must mint a new requestId: " + second.getRequestId());
+        assertEquals(CreditDecisionLoanData.DECIDED, second.getRequestStatus());
+        assertEquals("IC_REVIEW_REQUIRED", second.getDecision());
+        assertEquals("dec_after_failed", second.getDecisionId());
+        assertNull(second.getErrorMessage());
+    }
+
+    @Test
+    void aResendFromSentWithADecidedRequestIdMintsAFreshId() {
+        // CGLT-877 D-16: SENT that still holds a requestId which already got a decision must mint a new id on Send.
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"decisionId\":\"dec_sent_loop\",\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":\"proceed\","
+                + "\"score\":720}"));
+        final LoanDecisionData first = service.send(loanId);
+        final String firstRequestId = first.getRequestId();
+
+        jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, decision = NULL, score = NULL, decision_id = NULL, "
+                + "error_message = NULL, assessment_status = NULL, workflow_state = ? WHERE loan_id = ?",
+                CreditDecisionLoanData.SENT, "HANDED_OFF", loanId);
+
+        engine.script.add(reply("{\"decisionId\":\"dec_after_sent\",\"recommendation\":\"IC_REVIEW_REQUIRED\",\"recommendedAction\":\"review\","
+                + "\"score\":615}"));
+        final LoanDecisionData second = service.send(loanId);
+
+        assertNotEquals(firstRequestId, second.getRequestId(), "SENT resend must mint a new requestId");
+        assertEquals(CreditDecisionLoanData.DECIDED, second.getRequestStatus());
+        assertEquals("IC_REVIEW_REQUIRED", second.getDecision());
+        assertEquals("dec_after_sent", second.getDecisionId());
+        assertNull(second.getErrorMessage());
+    }
+
+    @Test
     void revalidationHoldsAutoApproveWhenArrearsExceedTolerance() {
         final long loanId = readyApplication();
         engine.script.add(reply("{\"recommendation\":\"AUTO_APPROVE\",\"score\":720}"));
