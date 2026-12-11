@@ -25,6 +25,7 @@ import java.time.ZoneOffset;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
+import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.creditbureau.data.CrbRequestType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,6 +33,7 @@ import org.springframework.core.env.Environment;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.TransientDataAccessException;
+import org.springframework.dao.support.DataAccessUtils;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -81,6 +83,19 @@ public class CrbDuplicateRequestGuard {
             LOG.info("CRB {} request for loan {} not sent: report {} completed at {} UTC is within the {}s duplicate window", type, loanId,
                     lastReportId, lastCompletedOn, windowSeconds);
             return Optional.of(lastReportId);
+        }
+        // While holding the guard lock, read committed attempts from a fresh transaction. The waiting command's snapshot
+        // may predate the previous attempt, and its completion callback may still be turning PENDING into a failure.
+        LocalDateTime previousUnsuccessfulAttempt = newTransaction.execute(status -> DataAccessUtils.singleResult(jdbcTemplate.query("""
+                SELECT CASE WHEN status <> 'SUCCEEDED' THEN COALESCE(finished_on_utc, deadline_on_utc) END
+                FROM m_crb_verification_attempt
+                WHERE request_type = ? AND loan_id = ?
+                ORDER BY started_on_utc DESC, id DESC LIMIT 1
+                """, (rs, row) -> toLocalDateTime(rs.getTimestamp(1)), type.name(), loanId)));
+        if (previousUnsuccessfulAttempt != null && !previousUnsuccessfulAttempt.plusSeconds(windowSeconds).isBefore(now())) {
+            LOG.info("CRB {} request for loan {} not sent: a recent attempt has no confirmed result", type, loanId);
+            throw new GeneralPlatformDomainRuleException("error.msg.crb.verification.retry.too.soon",
+                    "A recent CRB verification has no confirmed result. Wait before trying again.");
         }
         LOG.info("CRB {} request for loan {} sent to the bureau", type, loanId);
         return Optional.empty();
