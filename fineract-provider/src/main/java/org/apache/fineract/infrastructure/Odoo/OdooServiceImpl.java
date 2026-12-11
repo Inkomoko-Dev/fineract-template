@@ -158,6 +158,8 @@ public class OdooServiceImpl implements OdooService {
     private ObjectProvider<ClientEventPublisher> clientEventPublisher;
     @Autowired
     private LogReporter logReporter;
+    @Autowired
+    private OdooJournalDispatchClaim dispatchClaim;
     private ClientRepositoryWrapper clientRepository;
     private ConfigurationDomainService configurationDomainService;
 
@@ -624,14 +626,25 @@ public class OdooServiceImpl implements OdooService {
         LOG.debug("Journal Entry to Odoo {}", journalEntryToOdooData);
         String jsonPayload = convertRequestPayloadToJson(journalEntryToOdooData);
         LOG.debug("Journal Entry to Odoo JSON Payload {}", jsonPayload);
-        if (integrationLayerEnabled) {
-            // ASYNC: entries stay unposted until the outcome listener applies Odoo's response
-            if ("ASYNC".equalsIgnoreCase(integrationLayerDeliveryMode)) {
-                return publishJournalEntryEvent(loanTransactionId, jsonPayload);
+        try {
+            if (integrationLayerEnabled) {
+                // ASYNC: entries stay unposted until the outcome listener applies Odoo's response
+                if ("ASYNC".equalsIgnoreCase(integrationLayerDeliveryMode)) {
+                    return publishJournalEntryEvent(loanTransactionId, jsonPayload);
+                }
+                return sendRequestViaIntegrationLayer(jsonPayload);
             }
-            return sendRequestViaIntegrationLayer(jsonPayload);
+            return sendRequest(jsonPayload);
+        } catch (IOException | RuntimeException e) {
+            throw new OdooDispatchAttemptedException(e);
         }
-        return sendRequest(jsonPayload);
+    }
+
+    static final class OdooDispatchAttemptedException extends RuntimeException {
+
+        OdooDispatchAttemptedException(final Exception cause) {
+            super(cause.getMessage(), cause);
+        }
     }
 
     /**
@@ -844,6 +857,9 @@ public class OdooServiceImpl implements OdooService {
             }
         } else {
             LOG.debug("Loan Transaction Not Posted to Odoo - Code:{} - Message: {}", responseCode, responseMessage);
+            if (transactionId.matches("\\d+")) {
+                dispatchClaim.release(Long.valueOf(transactionId));
+            }
             for (JournalEntry je : journalEntries) {
                 je.setOdooResponse(responseCode + ": " + responseMessage);
                 toSave.add(je);
@@ -1141,6 +1157,10 @@ public class OdooServiceImpl implements OdooService {
 
         LOG.debug("Number of Transactions to post: {}", loanTransactionNotPostedToOdooInstanceData.size());
         for (LoanTransactionNotPostedToOdooInstanceData transaction : loanTransactionNotPostedToOdooInstanceData) {
+            if (!dispatchClaim.claim(transaction.getLoanTransactionId())) {
+                LOG.debug("Loan transaction {} is already on its way to Odoo, not sent again", transaction.getLoanTransactionId());
+                continue;
+            }
             List<JournalEntry> JE = this.journalEntryRepository.findJournalEntriesByIsOddoPosted(false,
                     transaction.getLoanTransactionId());
             postJournalEntries(errors, JE, transaction.getLoanTransactionId(), transaction.getTransactionType(),
@@ -1231,6 +1251,7 @@ public class OdooServiceImpl implements OdooService {
             try {
 
                 if (journalEntryDebitCredit.size() < 2) {
+                    dispatchClaim.release(loanTransactionId);
                     logReporter.odooSyncFailed("JOURNALENTRY", loanTransactionId,
                             "Transaction has a single unposted journal line, not sent to Odoo");
                 } else {
@@ -1253,6 +1274,7 @@ public class OdooServiceImpl implements OdooService {
                         }
                     }
                     else {
+                        dispatchClaim.release(loanTransactionId);
                         Throwable throwable = new Throwable("Posting to odoo failed: "+ message);
                         LOG.error("Error occurred while Posting Journals to Odoo with Loan Transaction Id  " + loanTransactionId + " and Type "
                                 + transactionType + message);
@@ -1260,7 +1282,12 @@ public class OdooServiceImpl implements OdooService {
                         logReporter.odooSyncFailed("JOURNALENTRY", loanTransactionId, "Posting to odoo failed: " + message);
                     }
                 }
-            } catch (Exception e) {
+            } catch (Exception caught) {
+                final boolean sent = caught instanceof OdooDispatchAttemptedException;
+                if (!sent) {
+                    dispatchClaim.release(loanTransactionId);
+                }
+                final Throwable e = sent ? caught.getCause() : caught;
                 Throwable realCause = e;
                 if (e.getCause() != null) {
                     realCause = e.getCause();
