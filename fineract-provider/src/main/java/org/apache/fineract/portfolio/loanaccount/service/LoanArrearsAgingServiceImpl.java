@@ -96,9 +96,7 @@ public class LoanArrearsAgingServiceImpl implements LoanArrearsAgingService {
     @Override
     @CronTarget(jobName = JobName.UPDATE_LOAN_ARREARS_AGEING)
     public void updateLoanArrearsAgeingDetails() {
-
-        this.jdbcTemplate.execute("truncate table m_loan_arrears_aging");
-
+        // Upsert then delete stale rows — never truncate, so readers never see an empty mid-job window.
         List<String> insertStatements = updateLoanArrearsAgeingDetailsWithOriginalSchedule();
         insertStatements.add(0, upsertCurrentScheduleArrears(currentScheduleArrearsSelect(false)));
         insertStatements.stream().forEach(statement -> log.info("Insert statement : {}", statement));
@@ -108,7 +106,13 @@ public class LoanArrearsAgingServiceImpl implements LoanArrearsAgingService {
             result += i;
         }
 
-        log.info("{}: Records affected by updateLoanArrearsAgeingDetails: {}", ThreadLocalContextUtil.getTenant().getName(), result);
+        final int staleInactive = this.jdbcTemplate.update(
+                "DELETE FROM m_loan_arrears_aging WHERE loan_id NOT IN (SELECT id FROM m_loan WHERE loan_status_id = 300)");
+        final int staleCleared = this.jdbcTemplate.update("DELETE a FROM m_loan_arrears_aging a WHERE NOT EXISTS ("
+                + "SELECT 1 FROM m_loan_repayment_schedule mr WHERE mr.loan_id = a.loan_id AND mr.completed_derived IS FALSE "
+                + "AND mr.duedate < " + sqlGenerator.subDate(sqlGenerator.currentBusinessDate(), "0", "day") + ")");
+        log.info("{}: Records affected by updateLoanArrearsAgeingDetails: {}, staleInactiveRemoved={}, staleClearedRemoved={}",
+                ThreadLocalContextUtil.getTenant().getName(), result, staleInactive, staleCleared);
     }
 
     @Override
@@ -369,6 +373,12 @@ public class LoanArrearsAgingServiceImpl implements LoanArrearsAgingService {
         BigDecimal totalOverDue = principalOverdue.add(interestOverdue).add(feeOverdue).add(penaltyOverdue);
         insertStatementBuilder.append(totalOverDue).append(",'");
         insertStatementBuilder.append(this.formatter.format(overDueSince)).append("')");
+        insertStatementBuilder.append(" ON DUPLICATE KEY UPDATE principal_overdue_derived = VALUES(principal_overdue_derived), ")
+                .append("interest_overdue_derived = VALUES(interest_overdue_derived), ")
+                .append("fee_charges_overdue_derived = VALUES(fee_charges_overdue_derived), ")
+                .append("penalty_charges_overdue_derived = VALUES(penalty_charges_overdue_derived), ")
+                .append("total_overdue_derived = VALUES(total_overdue_derived), ")
+                .append("overdue_since_date_derived = VALUES(overdue_since_date_derived)");
         return insertStatementBuilder.toString();
     }
 

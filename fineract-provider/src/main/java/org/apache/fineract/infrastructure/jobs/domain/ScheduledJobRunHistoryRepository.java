@@ -18,8 +18,10 @@
  */
 package org.apache.fineract.infrastructure.jobs.domain;
 
+import java.util.Date;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -28,5 +30,17 @@ public interface ScheduledJobRunHistoryRepository
 
     @Query("select max(sjrh.version) from ScheduledJobRunHistory sjrh where sjrh.scheduledJobDetail.jobKey = :jobKey")
     Long findMaxVersionByJobKey(@Param("jobKey") String jobKey);
+
+    @Query("select max(sjrh.version) from ScheduledJobRunHistory sjrh where sjrh.scheduledJobDetail.id = :jobId")
+    Long findMaxVersionByJobId(@Param("jobId") Long jobId);
+
+    @Modifying
+    @Query("update ScheduledJobDetail j set j.lastRunHistoryId = null where j.lastRunHistoryId in "
+            + "(select h.id from ScheduledJobRunHistory h where h.endTime < :cutoff)")
+    int clearLastRunHistoryBefore(@Param("cutoff") Date cutoff);
+
+    @Modifying
+    @Query("delete from ScheduledJobRunHistory h where h.endTime < :cutoff")
+    int deleteOlderThan(@Param("cutoff") Date cutoff);
 
 }

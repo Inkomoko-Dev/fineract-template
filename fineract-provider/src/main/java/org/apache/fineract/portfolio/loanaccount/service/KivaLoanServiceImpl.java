@@ -124,6 +124,8 @@ public class KivaLoanServiceImpl implements KivaLoanService {
     public static final String FORM_URL_CONTENT_TYPE = "Content-Type";
     public static final String LOAN_STATUS = "payingBack";
     public static final Integer INITIAL_LOAN_LIMIT = 100;
+    private static final int KIVA_LOAN_POST_BATCH_SIZE = 200;
+    private static final int KIVA_REPAYMENT_POST_BATCH_SIZE = 100;
     public static final String LOAN_USE = "loanUse";
     public static final Integer DESCRIPTION_LANGUAGE_ID = 1;
 
@@ -178,19 +180,12 @@ public class KivaLoanServiceImpl implements KivaLoanService {
         final AppUser currentUser = this.context.authenticatedUser();
         final String batchId = UUID.randomUUID().toString();
         final LocalDate date = LocalDate.now(ZoneId.systemDefault());
-        List<Loan> loanList = loanRepository.findLoanAccountsToBePostedToKiva();
 
         String accessToken;
         try {
             accessToken = requestKivaAccessToken();
         } catch (Exception e) {
             log.error("Authentication to KIVA has failed", e);
-            if (!CollectionUtils.isEmpty(loanList)) {
-                for (Loan loan : loanList) {
-                    saveKivaPostingLogger(loan, batchId, false, STAGE_AUTHENTICATION, CATEGORY_KIVA_AUTHENTICATION_FAILED, null,
-                            getExceptionMessage(e), null, currentUser, date);
-                }
-            }
             throw new RuntimeException(new JobExecutionException(List.<Throwable>of(e)));
         }
 
@@ -200,12 +195,20 @@ public class KivaLoanServiceImpl implements KivaLoanService {
         notPictured.add(Boolean.TRUE);
 
         ArrayList<KivaLoanExceptions> kivaLoanExceptions = new ArrayList<>();
-
         List<Throwable> jobFailingExceptions = new ArrayList<>();
 
-        LOG.info("Posting this Loan Account To Kiva And Size = = > " + loanList.size());
-        if (!CollectionUtils.isEmpty(loanList)) {
+        long afterId = 0L;
+        int totalFetched = 0;
+        while (true) {
+            final List<Loan> loanList = loanRepository.findLoanAccountsToBePostedToKivaAfterId(afterId,
+                    org.springframework.data.domain.PageRequest.of(0, KIVA_LOAN_POST_BATCH_SIZE));
+            if (CollectionUtils.isEmpty(loanList)) {
+                break;
+            }
+            totalFetched += loanList.size();
+            LOG.info("Posting Loan Accounts To Kiva batch fetched={}, afterId={}, totalSoFar={}", loanList.size(), afterId, totalFetched);
             for (Loan loan : loanList) {
+                afterId = loan.getId();
                 String loanToKiva = null;
                 try {
                     kivaLoanAccounts.clear();
@@ -237,22 +240,22 @@ public class KivaLoanServiceImpl implements KivaLoanService {
                     jobFailingExceptions.add(e);
                 }
             }
-            if (!CollectionUtils.isEmpty(kivaLoanExceptions)) {
-                try {
-                    postKivaExceptions(kivaLoanExceptions);
-                } catch (Exception e) {
-                    log.error("Could not post Kiva record errors to external service", e);
-                    if (!CollectionUtils.isEmpty(jobFailingExceptions)) {
-                        jobFailingExceptions.add(e);
-                    }
+        }
+        if (!CollectionUtils.isEmpty(kivaLoanExceptions)) {
+            try {
+                postKivaExceptions(kivaLoanExceptions);
+            } catch (Exception e) {
+                log.error("Could not post Kiva record errors to external service", e);
+                if (!CollectionUtils.isEmpty(jobFailingExceptions)) {
+                    jobFailingExceptions.add(e);
                 }
             }
-            if (!CollectionUtils.isEmpty(jobFailingExceptions)) {
-                try {
-                    throw new JobExecutionException(jobFailingExceptions);
-                } catch (JobExecutionException e) {
-                    throw new RuntimeException(e);
-                }
+        }
+        if (!CollectionUtils.isEmpty(jobFailingExceptions)) {
+            try {
+                throw new JobExecutionException(jobFailingExceptions);
+            } catch (JobExecutionException e) {
+                throw new RuntimeException(e);
             }
         }
     }
@@ -488,8 +491,8 @@ public class KivaLoanServiceImpl implements KivaLoanService {
     public void postLoanRepaymentsToKiva() throws JobExecutionException {
         // Authenticate to KIVA
         String accessToken = authenticateToKiva();
-        // Reset this table to receive new loan data
-        kivaLoanAwaitingApprovalRepository.deleteAll();
+        // Run-scoped staging: write the new run first, then drop other runs so readers never see an empty wipe window.
+        final String stagingRunId = UUID.randomUUID().toString();
         // Get Loan Accounts expecting repayment from KIVA
         KivaLoanAwaitingRepaymentData intialKivaLoanRequest = getLoanAccountsReadyForRepayments(accessToken, 1, 0, LOAN_STATUS);
         log.info("Kiva Loan Waiting Repayment" + intialKivaLoanRequest.toString());
@@ -504,12 +507,14 @@ public class KivaLoanServiceImpl implements KivaLoanService {
                 log.info("Kiva Loan Waiting Repayment-- Page - - " + page + " - Offset - " + offset + "  ** "
                         + kivaLoanAwaitingRepaymentData.toString());
 
-                saveKivaLoanAccountsAwaitingForRepayment(kivaLoanAwaitingRepaymentData);
+                saveKivaLoanAccountsAwaitingForRepayment(kivaLoanAwaitingRepaymentData, stagingRunId);
             }
+
+            kivaLoanAwaitingApprovalRepository.deleteOtherStagingRuns(stagingRunId);
 
             // Check for loans not found in CBS and log warnings
             final Collection<KivaLoanAwaitingApprovalData> notReportedLoans = this.kivaLoanAwaitingApprovalReadPlatformService
-                    .retrieveNotReportedLoans();
+                    .retrieveNotReportedLoans(stagingRunId);
 
             if (!CollectionUtils.isEmpty(notReportedLoans)) {
                 LOG.warn("===== NOT REPORTED LOANS - KIVA Repayment Report via GET =====");
@@ -522,27 +527,30 @@ public class KivaLoanServiceImpl implements KivaLoanService {
                 LOG.warn("===== Total Not Reported Loans: {} =====", notReportedLoans.size());
             }
 
-            // Now send repayments to Kiva (only loans found in CBS)
-            KivaLoanRepaymentData kivaLoanRepaymentData = new KivaLoanRepaymentData();
-            final Collection<KivaLoanAwaitingApprovalData> loanAwaitingApprovalData = this.kivaLoanAwaitingApprovalReadPlatformService
-                    .retrieveAllKivaLoanAwaitingApproval();
-            kivaLoanRepaymentData.setRepayments(loanAwaitingApprovalData);
-            LOG.info(kivaLoanRepaymentData.toString());
-            Gson gson = new GsonBuilder().create();
-
-            String repayment = gson.toJson(kivaLoanRepaymentData);
-            LOG.info("Repayment Object to Kiva :=> " + repayment);
-            postLoanRepaymentToKiva(accessToken, repayment);
-
+            // Page repayment posts so large portfolios do not build one giant payload.
+            final List<KivaLoanAwaitingApprovalData> loanAwaitingApprovalData = new ArrayList<>(
+                    this.kivaLoanAwaitingApprovalReadPlatformService.retrieveAllKivaLoanAwaitingApproval(stagingRunId));
+            final Gson gson = new GsonBuilder().create();
+            for (int from = 0; from < loanAwaitingApprovalData.size(); from += KIVA_REPAYMENT_POST_BATCH_SIZE) {
+                final int to = Math.min(from + KIVA_REPAYMENT_POST_BATCH_SIZE, loanAwaitingApprovalData.size());
+                final KivaLoanRepaymentData kivaLoanRepaymentData = new KivaLoanRepaymentData();
+                kivaLoanRepaymentData.setRepayments(loanAwaitingApprovalData.subList(from, to));
+                LOG.info("Kiva repayment batch {}-{} of {}", from, to, loanAwaitingApprovalData.size());
+                final String repayment = gson.toJson(kivaLoanRepaymentData);
+                LOG.info("Repayment Object to Kiva :=> " + repayment);
+                postLoanRepaymentToKiva(accessToken, repayment);
+            }
+            kivaLoanAwaitingApprovalRepository.deleteByStagingRunId(stagingRunId);
         }
 
     }
 
-    private void saveKivaLoanAccountsAwaitingForRepayment(KivaLoanAwaitingRepaymentData kivaLoanAwaitingRepaymentData) {
+    private void saveKivaLoanAccountsAwaitingForRepayment(KivaLoanAwaitingRepaymentData kivaLoanAwaitingRepaymentData,
+            final String stagingRunId) {
         if (!CollectionUtils.isEmpty(kivaLoanAwaitingRepaymentData.getData())) {
 
             for (KivaLoanData kivaLoanData : kivaLoanAwaitingRepaymentData.getData()) {
-                KivaLoanAwaitingApproval kivaLoanAwaitingApproval = new KivaLoanAwaitingApproval(kivaLoanData);
+                KivaLoanAwaitingApproval kivaLoanAwaitingApproval = new KivaLoanAwaitingApproval(kivaLoanData, stagingRunId);
                 kivaLoanAwaitingApprovalRepository.saveAndFlush(kivaLoanAwaitingApproval);
             }
         }

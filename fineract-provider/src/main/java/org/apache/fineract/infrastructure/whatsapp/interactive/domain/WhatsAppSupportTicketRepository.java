@@ -36,7 +36,7 @@ public interface WhatsAppSupportTicketRepository extends JpaRepository<WhatsAppS
 
     List<WhatsAppSupportTicket> findAllByOrderByCreatedDateDesc();
 
-    @Query("select t from WhatsAppSupportTicket t where t.slaDueAt < :now and t.firstResponseAt is null and t.status not in :excludedStatuses")
+    @Query("select t from WhatsAppSupportTicket t where t.slaDueAt < :now and t.firstResponseAt is null and t.slaNotifiedAt is null and t.status not in :excludedStatuses")
     List<WhatsAppSupportTicket> findSlaBreachedTickets(@Param("now") LocalDateTime now,
             @Param("excludedStatuses") List<WhatsAppTicketStatus> excludedStatuses);
 }

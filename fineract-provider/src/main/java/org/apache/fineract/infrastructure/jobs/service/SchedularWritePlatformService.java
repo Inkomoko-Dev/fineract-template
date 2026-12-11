@@ -37,6 +37,18 @@ public interface SchedularWritePlatformService {
 
     Long fetchMaxVersionBy(String triggerKey);
 
+    /**
+     * Allocates the next job_run_history version under a pessimistic job-row lock to avoid duplicate versions.
+     */
+    Long allocateNextHistoryVersion(Long jobId);
+
+    /**
+     * Deletes job_run_history older than {@link SchedulerServiceConstants#JOB_RUN_HISTORY_RETENTION_DAYS}.
+     *
+     * @return number of history rows deleted
+     */
+    int purgeOldJobRunHistory();
+
     ScheduledJobDetail findByJobId(Long jobId);
 
     CommandProcessingResult updateJobDetail(Long jobId, JsonCommand command);
@@ -46,5 +58,18 @@ public interface SchedularWritePlatformService {
     void updateSchedulerDetail(SchedulerDetail schedulerDetail);
 
     boolean processJobDetailForExecution(String jobKey, String triggerType);
+
+    /**
+     * Clears currently_running flags that appear abandoned (stuck beyond TTL) and records a failed history row.
+     *
+     * @return number of jobs cleared
+     */
+    int clearStaleCurrentlyRunningJobs();
+
+    /**
+     * Persists a non-execution history row (vetoed / misfired) and points job.last_run_history_id at it.
+     */
+    void recordNonExecutionHistory(String jobKey, String triggerType, String status, String message, Long triggeredByUserId,
+            Integer nodeId);
 
 }

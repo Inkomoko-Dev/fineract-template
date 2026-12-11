@@ -194,4 +194,12 @@
     <include file="parts/CGLT-884_assessment_snapshot.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-878_application_channel_field_name.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-882_loan_count_field_names.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-774_job_scheduler_observability.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-774_job_scheduler_recovery.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-774_job_run_history_version_retention.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-774_kiva_repayment_staging_run.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-774_transunion_cursor_and_stagger.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-774_whatsapp_sla_notified.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-774_stagger_sms_and_reminder_crons.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-774_provisioning_month_end_cron.xml" relativeToChangelogFile="true"/>
 </databaseChangeLog>

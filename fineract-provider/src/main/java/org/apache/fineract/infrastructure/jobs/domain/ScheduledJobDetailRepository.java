@@ -32,17 +32,35 @@ public interface ScheduledJobDetailRepository
     @Query("select jobDetail from ScheduledJobDetail jobDetail where jobDetail.jobKey = :jobKey")
     ScheduledJobDetail findByJobKey(@Param("jobKey") String jobKey);
 
+    @Query("select jobDetail from ScheduledJobDetail jobDetail where jobDetail.jobName = :jobName")
+    ScheduledJobDetail findByJobName(@Param("jobName") String jobName);
+
     @Query("select jobDetail from ScheduledJobDetail jobDetail where jobDetail.id=:jobId")
     ScheduledJobDetail findByJobId(@Param("jobId") Long jobId);
+
+    @Lock(value = LockModeType.PESSIMISTIC_WRITE)
+    @Query("select jobDetail from ScheduledJobDetail jobDetail where jobDetail.id=:jobId")
+    ScheduledJobDetail findByJobIdWithLock(@Param("jobId") Long jobId);
 
     @Lock(value = LockModeType.PESSIMISTIC_WRITE)
     @Query("select jobDetail from ScheduledJobDetail jobDetail where jobDetail.jobKey = :jobKey")
     ScheduledJobDetail findByJobKeyWithLock(@Param("jobKey") String jobKey);
 
+    @Lock(value = LockModeType.PESSIMISTIC_WRITE)
+    @Query("select jobDetail from ScheduledJobDetail jobDetail where jobDetail.jobName = :jobName")
+    ScheduledJobDetail findByJobNameWithLock(@Param("jobName") String jobName);
+
     @Query("select jobDetail from ScheduledJobDetail jobDetail where jobDetail.isMismatchedJob = :isMismatchedJob")
     List<ScheduledJobDetail> findAllMismatchedJobs(@Param("isMismatchedJob") boolean isMismatchedJob);
 
+    @Query("select jobDetail from ScheduledJobDetail jobDetail where (jobDetail.isMismatchedJob = true or jobDetail.triggerMisfired = true) "
+            + "and (jobDetail.nodeId = :nodeId or jobDetail.nodeId = 0)")
+    List<ScheduledJobDetail> findRecoverableJobs(@Param("nodeId") Integer nodeId);
+
     @Query("select jobDetail from ScheduledJobDetail jobDetail where jobDetail.nodeId = :nodeId or jobDetail.nodeId = 0")
     List<ScheduledJobDetail> findAllJobs(@Param("nodeId") Integer nodeId);
+
+    @Query("select jobDetail from ScheduledJobDetail jobDetail where jobDetail.currentlyRunning = true")
+    List<ScheduledJobDetail> findAllCurrentlyRunning();
 
 }

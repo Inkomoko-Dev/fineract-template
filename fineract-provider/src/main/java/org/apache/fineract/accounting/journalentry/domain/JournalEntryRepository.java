@@ -18,6 +18,7 @@
  */
 package org.apache.fineract.accounting.journalentry.domain;
 
+import java.util.Collection;
 import java.util.List;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
@@ -57,6 +58,10 @@ public interface JournalEntryRepository
     @Query("select journalEntry from JournalEntry journalEntry where journalEntry.isOddoPosted= :isOddoPosted AND journalEntry.loanTransaction.id = :loanTransaction")
     List<JournalEntry> findJournalEntriesByIsOddoPosted(@Param("isOddoPosted") boolean isOddoPosted,
             @Param("loanTransaction") Long loanTransaction);
+
+    @Query("select journalEntry from JournalEntry journalEntry where journalEntry.isOddoPosted = :isOddoPosted AND journalEntry.loanTransaction.id in :loanTransactionIds")
+    List<JournalEntry> findJournalEntriesByIsOddoPostedAndLoanTransactionIds(@Param("isOddoPosted") boolean isOddoPosted,
+            @Param("loanTransactionIds") Collection<Long> loanTransactionIds);
 
     @Query("select journalEntry from JournalEntry journalEntry where journalEntry.transactionId= :transactionId and journalEntry.reversed=false")
     List<JournalEntry> findJournalEntriesByLoanTransactionId(@Param("transactionId") String transactionId);

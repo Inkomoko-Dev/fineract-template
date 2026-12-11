@@ -2688,7 +2688,7 @@ class CreditDecisionLoanServiceDbTest {
         assertNull(service.status(loanId).getNextRetryOn());
         assertEquals(1, alerts().size());
         assertFalse(alerts().get(0).isRetriesExhausted());
-        assertEquals(0, service.retryDue());
+        assertEquals(0, service.retryDue().getSent());
     }
 
     @Test
@@ -2704,18 +2704,18 @@ class CreditDecisionLoanServiceDbTest {
     void theJobSendsOnlyWhatIsDueAndTheReplyClearsTheFailure() {
         final long loanId = readyApplication();
         fail(loanId);
-        assertEquals(0, service.retryDue(), "the retry is not due yet");
+        assertEquals(0, service.retryDue().getSent(), "the retry is not due yet");
         assertEquals(1, engine.bodies.size());
 
         jdbc.update("UPDATE m_loan_credit_decision SET next_retry_on = ? WHERE loan_id = ?",
                 java.sql.Timestamp.valueOf(org.apache.fineract.infrastructure.core.service.DateUtils.getLocalDateTimeOfSystem().minusMinutes(1)), loanId);
-        assertEquals(1, service.retryDue());
+        assertEquals(1, service.retryDue().getSent());
 
         assertEquals(2, engine.bodies.size());
         final LoanDecisionData status = service.status(loanId);
         assertEquals(CreditDecisionLoanData.DECIDED, status.getRequestStatus());
         assertEquals(0, status.getFailureCount());
-        assertEquals(0, service.retryDue(), "an application with an outcome is not picked up again");
+        assertEquals(0, service.retryDue().getSent(), "an application with an outcome is not picked up again");
     }
 
     @Test
@@ -2726,7 +2726,7 @@ class CreditDecisionLoanServiceDbTest {
                 java.sql.Timestamp.valueOf(org.apache.fineract.infrastructure.core.service.DateUtils.getLocalDateTimeOfSystem().minusMinutes(1)), loanId);
         jdbc.update("UPDATE m_loan SET loan_status_id = 200 WHERE id = ?", loanId); // approved meanwhile
 
-        assertEquals(0, service.retryDue());
+        assertEquals(0, service.retryDue().getSent());
 
         assertNull(service.status(loanId).getNextRetryOn());
         assertTrue(service.history(loanId).get(0).getDetail().startsWith("Automatic retry stopped"));
@@ -2741,7 +2741,7 @@ class CreditDecisionLoanServiceDbTest {
                 java.sql.Timestamp.valueOf(org.apache.fineract.infrastructure.core.service.DateUtils.getLocalDateTimeOfSystem().minusMinutes(1)),
                 java.sql.Timestamp.valueOf(org.apache.fineract.infrastructure.core.service.DateUtils.getLocalDateTimeOfSystem()), loanId);
 
-        assertEquals(0, service.retryDue());
+        assertEquals(0, service.retryDue().getSent());
 
         assertNotNull(service.status(loanId).getNextRetryOn(), "it is tried again at the next turn");
     }

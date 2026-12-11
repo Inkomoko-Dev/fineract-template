@@ -30,6 +30,8 @@ public interface SchedulerServiceConstants {
     String JOB_METHOD_INVOCATION_FAILED_EXCEPTION = "JobMethodInvocationFailedException";
     String STATUS_SUCCESS = "success";
     String STATUS_FAILED = "failed";
+    String STATUS_VETOED = "vetoed";
+    String STATUS_MISFIRED = "misfired";
     String DEFAULT_LISTENER_NAME = "Global Listener";
     int STACK_TRACE_LEVEL = 7;
     String TENANT_IDENTIFIER = "tenantIdentifier";
@@ -38,5 +40,19 @@ public interface SchedulerServiceConstants {
     int DEFAULT_THREAD_COUNT = 7;
     int GROUP_THREAD_COUNT = 1;
     String SCHEDULER_NAME = "schedulerName";
+
+    /** Jobs marked currently_running longer than this are treated as abandoned after a crash. */
+    long STALE_RUNNING_JOB_TTL_MS = 2L * 60L * 60L * 1000L;
+
+    /** Cap dirty/misfire recoveries per sweep to avoid stampeding Quartz. */
+    int JOB_RECOVERY_MAX_PER_SWEEP = 5;
+
+    /** Minimum gap between recovery sweeps for the same tenant. */
+    long JOB_RECOVERY_MIN_INTERVAL_MS = 60_000L;
+
+    String RECOVERY_CORRELATION_ID = "RECOVERY_CORRELATION_ID";
+
+    /** Retain job_run_history rows newer than this many days. */
+    int JOB_RUN_HISTORY_RETENTION_DAYS = 90;
 
 }

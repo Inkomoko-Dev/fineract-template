@@ -37,16 +37,34 @@ public class KivaLoanAwaitingApprovalReadPlatformServiceImpl implements KivaLoan
 
     @Override
     public Collection<KivaLoanAwaitingApprovalData> retrieveAllKivaLoanAwaitingApproval() {
+        return retrieveAllKivaLoanAwaitingApproval(null);
+    }
+
+    @Override
+    public Collection<KivaLoanAwaitingApprovalData> retrieveAllKivaLoanAwaitingApproval(final String stagingRunId) {
         final KivaLoanMapper mapper = new KivaLoanMapper();
-        final String sql = "select " + mapper.schema() + " order by mklaa.id ";
-        return this.jdbcTemplate.query(sql, mapper, new Object[] {});
+        if (stagingRunId == null) {
+            final String sql = "select " + mapper.schema() + " order by mklaa.id ";
+            return this.jdbcTemplate.query(sql, mapper);
+        }
+        final String sql = "select " + mapper.schema() + " WHERE mklaa.staging_run_id = ? order by mklaa.id ";
+        return this.jdbcTemplate.query(sql, mapper, stagingRunId);
     }
 
     @Override
     public Collection<KivaLoanAwaitingApprovalData> retrieveNotReportedLoans() {
+        return retrieveNotReportedLoans(null);
+    }
+
+    @Override
+    public Collection<KivaLoanAwaitingApprovalData> retrieveNotReportedLoans(final String stagingRunId) {
         final NotReportedLoanMapper mapper = new NotReportedLoanMapper();
-        final String sql = "select " + mapper.schema();
-        return this.jdbcTemplate.query(sql, mapper, new Object[] {});
+        if (stagingRunId == null) {
+            final String sql = "select " + mapper.schema();
+            return this.jdbcTemplate.query(sql, mapper);
+        }
+        final String sql = "select " + mapper.schema() + " AND mklaa.staging_run_id = ?";
+        return this.jdbcTemplate.query(sql, mapper, stagingRunId);
     }
 
     private static final class KivaLoanMapper implements RowMapper<KivaLoanAwaitingApprovalData> {

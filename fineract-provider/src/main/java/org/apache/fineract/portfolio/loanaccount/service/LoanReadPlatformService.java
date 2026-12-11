@@ -148,6 +148,8 @@ public interface LoanReadPlatformService {
 
     Collection<LoanScheduleAccrualData> retriveScheduleAccrualData();
 
+    Collection<LoanScheduleAccrualData> retriveScheduleAccrualData(long maxLoanId, int pageSize);
+
     LoanTransactionData retrieveRecoveryPaymentTemplate(Long loanId);
 
     LoanTransactionData retrieveRecoveryPaymentTemplate(Long loanId, Long originalTransactionId);
@@ -157,6 +159,8 @@ public interface LoanReadPlatformService {
     LoanTransactionData retrieveLoanPartialWriteoffTemplate(Long loanId);
 
     Collection<LoanScheduleAccrualData> retrivePeriodicAccrualData(LocalDate tillDate);
+
+    Collection<LoanScheduleAccrualData> retrivePeriodicAccrualData(LocalDate tillDate, long maxLoanId, int pageSize);
 
     Collection<Long> fetchLoansForInterestRecalculation();
 

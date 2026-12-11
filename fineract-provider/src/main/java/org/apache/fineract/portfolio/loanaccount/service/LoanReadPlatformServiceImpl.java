@@ -2703,39 +2703,27 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
 
     }
 
-    @Override
-    public Collection<LoanScheduleAccrualData> retriveScheduleAccrualData() {
+    private static final int ACCRUAL_LOAN_BATCH_SIZE = 500;
 
-        LoanScheduleAccrualMapper mapper = new LoanScheduleAccrualMapper();
-        LocalDate organisationStartDate = this.configurationDomainService.retrieveOrganisationStartDate();
-        final StringBuilder sqlBuilder = new StringBuilder(400);
-        sqlBuilder.append("select ").append(mapper.schema()).append(
+    private static String loanScheduleAccrualFromAndJoins() {
+        return " from m_loan_repayment_schedule ls " + " left join m_loan loan on loan.id=ls.loan_id "
+                + " left join m_product_loan mpl on mpl.id = loan.product_id" + " left join m_client mc on mc.id = loan.client_id "
+                + " left join m_group mg on mg.id = loan.group_id" + " left join m_currency curr on curr.code = loan.currency_code"
+                + " left join m_loan_recalculation_details as recaldet on loan.id = recaldet.loan_id ";
+    }
+
+    private static void appendScheduleAccrualCandidateFilters(final StringBuilder sqlBuilder) {
+        sqlBuilder.append(
                 " where (recaldet.is_compounding_to_be_posted_as_transaction is null or recaldet.is_compounding_to_be_posted_as_transaction = false) ")
                 .append(" and (((ls.fee_charges_amount <> COALESCE(ls.accrual_fee_charges_derived, 0))")
                 .append(" or ( ls.penalty_charges_amount <> COALESCE(ls.accrual_penalty_charges_derived, 0))")
                 .append(" or ((ls.interest_amount - COALESCE(ls.interest_cancelled_derived, 0) - COALESCE(ls.interest_waived_derived, 0)")
                 .append(" - COALESCE(ls.interest_writtenoff_derived, 0)) <> COALESCE(ls.accrual_interest_derived, 0)))")
                 .append(" and loan.loan_status_id=:active and mpl.accounting_type=:type and loan.is_npa=false and ls.duedate <= :currentDate) ");
-        if (organisationStartDate != null) {
-            sqlBuilder.append(" and ls.duedate > :organisationStartDate ");
-        }
-        sqlBuilder.append(" order by loan.id,ls.duedate ");
-        Map<String, Object> paramMap = new HashMap<>(3);
-        paramMap.put("active", LoanStatus.ACTIVE.getValue());
-        paramMap.put("type", AccountingRuleType.ACCRUAL_PERIODIC.getValue());
-        paramMap.put("organisationStartDate", (organisationStartDate == null) ? DateUtils.getBusinessLocalDate() : organisationStartDate);
-        paramMap.put("currentDate", DateUtils.getBusinessLocalDate());
-
-        return this.namedParameterJdbcTemplate.query(sqlBuilder.toString(), paramMap, mapper);
     }
 
-    @Override
-    public Collection<LoanScheduleAccrualData> retrivePeriodicAccrualData(final LocalDate tillDate) {
-
-        LoanSchedulePeriodicAccrualMapper mapper = new LoanSchedulePeriodicAccrualMapper();
-        LocalDate organisationStartDate = this.configurationDomainService.retrieveOrganisationStartDate();
-        final StringBuilder sqlBuilder = new StringBuilder(400);
-        sqlBuilder.append("select ").append(mapper.schema()).append(
+    private static void appendPeriodicAccrualCandidateFilters(final StringBuilder sqlBuilder) {
+        sqlBuilder.append(
                 " where  (recaldet.is_compounding_to_be_posted_as_transaction is null or recaldet.is_compounding_to_be_posted_as_transaction = false) ")
                 .append(" and (((ls.fee_charges_amount <> COALESCE(ls.accrual_fee_charges_derived, 0))")
                 .append(" or (ls.penalty_charges_amount <> COALESCE(ls.accrual_penalty_charges_derived, 0))")
@@ -2743,15 +2731,123 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
                 .append(" - COALESCE(ls.interest_writtenoff_derived, 0)) <> COALESCE(ls.accrual_interest_derived, 0)))")
                 .append(" and loan.loan_status_id=:active and mpl.accounting_type=:type and (loan.closedon_date <= :tillDate or loan.closedon_date is null)")
                 .append(" and loan.is_npa=false and (ls.duedate <= :tillDate or (ls.duedate > :tillDate and ls.fromdate < :tillDate))) ");
-        Map<String, Object> paramMap = new HashMap<>(4);
+    }
+
+    private void appendOrganisationStartDateFilter(final StringBuilder sqlBuilder, final Map<String, Object> paramMap,
+            final LocalDate organisationStartDate) {
         if (organisationStartDate != null) {
             sqlBuilder.append(" and ls.duedate > :organisationStartDate ");
             paramMap.put("organisationStartDate", organisationStartDate);
         }
-        sqlBuilder.append(" order by loan.id,ls.duedate ");
+    }
+
+    private List<Long> retrieveScheduleAccrualCandidateLoanIds(final long maxLoanId, final int pageSize,
+            final LocalDate organisationStartDate) {
+        final StringBuilder sqlBuilder = new StringBuilder(400);
+        sqlBuilder.append("select distinct loan.id as loanId ").append(loanScheduleAccrualFromAndJoins());
+        appendScheduleAccrualCandidateFilters(sqlBuilder);
+        final Map<String, Object> paramMap = new HashMap<>(6);
+        appendOrganisationStartDateFilter(sqlBuilder, paramMap, organisationStartDate);
+        sqlBuilder.append(" and loan.id > :maxLoanId order by loan.id limit :pageSize ");
+        paramMap.put("active", LoanStatus.ACTIVE.getValue());
+        paramMap.put("type", AccountingRuleType.ACCRUAL_PERIODIC.getValue());
+        paramMap.put("currentDate", DateUtils.getBusinessLocalDate());
+        paramMap.put("maxLoanId", maxLoanId);
+        paramMap.put("pageSize", pageSize);
+
+        return this.namedParameterJdbcTemplate.query(sqlBuilder.toString(), paramMap, (rs, rowNum) -> rs.getLong("loanId"));
+    }
+
+    private List<Long> retrievePeriodicAccrualCandidateLoanIds(final LocalDate tillDate, final long maxLoanId, final int pageSize,
+            final LocalDate organisationStartDate) {
+        final StringBuilder sqlBuilder = new StringBuilder(400);
+        sqlBuilder.append("select distinct loan.id as loanId ").append(loanScheduleAccrualFromAndJoins());
+        appendPeriodicAccrualCandidateFilters(sqlBuilder);
+        final Map<String, Object> paramMap = new HashMap<>(6);
+        appendOrganisationStartDateFilter(sqlBuilder, paramMap, organisationStartDate);
+        sqlBuilder.append(" and loan.id > :maxLoanId order by loan.id limit :pageSize ");
         paramMap.put("active", LoanStatus.ACTIVE.getValue());
         paramMap.put("type", AccountingRuleType.ACCRUAL_PERIODIC.getValue());
         paramMap.put("tillDate", tillDate);
+        paramMap.put("maxLoanId", maxLoanId);
+        paramMap.put("pageSize", pageSize);
+
+        return this.namedParameterJdbcTemplate.query(sqlBuilder.toString(), paramMap, (rs, rowNum) -> rs.getLong("loanId"));
+    }
+
+    @Override
+    public Collection<LoanScheduleAccrualData> retriveScheduleAccrualData() {
+        final List<LoanScheduleAccrualData> allScheduleAccrualData = new ArrayList<>();
+        long maxLoanId = 0L;
+        while (true) {
+            final Collection<LoanScheduleAccrualData> batch = retriveScheduleAccrualData(maxLoanId, ACCRUAL_LOAN_BATCH_SIZE);
+            if (batch.isEmpty()) {
+                break;
+            }
+            allScheduleAccrualData.addAll(batch);
+            maxLoanId = batch.stream().mapToLong(LoanScheduleAccrualData::getLoanId).max().orElse(maxLoanId);
+        }
+        return allScheduleAccrualData;
+    }
+
+    @Override
+    public Collection<LoanScheduleAccrualData> retriveScheduleAccrualData(final long maxLoanId, final int pageSize) {
+        final LocalDate organisationStartDate = this.configurationDomainService.retrieveOrganisationStartDate();
+        final List<Long> loanIds = retrieveScheduleAccrualCandidateLoanIds(maxLoanId, pageSize, organisationStartDate);
+        if (loanIds.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        final LoanScheduleAccrualMapper mapper = new LoanScheduleAccrualMapper();
+        final StringBuilder sqlBuilder = new StringBuilder(400);
+        sqlBuilder.append("select ").append(mapper.schema());
+        appendScheduleAccrualCandidateFilters(sqlBuilder);
+        final Map<String, Object> paramMap = new HashMap<>(6);
+        appendOrganisationStartDateFilter(sqlBuilder, paramMap, organisationStartDate);
+        sqlBuilder.append(" and loan.id in (:loanIds) order by loan.id,ls.duedate ");
+        paramMap.put("active", LoanStatus.ACTIVE.getValue());
+        paramMap.put("type", AccountingRuleType.ACCRUAL_PERIODIC.getValue());
+        paramMap.put("currentDate", DateUtils.getBusinessLocalDate());
+        paramMap.put("loanIds", loanIds);
+
+        return this.namedParameterJdbcTemplate.query(sqlBuilder.toString(), paramMap, mapper);
+    }
+
+    @Override
+    public Collection<LoanScheduleAccrualData> retrivePeriodicAccrualData(final LocalDate tillDate) {
+        final List<LoanScheduleAccrualData> allPeriodicAccrualData = new ArrayList<>();
+        long maxLoanId = 0L;
+        while (true) {
+            final Collection<LoanScheduleAccrualData> batch = retrivePeriodicAccrualData(tillDate, maxLoanId, ACCRUAL_LOAN_BATCH_SIZE);
+            if (batch.isEmpty()) {
+                break;
+            }
+            allPeriodicAccrualData.addAll(batch);
+            maxLoanId = batch.stream().mapToLong(LoanScheduleAccrualData::getLoanId).max().orElse(maxLoanId);
+        }
+        return allPeriodicAccrualData;
+    }
+
+    @Override
+    public Collection<LoanScheduleAccrualData> retrivePeriodicAccrualData(final LocalDate tillDate, final long maxLoanId,
+            final int pageSize) {
+        final LocalDate organisationStartDate = this.configurationDomainService.retrieveOrganisationStartDate();
+        final List<Long> loanIds = retrievePeriodicAccrualCandidateLoanIds(tillDate, maxLoanId, pageSize, organisationStartDate);
+        if (loanIds.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        final LoanSchedulePeriodicAccrualMapper mapper = new LoanSchedulePeriodicAccrualMapper();
+        final StringBuilder sqlBuilder = new StringBuilder(400);
+        sqlBuilder.append("select ").append(mapper.schema());
+        appendPeriodicAccrualCandidateFilters(sqlBuilder);
+        final Map<String, Object> paramMap = new HashMap<>(6);
+        appendOrganisationStartDateFilter(sqlBuilder, paramMap, organisationStartDate);
+        sqlBuilder.append(" and loan.id in (:loanIds) order by loan.id,ls.duedate ");
+        paramMap.put("active", LoanStatus.ACTIVE.getValue());
+        paramMap.put("type", AccountingRuleType.ACCRUAL_PERIODIC.getValue());
+        paramMap.put("tillDate", tillDate);
+        paramMap.put("loanIds", loanIds);
 
         return this.namedParameterJdbcTemplate.query(sqlBuilder.toString(), paramMap, mapper);
     }
@@ -4674,12 +4770,13 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
         }
 
         public String loanTransactionNotPostedToOdoo() {
+            // LEFT JOIN address so loans without a client address are not permanently skipped from Odoo JE sync.
             return "DISTINCT gl.loan_transaction_id AS loanTransactionId, gl.entity_id AS loanId, ml.currency_code as currency, mlt.transaction_date as transactionDate, "
                     + "mlt.transaction_type_enum AS transactionType, mlt.is_reversed AS isReversed, ml.account_no as loanAccountNo, mc.office_id as office,ml.fund_id as fundId, ma.location "
                     + "FROM acc_gl_journal_entry gl " + "INNER JOIN m_loan_transaction mlt on gl.loan_transaction_id = mlt.id "
                     + "INNER JOIN m_loan ml on mlt.loan_id = ml.id " + "INNER JOIN m_client mc on ml.client_id = mc.id "
-                    + "INNER JOIN m_client_address mca on ml.client_id = mca.client_id "
-                    + "INNER JOIN m_address ma on mca.address_id  = ma.id " + "WHERE gl.is_oddo_posted = false "
+                    + "LEFT JOIN m_client_address mca on ml.client_id = mca.client_id "
+                    + "LEFT JOIN m_address ma on mca.address_id  = ma.id " + "WHERE gl.is_oddo_posted = false "
                     + "AND mc.is_odoo_customer_posted = true " + "AND odoo_customer_id IS NOT NULL "
                     + "AND mlt.transaction_type_enum IN (1,2,4,5,6,8,9,10,19,20,26,27,31,32,33) " + "AND ml.currency_code NOT IN ('ETB') ";
 

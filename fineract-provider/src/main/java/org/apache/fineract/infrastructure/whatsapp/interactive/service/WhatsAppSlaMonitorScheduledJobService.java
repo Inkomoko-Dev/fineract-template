@@ -45,6 +45,8 @@ public class WhatsAppSlaMonitorScheduledJobService {
                 List.of(WhatsAppTicketStatus.RESOLVED, WhatsAppTicketStatus.CLOSED));
         for (final WhatsAppSupportTicket ticket : breachedTickets) {
             operationalNotificationService.notifySlaBreach(ticket);
+            ticket.setSlaNotifiedAt(now);
+            ticketRepository.save(ticket);
         }
     }
 }

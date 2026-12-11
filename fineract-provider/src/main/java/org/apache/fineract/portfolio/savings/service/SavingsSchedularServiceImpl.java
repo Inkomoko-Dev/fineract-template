@@ -174,7 +174,11 @@ public class SavingsSchedularServiceImpl implements SavingsSchedularService {
             final List<Long> activeSavingsAccounts = savingAccountReadPlatformService.retrieveActiveSavingAccountsWithZeroInterest();
             activeSavingsAccounts.addAll(savingAccountReadPlatformService.retrieveActiveOverdraftSavingAccounts());
             JobRunner<List<Long>> runner = new SavingsInterestJobRunner(jobRunDate);
-            jobExecuter.executeJob(activeSavingsAccounts, runner);
+            try {
+                jobExecuter.executeJob(activeSavingsAccounts, runner);
+            } catch (JobExecutionException ex) {
+                throw new RuntimeException(ex);
+            }
         }
     }
 

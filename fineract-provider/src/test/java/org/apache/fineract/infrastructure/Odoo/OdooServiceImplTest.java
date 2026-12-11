@@ -168,16 +168,16 @@ public class OdooServiceImplTest {
     }
 
     @Test
-    public void scheduledJournalPostingFetchesAllUnpostedTransactions() throws JobExecutionException {
+    public void scheduledJournalPostingFetchesBoundedUnpostedBatch() throws JobExecutionException {
         given(configurationDomainService.isOdooIntegrationEnabled()).willReturn(true);
-        given(loanReadPlatformService.retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo())
-                .willReturn(Collections.emptyList());
+        given(loanReadPlatformService.retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo(isNull(), isNull(), isNull(), isNull(),
+                isNull(), eq(500))).willReturn(Collections.emptyList());
 
         odooService.postJournalEntryToOddo();
 
-        verify(loanReadPlatformService).retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo();
-        verify(loanReadPlatformService, never()).retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo(any(LocalDate.class),
-                any(LocalDate.class), isNull(), isNull());
+        verify(loanReadPlatformService).retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo(isNull(), isNull(), isNull(), isNull(),
+                isNull(), eq(500));
+        verify(loanReadPlatformService, never()).retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo();
     }
 
     // AfterCommitExecutor.execute is static, so it runs its real "no active transaction ->
@@ -357,20 +357,25 @@ public class OdooServiceImplTest {
     }
 
     @Test
-    void clientSyncJobStopsAtTheFirstTransportFailure() {
+    void clientSyncJobContinuesOnTransportFailureAndAggregates() {
         ReflectionTestUtils.setField(odooService, "integrationLayerEnabled", true);
         ReflectionTestUtils.setField(odooService, "integrationLayerDeliveryMode", "ASYNC");
         @SuppressWarnings("unchecked")
         ObjectProvider<ClientEventPublisher> provider = mock(ObjectProvider.class);
         ReflectionTestUtils.setField(odooService, "clientEventPublisher", provider);
+        when(provider.getIfAvailable()).thenReturn(null);
         when(configurationDomainService.isOdooIntegrationEnabled()).thenReturn(true);
         Client first = mock(Client.class);
         Client second = mock(Client.class);
-        when(clientRepository.getClientByIsOdooPosted(false)).thenReturn(List.of(first, second));
+        when(first.getId()).thenReturn(1L);
+        when(second.getId()).thenReturn(2L);
+        when(clientRepository.getClientByIsOdooPostedAfterId(false, 0L, 500)).thenReturn(List.of(first, second));
+        when(clientRepository.getClientByIsOdooPostedAfterId(false, 2L, 500)).thenReturn(List.of());
 
         org.junit.jupiter.api.Assertions.assertThrows(JobExecutionException.class, () -> odooService.postClientsToOddo());
 
-        verify(second, never()).getMobileNo();
+        verify(first, org.mockito.Mockito.atLeastOnce()).getId();
+        verify(second, org.mockito.Mockito.atLeastOnce()).getId();
     }
 
     private JsonObject clientOutcome(String responseCode, Integer partnerId) {

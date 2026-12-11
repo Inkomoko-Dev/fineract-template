@@ -173,9 +173,7 @@ public class ProvisioningEntriesWritePlatformServiceJpaRepositoryImpl implements
             Collection<ProvisioningCriteriaData> criteriaCollection = this.provisioningCriteriaReadPlatformService
                     .retrieveAllProvisioningCriterias();
             if (criteriaCollection == null || criteriaCollection.size() == 0) {
-                return;
-                // FIXME: Do we need to throw
-                // NoProvisioningCriteriaDefinitionFound()?
+                throw new NoProvisioningCriteriaDefinitionFound();
             }
             log.info("Provisioning job started");
             ProvisioningEntry requestedEntry = createProvsioningEntry(lastDayOfMonth, addJournalEntries);
@@ -186,6 +184,7 @@ public class ProvisioningEntriesWritePlatformServiceJpaRepositoryImpl implements
             log.error("Provisioning Entry already created", peace);
         } catch (final JpaSystemException | DataIntegrityViolationException dve) {
             log.error("Problem occurred in generateLoanLossProvisioningAmount function", dve);
+            throw dve;
         }
     }
 

@@ -100,6 +100,11 @@ public class ClientRepositoryWrapper {
         return this.repository.findByIsOdooPosted(isOdooCustomerPosted);
     }
 
+    public List<Client> getClientByIsOdooPostedAfterId(boolean isOdooCustomerPosted, long afterId, int limit) {
+        return this.repository.findByIsOdooPostedAfterId(isOdooCustomerPosted, afterId,
+                org.springframework.data.domain.PageRequest.of(0, limit));
+    }
+
     public int markSyncedToOdoo(Long clientId, Integer partnerId) {
         return this.repository.markSyncedToOdoo(clientId, partnerId);
     }
@@ -110,6 +115,11 @@ public class ClientRepositoryWrapper {
             throw new ClientNotFoundException("clients");
         }
         return clients;
+    }
+
+    public List<Client> getClientUpdatedDetailsNotPostedToOdooAfterId(boolean isOdooCustomerPosted, long afterId, int limit) {
+        return this.repository.findUpdatedDetailsNotPostedToOdooAfterId(isOdooCustomerPosted, false, afterId,
+                org.springframework.data.domain.PageRequest.of(0, limit));
     }
 
     @Transactional(readOnly = true)

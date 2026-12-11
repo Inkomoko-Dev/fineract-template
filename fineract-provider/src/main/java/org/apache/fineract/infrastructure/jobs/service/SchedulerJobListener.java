@@ -22,14 +22,13 @@ import java.time.LocalDate;
 import java.util.Date;
 import java.util.HashMap;
 import lombok.RequiredArgsConstructor;
-import org.apache.commons.lang3.StringUtils;
 import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
 import org.apache.fineract.infrastructure.businessdate.service.BusinessDateReadPlatformService;
+import org.apache.fineract.infrastructure.core.config.FineractProperties;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.infrastructure.ingestion.LogReporter;
 import org.apache.fineract.infrastructure.jobs.domain.ScheduledJobDetail;
 import org.apache.fineract.infrastructure.jobs.domain.ScheduledJobRunHistory;
-import org.apache.fineract.portfolio.account.api.StandingInstructionApiConstants;
 import org.apache.fineract.useradministration.domain.AppUser;
 import org.apache.fineract.useradministration.domain.AppUserRepositoryWrapper;
 import org.quartz.JobDataMap;
@@ -38,6 +37,8 @@ import org.quartz.JobExecutionException;
 import org.quartz.JobKey;
 import org.quartz.JobListener;
 import org.quartz.Trigger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.mapping.GrantedAuthoritiesMapper;
 import org.springframework.security.core.authority.mapping.NullAuthoritiesMapper;
@@ -52,13 +53,15 @@ import org.springframework.stereotype.Component;
 @RequiredArgsConstructor
 public class SchedulerJobListener implements JobListener {
 
+    private static final Logger LOG = LoggerFactory.getLogger(SchedulerJobListener.class);
+
     private final String name = SchedulerServiceConstants.DEFAULT_LISTENER_NAME;
     private final SchedularWritePlatformService schedularService;
     private final AppUserRepositoryWrapper userRepository;
     private final GrantedAuthoritiesMapper authoritiesMapper = new NullAuthoritiesMapper();
     private final BusinessDateReadPlatformService businessDateReadPlatformService;
     private final LogReporter logReporter;
-    private int stackTraceLevel = 0;
+    private final FineractProperties fineractProperties;
 
     @Override
     public String getName() {
@@ -95,17 +98,19 @@ public class SchedulerJobListener implements JobListener {
         final JobKey key = context.getJobDetail().getKey();
         final String jobKey = key.getName() + SchedulerServiceConstants.JOB_KEY_SEPERATOR + key.getGroup();
         final ScheduledJobDetail scheduledJobDetails = this.schedularService.findByJobKey(jobKey);
-        final Long version = this.schedularService.fetchMaxVersionBy(jobKey) + 1;
+        if (scheduledJobDetails == null) {
+            LOG.error("jobWasExecuted skipped history write; unknown jobKey={}", jobKey);
+            return;
+        }
+        final Long version = this.schedularService.allocateNextHistoryVersion(scheduledJobDetails.getId());
         String status = SchedulerServiceConstants.STATUS_SUCCESS;
         String errorMessage = null;
         String errorLog = null;
         Throwable failure = null;
         if (jobException != null) {
             status = SchedulerServiceConstants.STATUS_FAILED;
-            this.stackTraceLevel = 0;
-            final Throwable throwable = getCauseFromException(jobException);
+            final Throwable throwable = getCauseFromException(jobException, 0);
             failure = throwable;
-            this.stackTraceLevel = 0;
             StackTraceElement[] stackTraceElements = null;
             errorMessage = throwable.getMessage();
             stackTraceElements = throwable.getStackTrace();
@@ -118,10 +123,6 @@ public class SchedulerJobListener implements JobListener {
 
         }
 
-        // If error due to InsufficientAccountBalance then mark job status as success
-        if (StringUtils.isNotBlank(errorLog) && errorLog.contains(StandingInstructionApiConstants.insufficientBalanceExceptionMessage)) {
-            status = SchedulerServiceConstants.STATUS_SUCCESS;
-        }
         if (SchedulerServiceConstants.STATUS_FAILED.equals(status)) {
             this.logReporter.jobFailed(scheduledJobDetails.getJobName(), failure);
         }
@@ -130,29 +131,39 @@ public class SchedulerJobListener implements JobListener {
         if (context.getMergedJobDataMap().containsKey(SchedulerServiceConstants.TRIGGER_TYPE_REFERENCE)) {
             triggerType = context.getMergedJobDataMap().getString(SchedulerServiceConstants.TRIGGER_TYPE_REFERENCE);
         }
+        final Long triggeredByUserId = context.getMergedJobDataMap().containsKey(SchedulerServiceConstants.TRIGGERED_BY_USER_ID)
+                ? context.getMergedJobDataMap().getLongValue(SchedulerServiceConstants.TRIGGERED_BY_USER_ID)
+                : null;
+        Integer executingNodeId = null;
+        try {
+            executingNodeId = Integer.valueOf(this.fineractProperties.getNodeId());
+        } catch (final NumberFormatException | NullPointerException ignored) {
+            // leave null when node id is unset/non-numeric
+        }
         if (SchedulerServiceConstants.TRIGGER_TYPE_CRON.equals(triggerType) && trigger.getNextFireTime() != null
-                && trigger.getNextFireTime().after(scheduledJobDetails.getNextRunTime())) {
+                && (scheduledJobDetails.getNextRunTime() == null || trigger.getNextFireTime().after(scheduledJobDetails.getNextRunTime()))) {
             scheduledJobDetails.updateNextRunTime(trigger.getNextFireTime());
         }
 
-        scheduledJobDetails.updatePreviousRunStartTime(context.getFireTime());
+        final Date endTime = new Date();
+        final Date startTime = context.getFireTime() != null ? context.getFireTime() : endTime;
+        final Long durationMs = Math.max(0L, endTime.getTime() - startTime.getTime());
+        scheduledJobDetails.updatePreviousRunStartTime(startTime);
         scheduledJobDetails.updateCurrentlyRunningStatus(false);
 
-        final ScheduledJobRunHistory runHistory = new ScheduledJobRunHistory(scheduledJobDetails, version, context.getFireTime(),
-                new Date(), status, errorMessage, triggerType, errorLog);
-        // scheduledJobDetails.addRunHistory(runHistory);
+        final ScheduledJobRunHistory runHistory = new ScheduledJobRunHistory(scheduledJobDetails, version, startTime, endTime, status,
+                errorMessage, triggerType, errorLog, triggeredByUserId, executingNodeId, durationMs);
 
         this.schedularService.saveOrUpdate(scheduledJobDetails, runHistory);
 
     }
 
-    private Throwable getCauseFromException(final Throwable exception) {
-        if (this.stackTraceLevel <= SchedulerServiceConstants.STACK_TRACE_LEVEL && exception.getCause() != null
+    private Throwable getCauseFromException(final Throwable exception, final int stackTraceLevel) {
+        if (stackTraceLevel <= SchedulerServiceConstants.STACK_TRACE_LEVEL && exception.getCause() != null
                 && (exception.getCause().toString().contains(SchedulerServiceConstants.SCHEDULER_EXCEPTION)
                         || exception.getCause().toString().contains(SchedulerServiceConstants.JOB_EXECUTION_EXCEPTION)
                         || exception.getCause().toString().contains(SchedulerServiceConstants.JOB_METHOD_INVOCATION_FAILED_EXCEPTION))) {
-            this.stackTraceLevel++;
-            return getCauseFromException(exception.getCause());
+            return getCauseFromException(exception.getCause(), stackTraceLevel + 1);
         } else if (exception.getCause() != null) {
             return exception.getCause();
         }

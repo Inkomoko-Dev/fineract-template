@@ -18,12 +18,24 @@
  */
 package org.apache.fineract.infrastructure.sms.domain;
 
+import java.time.LocalDate;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+import org.springframework.transaction.annotation.Transactional;
 
 public interface SmsMessageRepository extends JpaRepository<SmsMessage, Long>, JpaSpecificationExecutor<SmsMessage> {
 
     Page<SmsMessage> findByStatusType(Integer status, Pageable pageable);
+
+    @Transactional
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE SmsMessage sms SET sms.statusType = :pendingStatus WHERE sms.statusType = :waitingStatus "
+            + "AND (sms.externalId is null OR sms.externalId = '') AND sms.submittedOnDate < :businessDate")
+    int reclaimStuckWaitingMessages(@Param("pendingStatus") int pendingStatus, @Param("waitingStatus") int waitingStatus,
+            @Param("businessDate") LocalDate businessDate);
 }

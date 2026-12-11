@@ -40,6 +40,8 @@ public class LoanAccrualPlatformServiceImpl implements LoanAccrualPlatformServic
 
     private static final Logger LOG = LoggerFactory.getLogger(LoanAccrualPlatformServiceImpl.class);
 
+    private static final int ACCRUAL_LOAN_BATCH_SIZE = 500;
+
     private final LoanReadPlatformService loanReadPlatformService;
     private final LoanAccrualWritePlatformService loanAccrualWritePlatformService;
 
@@ -53,26 +55,18 @@ public class LoanAccrualPlatformServiceImpl implements LoanAccrualPlatformServic
     @Override
     @CronTarget(jobName = JobName.ADD_ACCRUAL_ENTRIES)
     public void addAccrualAccounting() throws JobExecutionException {
-        Collection<LoanScheduleAccrualData> loanScheduleAccrualDatas = this.loanReadPlatformService.retriveScheduleAccrualData();
-        Map<Long, Collection<LoanScheduleAccrualData>> loanDataMap = new HashMap<>();
-        for (final LoanScheduleAccrualData accrualData : loanScheduleAccrualDatas) {
-            if (loanDataMap.containsKey(accrualData.getLoanId())) {
-                loanDataMap.get(accrualData.getLoanId()).add(accrualData);
-            } else {
-                Collection<LoanScheduleAccrualData> accrualDatas = new ArrayList<>();
-                accrualDatas.add(accrualData);
-                loanDataMap.put(accrualData.getLoanId(), accrualDatas);
-            }
-        }
-
         List<Throwable> errors = new ArrayList<>();
-        for (Map.Entry<Long, Collection<LoanScheduleAccrualData>> mapEntry : loanDataMap.entrySet()) {
-            try {
-                this.loanAccrualWritePlatformService.addAccrualAccounting(mapEntry.getKey(), mapEntry.getValue());
-            } catch (Exception e) {
-                LOG.error("Failed to add accural transaction for loan {}", mapEntry.getKey(), e);
-                errors.add(e);
+        long maxLoanId = 0L;
+        while (true) {
+            final Collection<LoanScheduleAccrualData> loanScheduleAccrualDatas = this.loanReadPlatformService
+                    .retriveScheduleAccrualData(maxLoanId, ACCRUAL_LOAN_BATCH_SIZE);
+            if (loanScheduleAccrualDatas.isEmpty()) {
+                break;
             }
+            LOG.info("Add accrual entries batch requested={}, fetched schedule rows={}, afterLoanId={}", ACCRUAL_LOAN_BATCH_SIZE,
+                    loanScheduleAccrualDatas.size(), maxLoanId);
+            errors.addAll(processScheduleAccrualBatch(loanScheduleAccrualDatas));
+            maxLoanId = loanScheduleAccrualDatas.stream().mapToLong(LoanScheduleAccrualData::getLoanId).max().orElse(maxLoanId);
         }
         if (!errors.isEmpty()) {
             throw new JobExecutionException(errors);
@@ -91,25 +85,51 @@ public class LoanAccrualPlatformServiceImpl implements LoanAccrualPlatformServic
 
     @Override
     public void addPeriodicAccruals(final LocalDate tilldate) throws JobExecutionException {
-        Collection<LoanScheduleAccrualData> loanScheduleAccrualDatas = this.loanReadPlatformService.retrivePeriodicAccrualData(tilldate);
-        addPeriodicAccruals(tilldate, loanScheduleAccrualDatas);
+        List<Throwable> errors = new ArrayList<>();
+        long maxLoanId = 0L;
+        while (true) {
+            final Collection<LoanScheduleAccrualData> loanScheduleAccrualDatas = this.loanReadPlatformService
+                    .retrivePeriodicAccrualData(tilldate, maxLoanId, ACCRUAL_LOAN_BATCH_SIZE);
+            if (loanScheduleAccrualDatas.isEmpty()) {
+                break;
+            }
+            LOG.info("Add periodic accrual entries batch requested={}, fetched schedule rows={}, tillDate={}, afterLoanId={}",
+                    ACCRUAL_LOAN_BATCH_SIZE, loanScheduleAccrualDatas.size(), tilldate, maxLoanId);
+            errors.addAll(processPeriodicAccrualBatch(tilldate, loanScheduleAccrualDatas));
+            maxLoanId = loanScheduleAccrualDatas.stream().mapToLong(LoanScheduleAccrualData::getLoanId).max().orElse(maxLoanId);
+        }
+        if (!errors.isEmpty()) {
+            throw new JobExecutionException(errors);
+        }
     }
 
     @Override
     public void addPeriodicAccruals(final LocalDate tilldate, Collection<LoanScheduleAccrualData> loanScheduleAccrualDatas)
             throws JobExecutionException {
-        Map<Long, Collection<LoanScheduleAccrualData>> loanDataMap = new HashMap<>();
-        for (final LoanScheduleAccrualData accrualData : loanScheduleAccrualDatas) {
-            if (loanDataMap.containsKey(accrualData.getLoanId())) {
-                loanDataMap.get(accrualData.getLoanId()).add(accrualData);
-            } else {
-                Collection<LoanScheduleAccrualData> accrualDatas = new ArrayList<>();
-                accrualDatas.add(accrualData);
-                loanDataMap.put(accrualData.getLoanId(), accrualDatas);
+        final List<Throwable> errors = processPeriodicAccrualBatch(tilldate, loanScheduleAccrualDatas);
+        if (!errors.isEmpty()) {
+            throw new JobExecutionException(errors);
+        }
+    }
+
+    private List<Throwable> processScheduleAccrualBatch(final Collection<LoanScheduleAccrualData> loanScheduleAccrualDatas) {
+        final Map<Long, Collection<LoanScheduleAccrualData>> loanDataMap = groupAccrualDataByLoan(loanScheduleAccrualDatas);
+        final List<Throwable> errors = new ArrayList<>();
+        for (Map.Entry<Long, Collection<LoanScheduleAccrualData>> mapEntry : loanDataMap.entrySet()) {
+            try {
+                this.loanAccrualWritePlatformService.addAccrualAccounting(mapEntry.getKey(), mapEntry.getValue());
+            } catch (Exception e) {
+                LOG.error("Failed to add accural transaction for loan {}", mapEntry.getKey(), e);
+                errors.add(e);
             }
         }
+        return errors;
+    }
 
-        List<Throwable> errors = new ArrayList<>();
+    private List<Throwable> processPeriodicAccrualBatch(final LocalDate tilldate,
+            final Collection<LoanScheduleAccrualData> loanScheduleAccrualDatas) {
+        final Map<Long, Collection<LoanScheduleAccrualData>> loanDataMap = groupAccrualDataByLoan(loanScheduleAccrualDatas);
+        final List<Throwable> errors = new ArrayList<>();
         for (Map.Entry<Long, Collection<LoanScheduleAccrualData>> mapEntry : loanDataMap.entrySet()) {
             try {
                 this.loanAccrualWritePlatformService.addPeriodicAccruals(tilldate, mapEntry.getKey(), mapEntry.getValue());
@@ -118,9 +138,16 @@ public class LoanAccrualPlatformServiceImpl implements LoanAccrualPlatformServic
                 errors.add(e);
             }
         }
-        if (!errors.isEmpty()) {
-            throw new JobExecutionException(errors);
+        return errors;
+    }
+
+    private static Map<Long, Collection<LoanScheduleAccrualData>> groupAccrualDataByLoan(
+            final Collection<LoanScheduleAccrualData> loanScheduleAccrualDatas) {
+        final Map<Long, Collection<LoanScheduleAccrualData>> loanDataMap = new HashMap<>();
+        for (final LoanScheduleAccrualData accrualData : loanScheduleAccrualDatas) {
+            loanDataMap.computeIfAbsent(accrualData.getLoanId(), id -> new ArrayList<>()).add(accrualData);
         }
+        return loanDataMap;
     }
 
     @Override

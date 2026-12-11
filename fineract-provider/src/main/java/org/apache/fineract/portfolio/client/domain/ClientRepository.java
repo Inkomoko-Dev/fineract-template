@@ -19,6 +19,7 @@
 package org.apache.fineract.portfolio.client.domain;
 
 import java.util.List;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
 import org.springframework.data.jpa.repository.Modifying;
@@ -36,9 +37,17 @@ public interface ClientRepository extends JpaRepository<Client, Long>, JpaSpecif
     @Query("select client from Client client where client.isOdooCustomerPosted= :isOdooCustomerPosted")
     List<Client> findByIsOdooPosted(@Param("isOdooCustomerPosted") boolean isOdooCustomerPosted);
 
+    @Query("select client from Client client where client.isOdooCustomerPosted = :isOdooCustomerPosted and client.id > :afterId order by client.id asc")
+    List<Client> findByIsOdooPostedAfterId(@Param("isOdooCustomerPosted") boolean isOdooCustomerPosted, @Param("afterId") long afterId,
+            Pageable pageable);
+
     @Query("select client from Client client where client.isOdooCustomerPosted= :isOdooCustomerPosted and client.isUpdatedToOdoo = :isUpdatedToOdoo")
     List<Client> getClientUpdatedDetailsByIsUpdatedToOdoo(@Param("isOdooCustomerPosted") boolean isOdooCustomerPosted,
             @Param("isUpdatedToOdoo") boolean isUpdatedToOdoo);
+
+    @Query("select client from Client client where client.isOdooCustomerPosted = :isOdooCustomerPosted and client.isUpdatedToOdoo = :isUpdatedToOdoo and client.id > :afterId order by client.id asc")
+    List<Client> findUpdatedDetailsNotPostedToOdooAfterId(@Param("isOdooCustomerPosted") boolean isOdooCustomerPosted,
+            @Param("isUpdatedToOdoo") boolean isUpdatedToOdoo, @Param("afterId") long afterId, Pageable pageable);
 
     // targeted update so an Odoo outcome never overwrites other client fields with a stale copy
     @Transactional

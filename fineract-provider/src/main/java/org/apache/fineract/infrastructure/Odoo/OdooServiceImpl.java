@@ -121,6 +121,7 @@ public class OdooServiceImpl implements OdooService {
     private static final Logger LOG = LoggerFactory.getLogger(OdooServiceImpl.class);
     public static final String FORM_URL_CONTENT_TYPE = "Content-Type";
     private static final long AUTH_FAILURE_LOG_INTERVAL_MS = 60_000L;
+    private static final int ODOO_CLIENT_SYNC_BATCH_SIZE = 500;
 
     @Value("${fineract.integrations.odoo.db}")
     private String odooDB;
@@ -318,39 +319,27 @@ public class OdooServiceImpl implements OdooService {
     @CronTarget(jobName = JobName.POST_CUSTOMERS_TO_ODDO)
     public void postClientsToOddo() throws JobExecutionException {
         Boolean isOdooEnabled = this.configurationDomainService.isOdooIntegrationEnabled();
-        if (isOdooEnabled && integrationLayerEnabled) {
-            syncClientsToOdoo(this.clientRepository.getClientByIsOdooPosted(false));
+        if (!Boolean.TRUE.equals(isOdooEnabled)) {
             return;
         }
-        if (isOdooEnabled) {
-            List<Client> clients = this.clientRepository.getClientByIsOdooPosted(false);
-
-            List<Throwable> errors = new ArrayList<>();
-
-            if (clients != null && clients.size() > 0) {
-                for (Client client : clients) {
-                    try {
-                        Integer id = createCustomerToOddo(client);
-                        if (id != null) {
-                            client.setOdooCustomerPosted(true);
-                            client.setOdooCustomerId(id);
-                            this.clientRepository.saveAndFlush(client);
-                        }
-                    } catch (Exception e) {
-                        Throwable realCause = e;
-                        if (e.getCause() != null) {
-                            realCause = e.getCause();
-                        }
-                        LOG.error("Error occurred while posting client to Odoo with id " + client.getId() + " message "
-                                + realCause.getMessage());
-                        errors.add(realCause);
-                    }
-                }
+        final List<Throwable> errors = new ArrayList<>();
+        long afterId = 0L;
+        while (true) {
+            final List<Client> clients = this.clientRepository.getClientByIsOdooPostedAfterId(false, afterId, ODOO_CLIENT_SYNC_BATCH_SIZE);
+            if (clients == null || clients.isEmpty()) {
+                break;
             }
-
-            if (errors.size() > 0) {
-                throw new JobExecutionException(errors);
+            LOG.info("Odoo client create sync batch requested={}, fetched={}, afterId={}", ODOO_CLIENT_SYNC_BATCH_SIZE, clients.size(),
+                    afterId);
+            if (integrationLayerEnabled) {
+                errors.addAll(syncClientsToOdooContinueOnError(clients));
+            } else {
+                errors.addAll(postClientsDirectlyToOdoo(clients));
             }
+            afterId = clients.get(clients.size() - 1).getId();
+        }
+        if (!errors.isEmpty()) {
+            throw new JobExecutionException(errors);
         }
     }
 
@@ -384,46 +373,77 @@ public class OdooServiceImpl implements OdooService {
     @CronTarget(jobName = JobName.POST_UPDATED_DETAILS_OF_CUSTOMER_TO_ODDO)
     public void postCustomerUpdatedDetailsToOddo() throws JobExecutionException {
         Boolean isOdooEnabled = this.configurationDomainService.isOdooIntegrationEnabled();
-        if (isOdooEnabled && integrationLayerEnabled) {
-            syncClientsToOdoo(this.clientRepository.getClientUpdatedDetailsNotPostedToOdoo(true));
+        if (!Boolean.TRUE.equals(isOdooEnabled)) {
             return;
         }
-        if (isOdooEnabled) {
-            List<Client> clients = this.clientRepository.getClientUpdatedDetailsNotPostedToOdoo(true);
-            List<Throwable> errors = new ArrayList<>();
-
-            if (clients != null && clients.size() > 0) {
-                for (Client client : clients) {
-                    try {
-                        Boolean status = updateCustomerToOddo(client);
-                        updateClientWithOdooUpdateStatus(status, client);
-                    } catch (Exception e) {
-                        Throwable realCause = e;
-                        if (e.getCause() != null) {
-                            realCause = e.getCause();
-                        }
-                        LOG.error("Error occurred while updating client to Odoo with id " + client.getId() + " message "
-                                + realCause.getMessage());
-                        errors.add(realCause);
-                    }
-                }
+        final List<Throwable> errors = new ArrayList<>();
+        long afterId = 0L;
+        while (true) {
+            final List<Client> clients = this.clientRepository.getClientUpdatedDetailsNotPostedToOdooAfterId(true, afterId,
+                    ODOO_CLIENT_SYNC_BATCH_SIZE);
+            if (clients == null || clients.isEmpty()) {
+                break;
             }
-            if (errors.size() > 0) {
-                throw new JobExecutionException(errors);
+            LOG.info("Odoo client update sync batch requested={}, fetched={}, afterId={}", ODOO_CLIENT_SYNC_BATCH_SIZE, clients.size(),
+                    afterId);
+            if (integrationLayerEnabled) {
+                errors.addAll(syncClientsToOdooContinueOnError(clients));
+            } else {
+                errors.addAll(updateClientsDirectlyToOdoo(clients));
             }
+            afterId = clients.get(clients.size() - 1).getId();
+        }
+        if (!errors.isEmpty()) {
+            throw new JobExecutionException(errors);
         }
     }
 
-    // stops at the first failure: it's the transport (Kafka or the integration layer), the rest would fail the same way
-    private void syncClientsToOdoo(List<Client> clients) throws JobExecutionException {
+    private List<Throwable> postClientsDirectlyToOdoo(final List<Client> clients) {
+        final List<Throwable> errors = new ArrayList<>();
+        for (Client client : clients) {
+            try {
+                Integer id = createCustomerToOddo(client);
+                if (id != null) {
+                    client.setOdooCustomerPosted(true);
+                    client.setOdooCustomerId(id);
+                    this.clientRepository.saveAndFlush(client);
+                }
+            } catch (Exception e) {
+                Throwable realCause = e.getCause() != null ? e.getCause() : e;
+                LOG.error("Error occurred while posting client to Odoo with id {} message {}", client.getId(), realCause.getMessage());
+                errors.add(realCause);
+            }
+        }
+        return errors;
+    }
+
+    private List<Throwable> updateClientsDirectlyToOdoo(final List<Client> clients) {
+        final List<Throwable> errors = new ArrayList<>();
+        for (Client client : clients) {
+            try {
+                Boolean status = updateCustomerToOddo(client);
+                updateClientWithOdooUpdateStatus(status, client);
+            } catch (Exception e) {
+                Throwable realCause = e.getCause() != null ? e.getCause() : e;
+                LOG.error("Error occurred while updating client to Odoo with id {} message {}", client.getId(), realCause.getMessage());
+                errors.add(realCause);
+            }
+        }
+        return errors;
+    }
+
+    // Continue on per-client transport failures so one bad payload does not abandon the rest of the page.
+    private List<Throwable> syncClientsToOdooContinueOnError(final List<Client> clients) {
+        final List<Throwable> errors = new ArrayList<>();
         for (Client client : clients) {
             try {
                 syncClient(client);
             } catch (Exception e) {
-                LOG.error("Client sync to Odoo stopped at client {}: {}", client.getId(), e.getMessage());
-                throw new JobExecutionException(List.<Throwable>of(e));
+                LOG.error("Client sync to Odoo failed for client {} and will continue: {}", client.getId(), e.getMessage());
+                errors.add(e);
             }
         }
+        return errors;
     }
 
     @Override
@@ -1111,16 +1131,21 @@ public class OdooServiceImpl implements OdooService {
         return response;
     }
 
+    private static final int ODOO_JOURNAL_SYNC_BATCH_SIZE = 500;
+    private static final int ODOO_JOURNAL_SYNC_MAX_ERRORS = 50;
+
     @Override
     @CronTarget(jobName = JobName.POST_JOURNAL_ENTRY_TO_ODDO)
     public void postJournalEntryToOddo() throws JobExecutionException {
         Boolean isOdooEnabled = this.configurationDomainService.isOdooIntegrationEnabled();
         List<Throwable> errors = new ArrayList<>();
         if (isOdooEnabled) {
-            // get loan accounts with transactions not posted to Odoo
+            // Bound each cron run so an unbounded backlog cannot overrun the overnight window.
             List<LoanTransactionNotPostedToOdooInstanceData> loanTransactionNotPostedToOdooInstanceData = loanReadPlatformService
-                    .retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo();
-            LOG.trace("Loan Transaction Not Posted to Odoo " + loanTransactionNotPostedToOdooInstanceData.toString());
+                    .retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo(null, null, null, null, null,
+                            ODOO_JOURNAL_SYNC_BATCH_SIZE);
+            LOG.info("Odoo journal sync batch size requested={}, fetched={}", ODOO_JOURNAL_SYNC_BATCH_SIZE,
+                    loanTransactionNotPostedToOdooInstanceData == null ? 0 : loanTransactionNotPostedToOdooInstanceData.size());
             if (!CollectionUtils.isEmpty(loanTransactionNotPostedToOdooInstanceData)) {
                 getTransactions(loanTransactionNotPostedToOdooInstanceData, errors, 0);
             }
@@ -1140,9 +1165,22 @@ public class OdooServiceImpl implements OdooService {
     private int getTransactions(List<LoanTransactionNotPostedToOdooInstanceData> loanTransactionNotPostedToOdooInstanceData, List<Throwable> errors, int transactions) {
 
         LOG.debug("Number of Transactions to post: {}", loanTransactionNotPostedToOdooInstanceData.size());
+        final List<Long> transactionIds = loanTransactionNotPostedToOdooInstanceData.stream()
+                .map(LoanTransactionNotPostedToOdooInstanceData::getLoanTransactionId).collect(Collectors.toList());
+        final Map<Long, List<JournalEntry>> journalEntriesByTransactionId = CollectionUtils.isEmpty(transactionIds)
+                ? Collections.emptyMap()
+                : this.journalEntryRepository.findJournalEntriesByIsOddoPostedAndLoanTransactionIds(false, transactionIds).stream()
+                        .filter(entry -> entry.getLoanTransaction() != null)
+                        .collect(Collectors.groupingBy(entry -> entry.getLoanTransaction().getId()));
+
         for (LoanTransactionNotPostedToOdooInstanceData transaction : loanTransactionNotPostedToOdooInstanceData) {
-            List<JournalEntry> JE = this.journalEntryRepository.findJournalEntriesByIsOddoPosted(false,
-                    transaction.getLoanTransactionId());
+            if (errors.size() >= ODOO_JOURNAL_SYNC_MAX_ERRORS) {
+                errors.add(new IllegalStateException(
+                        "Odoo journal sync aborted after " + ODOO_JOURNAL_SYNC_MAX_ERRORS + " errors in one batch"));
+                break;
+            }
+            List<JournalEntry> JE = journalEntriesByTransactionId.getOrDefault(transaction.getLoanTransactionId(),
+                    Collections.emptyList());
             postJournalEntries(errors, JE, transaction.getLoanTransactionId(), transaction.getTransactionType(),
                     transaction.getIsReversed(), transaction.getLoanAccountNo(), transaction.getLocation(),transaction.getFundId());
             transactions +=1;

@@ -84,6 +84,9 @@ public class KivaLoanAwaitingApproval extends AbstractPersistableCustom {
     @Column(name = "funded_amount")
     private BigDecimal fundedAmount;
 
+    @Column(name = "staging_run_id", length = 36)
+    private String stagingRunId;
+
     public KivaLoanAwaitingApproval() {}
 
     public KivaLoanAwaitingApproval(KivaLoanData kivaLoanData) {
@@ -112,5 +115,10 @@ public class KivaLoanAwaitingApproval extends AbstractPersistableCustom {
         this.issueReportedBy = kivaLoanData.getIssue_reported_by();
         this.flexibleFundraisingEnabled = kivaLoanData.getFlexible_fundraising_enabled();
         this.fundedAmount = kivaLoanData.getFundedAmount();
+    }
+
+    public KivaLoanAwaitingApproval(KivaLoanData kivaLoanData, String stagingRunId) {
+        this(kivaLoanData);
+        this.stagingRunId = stagingRunId;
     }
 }

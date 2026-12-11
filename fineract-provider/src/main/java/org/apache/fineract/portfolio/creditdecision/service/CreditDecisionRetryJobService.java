@@ -21,7 +21,9 @@ package org.apache.fineract.portfolio.creditdecision.service;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.jobs.annotation.CronTarget;
+import org.apache.fineract.infrastructure.jobs.exception.JobExecutionException;
 import org.apache.fineract.infrastructure.jobs.service.JobName;
+import org.apache.fineract.infrastructure.jobs.service.JobResult;
 import org.springframework.stereotype.Service;
 
 /**
@@ -37,14 +39,22 @@ public class CreditDecisionRetryJobService {
     private final CreditDecisionAutoStart autoStart;
 
     @CronTarget(jobName = JobName.RETRY_FAILED_CREDIT_DECISIONS)
-    public void retryFailedCreditDecisions() {
+    public void retryFailedCreditDecisions() throws JobExecutionException {
         final int started = autoStart.drainPending();
         if (started > 0) {
             log.info("Processed {} pending automatic credit decision start(s) from the outbox", started);
         }
-        final int sent = service.retryDue();
-        if (sent > 0) {
-            log.info("Sent {} failed credit decision request(s) again", sent);
+        final CreditDecisionLoanService.RetryDueResult result = service.retryDue();
+        final JobResult jobResult = new JobResult();
+        for (int i = 0; i < result.getSent(); i++) {
+            jobResult.processedOne();
         }
+        for (final Throwable error : result.getErrors()) {
+            jobResult.failedOne(error);
+        }
+        if (result.getSent() > 0) {
+            log.info("Sent {} failed credit decision request(s) again ({})", result.getSent(), jobResult.summary());
+        }
+        jobResult.throwIfFailures();
     }
 }

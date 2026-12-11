@@ -188,6 +188,9 @@ public interface LoanRepository extends JpaRepository<Loan, Long>, JpaSpecificat
     @Query(FIND_LOAN_ACCOUNTS_TO_BE_POSTED_TO_KIVA)
     List<Loan> findLoanAccountsToBePostedToKiva();
 
+    @Query(FIND_LOAN_ACCOUNTS_TO_BE_POSTED_TO_KIVA + " and loan.id > :afterId order by loan.id asc")
+    List<Loan> findLoanAccountsToBePostedToKivaAfterId(@Param("afterId") long afterId, Pageable pageable);
+
     /**
      * Finds loans matching the bulk reschedule filter criteria. Uses JPA Specification to dynamically build queries
      * based on the provided filter DTO and user's accessible offices.

@@ -27,7 +27,9 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.jobs.annotation.CronTarget;
+import org.apache.fineract.infrastructure.jobs.exception.JobExecutionException;
 import org.apache.fineract.infrastructure.jobs.service.JobName;
+import org.apache.fineract.infrastructure.jobs.service.JobResult;
 import org.apache.fineract.portfolio.loanclassification.data.LoanClassificationArrearsBand;
 import org.apache.fineract.portfolio.loanclassification.data.LoanClassificationOutcome;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -45,7 +47,7 @@ public class LoanClassificationJobService {
     private final JdbcTemplate jdbcTemplate;
 
     @CronTarget(jobName = JobName.CLASSIFY_LOANS)
-    public void classifyLoans() {
+    public void classifyLoans() throws JobExecutionException {
         final OffsetDateTime jobStart = DateUtils.getOffsetDateTimeOfTenant();
         expireOverridesFromPreviousRuns(jobStart);
         final Map<Long, List<LoanClassificationArrearsBand>> bandCache = new HashMap<>();
@@ -56,6 +58,7 @@ public class LoanClassificationJobService {
         int skippedOverride = 0;
         int failed = 0;
         final List<String> errors = new ArrayList<>();
+        final JobResult jobResult = new JobResult();
         while (true) {
             final List<LoanClassificationCandidateAssembler.Candidate> batch = this.candidateAssembler.loadPage(lastLoanId,
                     LoanClassificationCandidateAssembler.BATCH_SIZE);
@@ -66,11 +69,13 @@ public class LoanClassificationJobService {
             for (final LoanClassificationCandidateAssembler.Candidate candidate : batch) {
                 lastLoanId = candidate.getLoanId();
                 processed++;
+                jobResult.processedOne();
                 try {
                     final LoanClassificationOutcome outcome = this.writePlatformService.applyComputed(candidate,
                             LoanClassificationOutcome.SOURCE_AUTO, null, DateUtils.getOffsetDateTimeOfTenant(), false, bandCache);
                     if (outcome == null) {
                         skippedOverride++;
+                        jobResult.skippedOne();
                     } else if (outcome.isValid()) {
                         classified++;
                     } else {
@@ -80,6 +85,7 @@ public class LoanClassificationJobService {
                     }
                 } catch (final Exception ex) {
                     failed++;
+                    jobResult.failedOne(ex);
                     log.error("Loan classification failed for loan {} and will continue with the rest of the batch", candidate.getLoanId(),
                             ex);
                     addError(errors, "loanId=" + candidate.getLoanId() + " exception=" + ex.getMessage());
@@ -99,12 +105,13 @@ public class LoanClassificationJobService {
                 java.sql.Timestamp.from(jobStart.toInstant()), java.sql.Timestamp.from(DateUtils.getOffsetDateTimeOfTenant().toInstant()),
                 processed, classified, flagged, skippedOverride, errorLog);
         if (errorLog != null) {
-            log.error("Loan classification run completed with flagged or failed loans ({} flagged, {} failed):\n{}", flagged, failed,
-                    errorLog);
+            log.error("Loan classification run completed with flagged or failed loans ({} flagged, {} failed) {}:\n{}", flagged, failed,
+                    jobResult.summary(), errorLog);
         } else {
-            log.info("Loan classification run processed {} loans ({} classified, {} flagged, {} skipped due to manual override, {} failed)",
-                    processed, classified, flagged, skippedOverride, failed);
+            log.info("Loan classification run {} (classified={}, flagged={}, skippedOverride={})", jobResult.summary(), classified, flagged,
+                    skippedOverride);
         }
+        jobResult.throwIfFailures();
     }
 
     static void addError(final List<String> errors, final String line) {
