@@ -102,7 +102,11 @@ public class OdooServiceImplTest {
         // runs — wire the mock in directly rather than relying on Mockito's field-injection heuristics
         ReflectionTestUtils.setField(odooService, "genericExecutorService", genericExecutorService);
         ReflectionTestUtils.setField(odooService, "logReporter", logReporter);
+        ReflectionTestUtils.setField(odooService, "dispatchClaim", dispatchClaim);
     }
+
+    @Mock
+    private OdooJournalDispatchClaim dispatchClaim;
 
     @Mock
     private LogReporter logReporter;
@@ -371,6 +375,94 @@ public class OdooServiceImplTest {
         org.junit.jupiter.api.Assertions.assertThrows(JobExecutionException.class, () -> odooService.postClientsToOddo());
 
         verify(second, never()).getMobileNo();
+    }
+
+    @Test
+    void sweepDoesNotResendATransactionAlreadyOnItsWayToOdoo() throws Exception {
+        given(configurationDomainService.isOdooIntegrationEnabled()).willReturn(true);
+        given(loanReadPlatformService.retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo())
+                .willReturn(List.of(unpostedRepayment(3493919L)));
+        given(dispatchClaim.claim(3493919L)).willReturn(false);
+        final OdooServiceImpl sweep = org.mockito.Mockito.spy(odooService);
+
+        sweep.postJournalEntryToOddo();
+
+        verify(journalEntryRepository, never()).findJournalEntriesByIsOddoPosted(false, 3493919L);
+        verify(sweep, never()).createJournalEntryToOddo(any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void sweepKeepsTheClaimWhenOdooMayStillPostTheJournal() throws Exception {
+        final OdooServiceImpl sweep = sweepWithOneClaimedRepayment(3493919L);
+        org.mockito.Mockito.doThrow(new OdooServiceImpl.OdooDispatchAttemptedException(new java.io.IOException("read timed out")))
+                .when(sweep).createJournalEntryToOddo(any(), eq(3493919L), any(), any(), any(), any(), any());
+
+        org.junit.jupiter.api.Assertions.assertThrows(JobExecutionException.class, sweep::postJournalEntryToOddo);
+
+        verify(dispatchClaim, never()).release(3493919L);
+    }
+
+    @Test
+    void sweepReleasesTheClaimWhenNothingReachedOdoo() throws Exception {
+        final OdooServiceImpl sweep = sweepWithOneClaimedRepayment(3493919L);
+        org.mockito.Mockito.doThrow(new org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException(
+                "error.posting.journal.entries.to.odoo.has.failed.due.to.missing.client.id.or.partner.id", "no partner"))
+                .when(sweep).createJournalEntryToOddo(any(), eq(3493919L), any(), any(), any(), any(), any());
+
+        org.junit.jupiter.api.Assertions.assertThrows(JobExecutionException.class, sweep::postJournalEntryToOddo);
+
+        verify(dispatchClaim).release(3493919L);
+    }
+
+    @Test
+    void sweepKeepsTheClaimOnceOdooAcceptedTheJournal() throws Exception {
+        ReflectionTestUtils.setField(odooService, "integrationLayerEnabled", false);
+        final OdooServiceImpl sweep = sweepWithOneClaimedRepayment(3493919L);
+        final JsonObject queued = new JsonObject();
+        queued.addProperty("success", true);
+        queued.addProperty("ack", true);
+        org.mockito.Mockito.doReturn(queued).when(sweep).createJournalEntryToOddo(any(), eq(3493919L), any(), any(), any(), any(),
+                any());
+
+        sweep.postJournalEntryToOddo();
+
+        verify(dispatchClaim, never()).release(3493919L);
+    }
+
+    @Test
+    void odooRefusalReleasesTheClaimSoTheNextSweepRetries() {
+        given(journalEntryRepository.findJournalEntriesByLoanTransactionId("L555")).willReturn(List.of(mock(JournalEntry.class)));
+
+        odooService.updateJournalEntryWithOdooStatus("{\"cbs_journal_entry_id\":\"555\",\"responseCode\":\"FAILED\","
+                + "\"responseMessage\":\"account not found\"}");
+
+        verify(dispatchClaim).release(555L);
+    }
+
+    @Test
+    void odooPostedAnswerLeavesTheClaimInPlace() {
+        given(journalEntryRepository.findJournalEntriesByLoanTransactionId("L555")).willReturn(List.of());
+
+        odooService.updateJournalEntryWithOdooStatus("{\"cbs_journal_entry_id\":\"555\",\"responseCode\":\"POSTED\","
+                + "\"journal_entry_no\":\"JE-1\",\"journalDetails\":[]}");
+
+        verify(dispatchClaim, never()).release(any());
+    }
+
+    private OdooServiceImpl sweepWithOneClaimedRepayment(final Long loanTransactionId) {
+        given(configurationDomainService.isOdooIntegrationEnabled()).willReturn(true);
+        given(loanReadPlatformService.retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo())
+                .willReturn(List.of(unpostedRepayment(loanTransactionId)));
+        given(dispatchClaim.claim(loanTransactionId)).willReturn(true);
+        given(journalEntryRepository.findJournalEntriesByIsOddoPosted(false, loanTransactionId))
+                .willReturn(List.of(mock(JournalEntry.class), mock(JournalEntry.class)));
+        return org.mockito.Mockito.spy(odooService);
+    }
+
+    private static org.apache.fineract.portfolio.loanaccount.data.LoanTransactionNotPostedToOdooInstanceData unpostedRepayment(
+            final Long loanTransactionId) {
+        return new org.apache.fineract.portfolio.loanaccount.data.LoanTransactionNotPostedToOdooInstanceData(loanTransactionId, 431328L,
+                "000431328", 2L, false, "4", LocalDate.of(2026, 11, 6), "KES", "Nairobi", 1L);
     }
 
     private JsonObject clientOutcome(String responseCode, Integer partnerId) {

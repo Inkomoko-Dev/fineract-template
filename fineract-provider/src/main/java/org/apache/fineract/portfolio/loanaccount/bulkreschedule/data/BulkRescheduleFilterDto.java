@@ -60,4 +60,6 @@ public class BulkRescheduleFilterDto implements Serializable {
 
     /** Optional filter: list of loan IDs to exclude from rescheduling */
     private List<Long> excludedLoanIds;
+
+    private List<Long> reviewedDueDateOverrideLoanIds;
 }

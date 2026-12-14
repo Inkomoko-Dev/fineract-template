@@ -103,6 +103,11 @@ public class BulkRescheduleLoanWorker {
             return;
         }
         final ReschedulingDetailsDto loanDetails = gson.fromJson(gson.toJson(details), ReschedulingDetailsDto.class);
+        final Optional<String> scheduleSkipReason = validationService.findCustomScheduleSkipReason(loan, loanDetails, filters);
+        if (scheduleSkipReason.isPresent()) {
+            markSkipped(result, scheduleSkipReason.get());
+            return;
+        }
         final InterestMethod interestMethod = LoanBulkRescheduleSpecification.parseInterestMethod(filters.getInterestMethod());
         final Optional<String> alreadyAtTarget = validationService.findAlreadyAtTargetSkipReason(loan, loanDetails.getNewInterestRate(),
                 interestMethod);
@@ -118,8 +123,7 @@ public class BulkRescheduleLoanWorker {
             markSkipped(result, "Already processed in this execution");
             return;
         }
-        final Optional<String> skipReason = validationService.findCustomScheduleSkipReason(loan, loanDetails)
-                .or(() -> validationService.findMatchingMismatchReason(loan, filters));
+        final Optional<String> skipReason = validationService.findMatchingMismatchReason(loan, filters);
         if (skipReason.isPresent()) {
             markSkipped(result, skipReason.get());
             return;
@@ -142,6 +146,7 @@ public class BulkRescheduleLoanWorker {
         result.setOriginalRescheduleRequestId(requestId);
         resultRepository.save(result);
         noteService.addRescheduleNoteToLoan(loan, execution);
+        result.recordExecution();
         markSucceeded(result, loan, requestId);
     }
 
@@ -358,16 +363,19 @@ public class BulkRescheduleLoanWorker {
         rescheduleEngine.undoApprovedReschedule(request.getId(), null, result.getOriginalInterestRate());
         noteService.addRollbackNoteToLoan(loan, result.getExecution(), resultId, rollbackReason);
         result.setStatus(BulkRescheduleResultStatus.ROLLED_BACK);
+        result.recordRollback(rollbackReason);
         final String reason = rollbackReason == null || rollbackReason.isBlank() ? "-" : rollbackReason.trim();
         result.setErrorMessage(ROLLBACK_REASON_PREFIX + reason);
         resultRepository.save(result);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public void markRollbackFailed(final Long executionId, final Long resultId, final String workerToken, final Exception cause) {
+    public void markRollbackFailed(final Long executionId, final Long resultId, final String workerToken, final String rollbackReason,
+            final Exception cause) {
         final BulkRescheduleResult result = findClaimedRollbackResult(executionId, resultId, workerToken);
         if (result != null) {
             result.setStatus(BulkRescheduleResultStatus.ROLLBACK_FAILED);
+            result.recordRollback(rollbackReason);
             result.setErrorMessage("Rollback failed: " + cause.getMessage());
             resultRepository.save(result);
         }

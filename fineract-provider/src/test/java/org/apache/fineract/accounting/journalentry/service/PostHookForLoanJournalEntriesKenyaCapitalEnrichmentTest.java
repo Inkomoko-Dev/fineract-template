@@ -96,6 +96,12 @@ public class PostHookForLoanJournalEntriesKenyaCapitalEnrichmentTest {
     @Mock
     private ApplicationEventPublisher eventPublisher;
 
+    @Mock
+    private org.apache.fineract.infrastructure.hooks.domain.HookRepository hookRepository;
+
+    @Mock
+    private org.apache.fineract.infrastructure.Odoo.OdooJournalDispatchClaim odooJournalDispatchClaim;
+
     @InjectMocks
     private JournalEntryWritePlatformServiceJpaRepositoryImpl service;
 
