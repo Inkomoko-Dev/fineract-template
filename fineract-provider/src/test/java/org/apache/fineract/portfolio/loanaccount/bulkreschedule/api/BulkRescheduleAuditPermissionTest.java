@@ -18,6 +18,7 @@
  */
 package org.apache.fineract.portfolio.loanaccount.bulkreschedule.api;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -27,13 +28,17 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import javax.ws.rs.core.StreamingOutput;
 import org.apache.fineract.commands.service.PortfolioCommandSourceWritePlatformService;
 import org.apache.fineract.infrastructure.core.api.ApiRequestParameterHelper;
 import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant;
@@ -44,6 +49,9 @@ import org.apache.fineract.infrastructure.security.service.PlatformSecurityConte
 import org.apache.fineract.organisation.office.domain.Office;
 import org.apache.fineract.organisation.office.domain.OfficeRepository;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleExecution;
+import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleExecution.BulkRescheduleExecutionStatus;
+import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleResult;
+import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleResult.BulkRescheduleResultStatus;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.repository.BulkRescheduleAuditRepository;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.repository.BulkRescheduleExecutionRepository;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.repository.BulkRescheduleResultRepository;
@@ -59,7 +67,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.User;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -71,6 +82,7 @@ class BulkRescheduleAuditPermissionTest {
     private final PlatformSecurityContext context = mock(PlatformSecurityContext.class);
     private final BulkRescheduleExecutionRepository executionRepository = mock(BulkRescheduleExecutionRepository.class);
     private final BulkRescheduleAuditRepository auditRepository = mock(BulkRescheduleAuditRepository.class);
+    private final OfficeRepository officeRepository = mock(OfficeRepository.class);
     private final OfficeHierarchyService officeHierarchyService = mock(OfficeHierarchyService.class);
     private AppUser requester;
 
@@ -144,15 +156,114 @@ class BulkRescheduleAuditPermissionTest {
                 () -> resourceFor(userWith(22L, permission("APPROVE", "RESCHEDULELOAN"))).getAuditHistory(EXECUTION_ID));
     }
 
-    @SuppressWarnings("unchecked")
+    @Test
+    void csvIncludesEntityBranchInterestMethodAndRowActorAndTimestamp() throws Exception {
+        final var results = mock(BulkRescheduleResultRepository.class);
+        final var first = new BulkRescheduleResult();
+        first.setLoanId(21L);
+        first.setOfficeName("Nairobi, East");
+        first.setInterestRateMethod("DECLINING_BALANCE");
+        first.setStatus(BulkRescheduleResultStatus.SUCCEEDED);
+        first.setActorUsername("operator-1");
+        first.setActionTimestamp(LocalDateTime.of(2026, 12, 7, 9, 15));
+        final var second = new BulkRescheduleResult();
+        second.setLoanId(22L);
+        second.setOfficeName("Historical Mombasa Branch");
+        second.setInterestRateMethod("FLAT");
+        second.setStatus(BulkRescheduleResultStatus.FAILED);
+        second.setActorUsername("=operator-2");
+        second.setActionTimestamp(LocalDateTime.of(2026, 12, 7, 9, 16));
+        final var historical = new BulkRescheduleResult();
+        historical.setLoanId(23L);
+        historical.setStatus(BulkRescheduleResultStatus.SUCCEEDED);
+        historical.setOfficeName("Archived Branch");
+        historical.setCreatedAt(LocalDateTime.of(2026, 12, 6, 9, 10));
+        final var execution = this.executionRepository.findById(EXECUTION_ID).orElseThrow();
+        execution.setStatus(BulkRescheduleExecutionStatus.COMPLETED);
+        execution.setExecutionStartedAt(LocalDateTime.of(2026, 12, 7, 9, 0));
+        stubEntityHierarchy();
+        when(results.findPageByExecutionId(anyLong(), any())).thenReturn(new PageImpl<>(List.of(first, second, historical)));
+
+        final var lines = downloadCsv(results);
+
+        assertThat(lines).hasSize(4);
+        assertThat(lines.get(0)).endsWith("\"Entity\",\"Branch\",\"Interest Method\",\"Actor\",\"Timestamp\"");
+        assertThat(lines.get(1)).endsWith("\"Kenya Capital\",\"Nairobi, East\",\"DECLINING_BALANCE\",\"operator-1\",\"2026-12-07T09:15\"");
+        assertThat(lines.get(2)).endsWith("\"Kenya Capital\",\"Historical Mombasa Branch\",\"FLAT\",\"'=operator-2\",\"2026-12-07T09:16\"");
+        assertThat(lines.get(3)).endsWith("\"Kenya Capital\",\"Archived Branch\",\"\",\"\",\"\"");
+    }
+
+    @Test
+    void csvUsesCreationTimeForHistoricalPreviewRows() throws Exception {
+        final var results = mock(BulkRescheduleResultRepository.class);
+        final var execution = this.executionRepository.findById(EXECUTION_ID).orElseThrow();
+        execution.setStatus(BulkRescheduleExecutionStatus.PREVIEW);
+        final var historical = new BulkRescheduleResult();
+        historical.setLoanId(24L);
+        historical.setOfficeName("Historical Branch");
+        historical.setStatus(BulkRescheduleResultStatus.PREVIEW_MATCHED);
+        historical.setCreatedAt(LocalDateTime.of(2026, 12, 6, 9, 10));
+        stubEntityHierarchy();
+        when(results.findPageByExecutionId(anyLong(), any())).thenReturn(new PageImpl<>(List.of(historical)));
+
+        assertThat(downloadCsv(results).get(1)).endsWith("\"Kenya Capital\",\"Historical Branch\",\"\",\"\",\"2026-12-06T09:10\"");
+    }
+
+    private List<String> downloadCsv(final BulkRescheduleResultRepository results) throws Exception {
+        final var resource = resourceFor(this.requester, results);
+        final var csv = (StreamingOutput) resource.downloadResultsCsv(EXECUTION_ID).getEntity();
+        final var output = new ByteArrayOutputStream();
+        csv.write(output);
+        return output.toString(StandardCharsets.UTF_8).lines().toList();
+    }
+
+    private void stubEntityHierarchy() {
+        final var sharedRoot = mock(Office.class);
+        final var entity = mock(Office.class);
+        final var region = mock(Office.class);
+        final var selectedOffice = mock(Office.class);
+        when(entity.getName()).thenReturn("Kenya Capital");
+        when(entity.getParent()).thenReturn(sharedRoot);
+        when(region.getParent()).thenReturn(entity);
+        when(selectedOffice.getParent()).thenReturn(region);
+        when(this.officeRepository.findById(OFFICE_ID)).thenReturn(Optional.of(selectedOffice));
+    }
+
+    @Test
+    void rowWriteCapturesActingUserAndBackgroundEnrichmentPreservesAttribution() {
+        final var row = new BulkRescheduleResult();
+        final var context = SecurityContextHolder.createEmptyContext();
+        context.setAuthentication(new UsernamePasswordAuthenticationToken(this.requester, null, List.of()));
+        final var previous = SecurityContextHolder.getContext();
+        try {
+            SecurityContextHolder.setContext(context);
+            ReflectionTestUtils.invokeMethod(row, "recordResultWrite");
+            final LocalDateTime timestamp = row.getActionTimestamp();
+            assertThat(timestamp).isNotNull();
+            assertThat(row.getActorUsername()).isEqualTo(this.requester.getUsername());
+
+            SecurityContextHolder.clearContext();
+            ReflectionTestUtils.invokeMethod(row, "recordResultWrite");
+            assertThat(row.getActorUsername()).isEqualTo(this.requester.getUsername());
+            assertThat(row.getActionTimestamp()).isEqualTo(timestamp);
+        } finally {
+            SecurityContextHolder.setContext(previous);
+        }
+    }
+
     private BulkRescheduleApiResource resourceFor(final AppUser user) {
+        return resourceFor(user, mock(BulkRescheduleResultRepository.class));
+    }
+
+    @SuppressWarnings("unchecked")
+    private BulkRescheduleApiResource resourceFor(final AppUser user, final BulkRescheduleResultRepository results) {
         when(this.context.authenticatedUser()).thenReturn(user);
         return new BulkRescheduleApiResource((DefaultToApiJsonSerializer<Object>) mock(DefaultToApiJsonSerializer.class),
                 mock(DefaultToApiJsonSerializer.class), this.context, new ApiRequestParameterHelper(),
                 mock(PortfolioCommandSourceWritePlatformService.class), mock(BulkRescheduleService.class),
-                mock(BulkRescheduleExecutionService.class), this.executionRepository, mock(BulkRescheduleResultRepository.class),
-                mock(OfficeRepository.class), this.officeHierarchyService, mock(AppUserRepository.class), this.auditRepository,
-                mock(BulkRescheduleResultExportService.class));
+                mock(BulkRescheduleExecutionService.class), this.executionRepository, results,
+                this.officeRepository, this.officeHierarchyService, mock(AppUserRepository.class), this.auditRepository,
+                new BulkRescheduleResultExportService(results, this.officeRepository));
     }
 
     private static Permission permission(final String action, final String entity) {

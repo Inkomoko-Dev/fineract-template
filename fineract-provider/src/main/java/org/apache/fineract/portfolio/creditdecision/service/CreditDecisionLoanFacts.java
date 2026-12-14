@@ -239,9 +239,9 @@ public class CreditDecisionLoanFacts {
                 case "cfUseNote":
                     return loanUseNotes();
                 case "cfLimit":
-                    return plain(loan().get("approved_principal"));
+                    return selectedLoanLimit();
                 case "cfRepay":
-                    return plain(loan().get("fixed_emi_amount"));
+                    return monthlyRepaymentAmount();
                 case "idType":
                     return identifierField("idType");
                 case "idNo":
@@ -273,9 +273,10 @@ public class CreditDecisionLoanFacts {
         private Map<String, Object> loan() {
             if (loan == null) {
                 final List<Map<String, Object>> rows = jdbc.queryForList(
-                        "SELECT client_id, loan_status_id, currency_code, principal_amount_proposed, approved_principal, fixed_emi_amount, "
-                                + "term_frequency, term_period_frequency_enum, loanpurpose_cv_id, loan_counter, "
-                                + "generic_loan_counter, repay_every, repayment_period_frequency_enum, description FROM m_loan WHERE id = ?",
+                        "SELECT l.client_id, l.loan_status_id, l.currency_code, l.principal_amount_proposed, l.approved_principal, "
+                                + "l.fixed_emi_amount, l.term_frequency, l.term_period_frequency_enum, l.loanpurpose_cv_id, l.loan_counter, "
+                                + "l.generic_loan_counter, l.repay_every, l.repayment_period_frequency_enum, l.description, "
+                                + "p.name AS product_name FROM m_loan l LEFT JOIN m_product_loan p ON p.id = l.product_id WHERE l.id = ?",
                         loanId);
                 loan = rows.isEmpty() ? Map.of() : rows.get(0);
             }
@@ -318,19 +319,19 @@ public class CreditDecisionLoanFacts {
         /**
          * Running / Idea. The Due Diligence idea-client flag (m_loan_decision.is_idea_client) is authoritative once it has
          * been captured. The request is sent at Review Application, before Due Diligence, so until then the stage is read
-         * from the client's business records: a business start date that is today or earlier is a Running business, a
-         * start date still in the future is an Idea-stage business. Omitted when neither source has a value.
+         * from the loan product (idea-stage products) or the client's business start date (future start → Idea). Omitted
+         * when neither source has a value.
          */
         private Object businessStage() {
             final Map<String, Object> d = diligence();
             if (d != null && d.containsKey("is_idea_client") && d.get("is_idea_client") != null) {
                 return isTrue(d.get("is_idea_client")) ? "Idea" : "Running";
             }
-            final LocalDate started = businessStartDate();
-            if (started == null) {
+            final Boolean inferred = inferredIdeaBeforeDueDiligence();
+            if (inferred == null) {
                 return null;
             }
-            return started.isAfter(today) ? "Idea" : "Running";
+            return inferred ? "Idea" : "Running";
         }
 
         /**
@@ -1089,33 +1090,68 @@ public class CreditDecisionLoanFacts {
         }
 
         /**
-         * Idea-stage uses first projected month amounts; Running uses Month0 actuals from loan_cashflow_information —
-         * same income/expense particular types as the financial-ratio report. When {@code is_idea_client} is not set
-         * yet, projections are used only if projection rows already exist; Month0 is never assumed to mean Actual.
+         * Idea / Running for cashflow before Due Diligence writes {@code is_idea_client}. Same rule as
+         * {@link #businessStage()}: an idea-stage loan product, or a future business start date, is Idea; a start date
+         * today or earlier (on a non-idea product) is Running; unknown when neither signal is held.
+         */
+        private Boolean inferredIdeaBeforeDueDiligence() {
+            if (ideaStageProduct()) {
+                return Boolean.TRUE;
+            }
+            final LocalDate started = businessStartDate();
+            if (started == null) {
+                return null;
+            }
+            return started.isAfter(today);
+        }
+
+        /**
+         * CBS idea-stage / starter products are named with "idea-stage" (e.g. Islamic-idea-stage, Proj-Idea-Stage). Used
+         * before Due Diligence writes {@code is_idea_client} so Idea applications are not scored on Month0 Actual
+         * (CGLT-880 D-07).
+         */
+        private boolean ideaStageProduct() {
+            final Object name = loan().get("product_name");
+            if (name == null) {
+                return false;
+            }
+            final String normalized = name.toString().toLowerCase(Locale.ROOT).replace('_', '-').replace(' ', '-');
+            return normalized.contains("idea-stage");
+        }
+
+        /**
+         * Idea-stage uses first projected month amounts — never historical Month0 labelled Actual (CGLT-880 D-07).
+         * Running uses Month0 actuals. Before Due Diligence the flag is unset: infer Idea/Running from the idea-stage
+         * product name or business start date (same as {@code businessStage}); when that is also unknown, send Month0
+         * Actual when those rows exist (D-01). Projection rows alone never force Projected (D-04).
          */
         private void loadCashflow() {
             if (cashflowLoaded) {
                 return;
             }
             cashflowLoaded = true;
-            final Boolean flag = ideaClientFlag();
+            Boolean idea = ideaClientFlag();
+            if (idea == null) {
+                idea = inferredIdeaBeforeDueDiligence();
+            }
             final boolean useProjected;
-            if (Boolean.TRUE.equals(flag)) {
+            if (Boolean.TRUE.equals(idea)) {
                 useProjected = true;
                 cachedAssessmentType = "Projected";
-            } else if (Boolean.FALSE.equals(flag)) {
+            } else if (Boolean.FALSE.equals(idea)) {
                 useProjected = false;
                 cachedAssessmentType = "Actual";
-            } else if (hasProjectionRows()) {
-                // flag not written yet (pre-due-diligence send): only Projected when projection rows already exist
-                useProjected = true;
-                cachedAssessmentType = "Projected";
             } else {
-                // do not invent Actual from Month0 while the Idea/Running flag is unknown
-                cachedAssessmentType = null;
-                return;
+                // Stage unknown at Review Application. Prefer Actual Month0; omit when none exist (D-01).
+                useProjected = false;
+                if (!hasActualMonth0Rows()) {
+                    cachedAssessmentType = null;
+                    return;
+                }
+                cachedAssessmentType = "Actual";
             }
             if (useProjected) {
+                // Idea: projections only — never fall back to Month0 actuals (D-07).
                 cachedSales = projectedSum(
                         "cashFlowT.code_value = 'INCOME' AND particularT.code_value IN ('Sales Income', 'Other Income')");
                 cachedExpenses = projectedSum(
@@ -1128,10 +1164,14 @@ public class CreditDecisionLoanFacts {
                     "cashFlowT.code_value = 'EXPENSE' AND particularT.code_value IN ('Purchases', 'Business Expenses', 'Household Expenses')");
         }
 
-        private boolean hasProjectionRows() {
+        private boolean hasActualMonth0Rows() {
             final Long count = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM m_loan_cashflow_projection proj "
-                            + "JOIN loan_cashflow_information info ON info.id = proj.cashflow_info_id WHERE info.loan_id = ?",
+                    "SELECT COUNT(*) FROM loan_cashflow_information cf "
+                            + "JOIN m_code_value cashFlowT ON cashFlowT.id = cf.`CashFlowType_cd_CashFlowType` "
+                            + "JOIN m_code_value particularT ON particularT.id = cf.`ParticularType_cd_ParticularType` "
+                            + "WHERE cf.loan_id = ? AND (("
+                            + "cashFlowT.code_value = 'INCOME' AND particularT.code_value IN ('Sales Income', 'Other Income')) OR ("
+                            + "cashFlowT.code_value = 'EXPENSE' AND particularT.code_value IN ('Purchases', 'Business Expenses', 'Household Expenses')))",
                     Long.class, loanId);
             return count != null && count > 0L;
         }
@@ -1172,15 +1212,23 @@ public class CreditDecisionLoanFacts {
             return total instanceof BigDecimal ? (BigDecimal) total : new BigDecimal(total.toString());
         }
 
+        /**
+         * Bank / MoMo / statement evidence on the loan. Matches statement or momo in the name/type, or "bank statement"
+         * (not a bare "bank", so a bank guarantee letter is not picked — CGLT-880 D-05).
+         */
         private Object statementReference() {
             final List<Map<String, Object>> docs = jdbc.queryForList(
                     "SELECT d.id, d.name, d.file_name, d.location FROM m_document d "
                             + "LEFT JOIN m_code_value cv ON cv.id = d.document_type_cv_id "
-                            + "WHERE d.parent_entity_type = 'loans' AND d.parent_entity_id = ? "
-                            + "AND (LOWER(COALESCE(d.name, '')) LIKE '%statement%' OR LOWER(COALESCE(d.file_name, '')) LIKE '%statement%' "
-                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%statement%' OR LOWER(COALESCE(d.name, '')) LIKE '%momo%' "
-                            + "OR LOWER(COALESCE(d.name, '')) LIKE '%bank%' OR LOWER(COALESCE(cv.code_value, '')) LIKE '%momo%' "
-                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%bank%') ORDER BY d.id DESC LIMIT 1",
+                            + "WHERE d.parent_entity_type = 'loans' AND d.parent_entity_id = ? AND ("
+                            + "LOWER(COALESCE(d.name, '')) LIKE '%statement%' OR LOWER(COALESCE(d.file_name, '')) LIKE '%statement%' "
+                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%statement%' "
+                            + "OR LOWER(COALESCE(d.name, '')) LIKE '%momo%' OR LOWER(COALESCE(d.file_name, '')) LIKE '%momo%' "
+                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%momo%' "
+                            + "OR LOWER(COALESCE(d.name, '')) LIKE '%bank statement%' "
+                            + "OR LOWER(COALESCE(d.file_name, '')) LIKE '%bank statement%' "
+                            + "OR LOWER(COALESCE(cv.code_value, '')) LIKE '%bank statement%') "
+                            + "ORDER BY d.id DESC LIMIT 1",
                     loanId);
             if (docs.isEmpty()) {
                 return null;

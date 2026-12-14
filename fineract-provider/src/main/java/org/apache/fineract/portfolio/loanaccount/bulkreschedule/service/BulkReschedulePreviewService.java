@@ -23,6 +23,7 @@ import com.google.gson.JsonElement;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -37,6 +38,7 @@ import javax.persistence.EntityManager;
 import javax.persistence.PersistenceContext;
 import javax.persistence.criteria.CriteriaBuilder;
 import javax.persistence.criteria.CriteriaQuery;
+import javax.persistence.criteria.JoinType;
 import javax.persistence.criteria.Root;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -62,6 +64,7 @@ import org.apache.fineract.portfolio.loanaccount.bulkreschedule.service.BulkResc
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanRepository;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanStatus;
+import org.apache.fineract.portfolio.loanproduct.domain.InterestMethod;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
@@ -77,7 +80,7 @@ public class BulkReschedulePreviewService {
     private final LoanRepository loanRepository;
     private final BulkRescheduleExecutionRepository executionRepository;
     private final BulkRescheduleResultRepository resultRepository;
-    private final OfficeHierarchyService officeHierarchyService;
+    private final BulkRescheduleValidationService validationService;
     private final BulkReschedulePreviewWorker previewWorker;
     private final BulkRescheduleProgressService progressService;
 
@@ -136,6 +139,7 @@ public class BulkReschedulePreviewService {
             throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.details.invalid",
                     "Submitted date, reschedule reason, new interest rate, and overdue charge handling are required");
         }
+        validationService.validateTargetInterestRate(details.getNewInterestRate());
         final String chargeHandlingName = details.getOverdueChargeHandling().getName();
         if (!org.apache.fineract.portfolio.loanaccount.rescheduleloan.RescheduleLoansApiConstants.IGNORE_CHARGES
                 .equalsIgnoreCase(chargeHandlingName)
@@ -158,16 +162,16 @@ public class BulkReschedulePreviewService {
             throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.interest.method.required",
                     "Interest method is required");
         }
-        LoanBulkRescheduleSpecification.parseInterestMethod(filters.getInterestMethod());
+        final InterestMethod interestMethod = LoanBulkRescheduleSpecification.parseInterestMethod(filters.getInterestMethod());
         if (filters.getLoanStatus() == null || filters.getLoanStatus().isBlank()) {
             filters.setLoanStatus(String.valueOf(LoanStatus.ACTIVE.getValue()));
         }
 
         // 3. Persist matching loan IDs only. Row snapshots run in the background.
-        final List<Long> officeIds = resolveOfficeIds(user.getOffice().getId(), filters.getOfficeId());
+        final List<Long> officeIds = validationService.resolveOfficeIds(user, filters.getOfficeId());
         validateExcludedLoans(filters.getExcludedLoanIds(), officeIds);
 
-        final Specification<Loan> specification = LoanBulkRescheduleSpecification.createSpecification(filters, officeIds);
+        final Specification<Loan> specification = LoanBulkRescheduleSpecification.createPreviewSpecification(filters, officeIds);
 
         final Long previewExecutionId = request.parameterExists("executionId") ? request.longValueOfParameterNamed("executionId") : null;
         final BulkRescheduleExecution execution = resolvePreviewExecution(previewExecutionId, user.getId());
@@ -178,7 +182,7 @@ public class BulkReschedulePreviewService {
             resultRepository.deleteByExecutionId(execution.getId());
             resultRepository.flush();
         }
-        execution.setOfficeId(filters.getOfficeId() != null ? filters.getOfficeId() : user.getOffice().getId());
+        execution.setOfficeId(filters.getOfficeId());
         execution.setStatus(BulkRescheduleExecutionStatus.PREVIEWING);
         execution.setMode(BulkRescheduleExecution.BulkRescheduleMode.DRY_RUN);
         execution.setFiltersJson(gson.toJson(filters));
@@ -214,10 +218,10 @@ public class BulkReschedulePreviewService {
             result.setLoanOfficerName((String) row[7]);
             result.setLoanStatus(loanStatusLabel(row[8]));
             result.setOriginalInterestRate((java.math.BigDecimal) row[9]);
-            result.setInterestRateMethod(row[10] == null ? null : row[10].toString());
-            result.setStatus(excluded ? BulkRescheduleResultStatus.EXCLUDED : BulkRescheduleResultStatus.PREVIEW_MATCHED);
+            final InterestMethod actualInterestMethod = (InterestMethod) row[10];
+            result.setInterestRateMethod(actualInterestMethod == null ? null : actualInterestMethod.name());
+            applyInitialResultStatus(result, excluded, interestMethod, actualInterestMethod);
             result.setNewInterestRate(details.getNewInterestRate());
-            result.setExcludeReason(excluded ? "In manual exclusion list" : null);
             result.setCreatedAt(DateUtils.getLocalDateTimeOfSystem());
             if (excluded) {
                 totalExcluded++;
@@ -238,6 +242,18 @@ public class BulkReschedulePreviewService {
         return new CommandProcessingResultBuilder().withCommandId(request.commandId()).withEntityId(execution.getId())
                 .withOfficeId(filters.getOfficeId()).build();
 
+    }
+
+    static void applyInitialResultStatus(final BulkRescheduleResult result, final boolean manuallyExcluded,
+            final InterestMethod expectedMethod, final InterestMethod actualMethod) {
+        if (manuallyExcluded) {
+            result.setStatus(BulkRescheduleResultStatus.EXCLUDED);
+            result.setExcludeReason("In manual exclusion list");
+            return;
+        }
+        final Optional<String> mismatch = BulkRescheduleValidationService.findInterestMethodMismatchReason(expectedMethod, actualMethod);
+        result.setStatus(mismatch.isPresent() ? BulkRescheduleResultStatus.SKIPPED : BulkRescheduleResultStatus.PREVIEW_MATCHED);
+        result.setExcludeReason(mismatch.orElse(null));
     }
 
     public void runPreviewEnrichment(final Long executionId) {
@@ -313,14 +329,16 @@ public class BulkReschedulePreviewService {
         final CriteriaBuilder builder = entityManager.getCriteriaBuilder();
         final CriteriaQuery<Object[]> query = builder.createQuery(Object[].class);
         final Root<Loan> root = query.from(Loan.class);
-        final var client = root.join("client", javax.persistence.criteria.JoinType.LEFT);
-        final var loanOffice = root.join("office", javax.persistence.criteria.JoinType.LEFT);
-        final var clientOffice = client.join("office", javax.persistence.criteria.JoinType.LEFT);
-        final var product = root.join("loanProduct", javax.persistence.criteria.JoinType.LEFT);
-        final var officer = root.join("loanOfficer", javax.persistence.criteria.JoinType.LEFT);
+        final var client = root.join("client", JoinType.LEFT);
+        final var loanOffice = root.join("office", JoinType.LEFT);
+        final var clientOffice = client.join("office", JoinType.LEFT);
+        final var groupOffice = root.join("group", JoinType.LEFT).join("office", JoinType.LEFT);
+        final var product = root.join("loanProduct", JoinType.LEFT);
+        final var officer = root.join("loanOfficer", JoinType.LEFT);
         query.multiselect(root.get("id"), root.get("accountNumber"), client.get("displayName"),
-                builder.coalesce(loanOffice.get("id"), clientOffice.get("id")),
-                builder.coalesce(loanOffice.get("name"), clientOffice.get("name")), product.get("shortName"), officer.get("id"),
+                builder.<Long>coalesce().value(loanOffice.get("id")).value(clientOffice.get("id")).value(groupOffice.get("id")),
+                builder.<String>coalesce().value(loanOffice.get("name")).value(clientOffice.get("name")).value(groupOffice.get("name")),
+                product.get("shortName"), officer.get("id"),
                 officer.get("displayName"), root.get("loanStatus"),
                 root.get("loanRepaymentScheduleDetail").get("nominalInterestRatePerPeriod"),
                 root.get("loanRepaymentScheduleDetail").get("interestMethod"));
@@ -364,18 +382,6 @@ public class BulkReschedulePreviewService {
         return execution;
     }
 
-    private List<Long> resolveOfficeIds(final Long userOfficeId, final Long selectedOfficeId) {
-        if (selectedOfficeId == null) {
-            return officeHierarchyService.getOfficeAndChildBranches(userOfficeId);
-        }
-        final var user = platformSecurityContext.authenticatedUser();
-        if (!officeHierarchyService.validateUserAccessToOffice(user, selectedOfficeId)) {
-            throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.office.access.denied",
-                    "User does not have access to office: " + selectedOfficeId);
-        }
-        return officeHierarchyService.getOfficeAndChildBranches(selectedOfficeId);
-    }
-
     private void validateExcludedLoans(final List<Long> excludedLoanIds, final List<Long> officeIds) {
         if (excludedLoanIds == null || excludedLoanIds.isEmpty()) {
             return;
@@ -386,8 +392,7 @@ public class BulkReschedulePreviewService {
             throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.excluded.loan.not.found",
                     "One or more excluded loans could not be found");
         }
-        final boolean inaccessible = excludedLoans.stream().anyMatch(loan -> loan.getOffice() == null
-                || !officeIds.contains(loan.getOffice().getId()));
+        final boolean inaccessible = excludedLoans.stream().anyMatch(loan -> !validationService.isLoanInOfficeScope(loan, officeIds));
         if (inaccessible) {
             throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.excluded.loan.office.denied",
                     "All excluded loans must belong to the selected office or one of its child offices");

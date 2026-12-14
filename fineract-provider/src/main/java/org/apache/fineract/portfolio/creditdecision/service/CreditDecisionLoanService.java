@@ -434,8 +434,15 @@ public class CreditDecisionLoanService {
                     break; // the engine answered, so there is nothing to retry
                 }
             } catch (final IOException e) {
+                final String detail = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                // Invalid scheme (not http/https) is a configuration error, not a temporary outage — do not retry it.
+                if (detail.toLowerCase(Locale.ROOT).contains("must start with http")) {
+                    breaker.success();
+                    failure = "The decision engine address must start with http:// or https://. Update the connection settings; this request will not be sent again automatically.";
+                    break;
+                }
                 breaker.failure();
-                failure = "The decision engine could not be reached: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                failure = "The decision engine could not be reached: " + detail;
             } catch (final RuntimeException e) {
                 breaker.success(); // not a failure of the engine; release a trial call if this was one
                 throw e;
@@ -497,9 +504,18 @@ public class CreditDecisionLoanService {
             if (logged.isDuplicateConflict()) {
                 final String note = "The engine sent a different reply for decision " + reply.getDecisionId()
                         + " from the one already recorded. Both are kept in the log for investigation, and the first reply still stands.";
-                jdbc.update("UPDATE m_loan_credit_decision SET error_message = ?, last_attempt_on = ? WHERE loan_id = ?",
-                        truncate(note, MAX_NOTE), now, loanId);
+                // markSentWaiting already flipped the row to SENT — put a prior DECIDED outcome back so the loan is not
+                // left "waiting for a decision" with the old decision still attached (CGLT-876 D-11).
+                restorePriorDecisionAfterUnusableReply(loanId, earlier, now, note);
                 event(loanId, CreditDecisionLoanData.EVENT_ROUTED, truncate(note, MAX_NOTE), null, null, logId);
+                return status(loanId);
+            }
+            if (logged.isReplay()) {
+                // Same reply again: restore DECIDED if markSentWaiting cleared it, and do not announce or act twice.
+                restorePriorDecisionAfterUnusableReply(loanId, earlier, now, null);
+                event(loanId, CreditDecisionLoanData.EVENT_ROUTED,
+                        "The engine's reply for decision " + reply.getDecisionId() + " was already recorded, so nothing was acted on again",
+                        null, null, logId);
                 return status(loanId);
             }
             jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, profile_id = ?, profile_name = ?, version_no = ?, "
@@ -519,13 +535,6 @@ public class CreditDecisionLoanService {
                     reply.getDeferredRulesJson(), reply.getFailureReasonsJson(), reply.getMissingFieldsJson(), reply.getPolicyVersion(),
                     reply.getDecisionTimestamp(), reply.getAssessmentStatus(), workflowState, loan.currencyCode, loan.principalAmount,
                     assessedPreviousLoanAmount, loanId);
-            if (logged.isReplay()) {
-                // the same reply again: the loan shows it, but nothing is announced or acted on a second time
-                event(loanId, CreditDecisionLoanData.EVENT_ROUTED,
-                        "The engine's reply for decision " + reply.getDecisionId() + " was already recorded, so nothing was acted on again",
-                        null, null, logId);
-                return status(loanId);
-            }
             if (routing.isHeld() && liveMode && !killForcedIc) {
                 event(loanId, CreditDecisionLoanData.EVENT_ROUTED, truncate(CreditDecisionHandoff.holdNote(routing.getHoldReason()), MAX_NOTE),
                         decision, reply.getScore(), logId);
@@ -606,12 +615,17 @@ public class CreditDecisionLoanService {
     }
 
     /**
-     * CGLT-877 TC-15: keep the previous requestId when the scoring content fingerprint is unchanged; otherwise issue a
-     * new id so changed application data is distinguishable from a duplicate resend.
+     * CGLT-877 TC-15: keep the previous requestId when the scoring content fingerprint is unchanged on a retry (FAILED /
+     * SENT / NOT_SENT); otherwise issue a new id so changed application data is distinguishable from a duplicate resend.
+     * CGLT-876 D-11: after DECIDED, every Send is a new assessment attempt — never reuse the prior requestId (reusing it
+     * makes a different stub/engine reply collide on decisionId and leave the loan stuck as SENT).
      */
     private static String resolveRequestId(final DecisionRow earlier, final LoanRow loan, final String profileLabel,
             final CreditDecisionRequestBuilder.Built built) {
         if (earlier == null || earlier.requestId == null || earlier.requestId.isBlank()) {
+            return newRequestId();
+        }
+        if (CreditDecisionLoanData.DECIDED.equals(earlier.requestStatus)) {
             return newRequestId();
         }
         final String candidate = payload(earlier.requestId, loan, profileLabel, built);
@@ -619,6 +633,34 @@ public class CreditDecisionLoanService {
             return earlier.requestId;
         }
         return newRequestId();
+    }
+
+    /**
+     * After {@link #markSentWaiting} flipped the row to SENT, put a prior DECIDED outcome back when the new reply cannot
+     * be applied (conflict or replay). Otherwise only record the note.
+     */
+    private void restorePriorDecisionAfterUnusableReply(final Long loanId, final DecisionRow earlier, final Timestamp now,
+            final String errorMessage) {
+        if (earlier == null || !CreditDecisionLoanData.DECIDED.equals(earlier.requestStatus)) {
+            jdbc.update("UPDATE m_loan_credit_decision SET error_message = ?, last_attempt_on = ? WHERE loan_id = ?",
+                    errorMessage == null ? null : truncate(errorMessage, MAX_NOTE), now, loanId);
+            return;
+        }
+        jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, decision = ?, score = ?, reason_codes = ?, risk_tier = ?, "
+                + "max_exposure = ?, model_version = ?, reply_ms = ?, error_message = ?, request_json = ?, reply_json = ?, "
+                + "request_id = ?, last_attempt_on = ?, decision_id = ?, decision_scenario = ?, tranche_number = ?, "
+                + "recommended_action = ?, failed_rules_json = ?, passed_rules_json = ?, not_applicable_rules_json = ?, "
+                + "deferred_rules_json = ?, failure_reasons_json = ?, missing_fields_json = ?, policy_version = ?, "
+                + "decision_timestamp = ?, assessment_status = ?, workflow_state = ?, assessed_currency_code = ?, "
+                + "assessed_requested_amount = ?, assessed_previous_loan_amount = ? WHERE loan_id = ?",
+                CreditDecisionLoanData.DECIDED, earlier.decision, earlier.score, earlier.reasonCodes, earlier.riskTier,
+                earlier.maxExposure, earlier.modelVersion, earlier.replyMs,
+                errorMessage == null ? null : truncate(errorMessage, MAX_NOTE), earlier.requestJson, earlier.replyJson, earlier.requestId,
+                now, earlier.decisionId, earlier.decisionScenario, earlier.trancheNumber, earlier.recommendedAction,
+                earlier.failedRulesJson, earlier.passedRulesJson, earlier.notApplicableRulesJson, earlier.deferredRulesJson,
+                earlier.failureReasonsJson, earlier.missingFieldsJson, earlier.policyVersion, earlier.decisionTimestamp,
+                earlier.assessmentStatus, earlier.workflowState, earlier.assessedCurrencyCode, earlier.assessedRequestedAmount,
+                earlier.assessedPreviousLoanAmount, loanId);
     }
 
     /** Scoring content without the requestId field, so identical payloads compare equal across resends. */
@@ -892,10 +934,11 @@ public class CreditDecisionLoanService {
         final Integer count = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM m_loan_credit_decision d JOIN m_loan l ON l.id = d.loan_id "
                         + "WHERE d.loan_id = ? AND d.required = TRUE AND ("
-                        + "(l.loan_status_id = ? AND (d.request_status = ? OR (d.request_status = ? AND d.error_message IS NOT NULL) "
-                        + "OR d.send_started_on < ?)) OR (" + REVALIDATION_HOLD_SQL + "))",
+                        + "(l.loan_status_id = ? AND (d.request_status = ? OR d.request_status = ? "
+                        + "OR (d.request_status = ? AND d.error_message IS NOT NULL) OR d.send_started_on < ?)) OR ("
+                        + REVALIDATION_HOLD_SQL + "))",
                 Integer.class, loanId, LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue(), CreditDecisionLoanData.FAILED,
-                CreditDecisionLoanData.NOT_SENT, stale, CreditDecisionLoanData.NOT_SENT);
+                CreditDecisionLoanData.SENT, CreditDecisionLoanData.NOT_SENT, stale, CreditDecisionLoanData.NOT_SENT);
         return count != null && count > 0;
     }
 
@@ -966,17 +1009,18 @@ public class CreditDecisionLoanService {
 
     /**
      * The exception queue narrowed by what the user typed (application, customer or request reference, or customer
-     * name), the kind (FAILED, HELD or STUCK), the reason tag (any tag that applies) and the loan product. Blank
+     * name), the kind (FAILED, HELD, STUCK or SENT), the reason tag (any tag that applies) and the loan product. Blank
      * filters are ignored.
      */
     @Transactional(readOnly = true)
     public List<ExceptionData> exceptions(final String search, final String kind, final String reason, final Long productId) {
         final String wantedKind = kind == null || kind.isBlank() ? null : kind.trim().toUpperCase(java.util.Locale.ROOT);
         if (wantedKind != null && !java.util.Set
-                .of(CreditDecisionLoanData.EXCEPTION_FAILED, CreditDecisionLoanData.EXCEPTION_HELD, CreditDecisionLoanData.EXCEPTION_STUCK)
+                .of(CreditDecisionLoanData.EXCEPTION_FAILED, CreditDecisionLoanData.EXCEPTION_HELD, CreditDecisionLoanData.EXCEPTION_STUCK,
+                        CreditDecisionLoanData.EXCEPTION_SENT)
                 .contains(wantedKind)) {
             throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.exception.filter.kind",
-                    "The kind must be FAILED, HELD or STUCK.");
+                    "The kind must be FAILED, HELD, STUCK or SENT.");
         }
         final String wantedReason = reason == null || reason.isBlank() ? null : reason.trim().toUpperCase(java.util.Locale.ROOT);
         final List<ExceptionData> all = queue(search == null || search.isBlank() ? null : search.trim(), productId);
@@ -998,13 +1042,15 @@ public class CreditDecisionLoanService {
         final List<Object> args = new ArrayList<>();
         args.add(LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue());
         args.add(CreditDecisionLoanData.FAILED);
+        args.add(CreditDecisionLoanData.SENT);
         args.add(CreditDecisionLoanData.NOT_SENT);
         args.add(stale);
         args.add(CreditDecisionLoanData.NOT_SENT);
         final StringBuilder where = new StringBuilder(
                 "WHERE d.required = TRUE AND ("
-                        + "(l.loan_status_id = ? AND (d.request_status = ? OR (d.request_status = ? AND d.error_message IS NOT NULL) "
-                        + "OR d.send_started_on < ?)) OR (" + REVALIDATION_HOLD_SQL + ")) ");
+                        + "(l.loan_status_id = ? AND (d.request_status = ? OR d.request_status = ? "
+                        + "OR (d.request_status = ? AND d.error_message IS NOT NULL) OR d.send_started_on < ?)) OR ("
+                        + REVALIDATION_HOLD_SQL + ")) ");
         if (!scope.covers(".")) {
             final OfficeAccessPredicate access = scope.predicate("co.hierarchy", "go.hierarchy");
             sql.append("LEFT JOIN m_office co ON co.id = c.office_id LEFT JOIN m_group g ON g.id = l.group_id "
@@ -1031,11 +1077,21 @@ public class CreditDecisionLoanService {
                 (rs, i) -> {
                     final Timestamp claimed = rs.getTimestamp("send_started_on");
                     final String status = rs.getString("request_status");
-                    final String kind = claimed != null && claimed.before(stale) ? CreditDecisionLoanData.EXCEPTION_STUCK
-                            : CreditDecisionLoanData.FAILED.equals(status) ? CreditDecisionLoanData.EXCEPTION_FAILED
-                                    : CreditDecisionLoanData.EXCEPTION_HELD;
-                    final String message = CreditDecisionLoanData.EXCEPTION_STUCK.equals(kind)
-                            ? "A send began and never finished. It can be sent again." : rs.getString("error_message");
+                    final String kind;
+                    final String message;
+                    if (claimed != null && claimed.before(stale)) {
+                        kind = CreditDecisionLoanData.EXCEPTION_STUCK;
+                        message = "A send began and never finished. It can be sent again.";
+                    } else if (CreditDecisionLoanData.FAILED.equals(status)) {
+                        kind = CreditDecisionLoanData.EXCEPTION_FAILED;
+                        message = rs.getString("error_message");
+                    } else if (CreditDecisionLoanData.SENT.equals(status)) {
+                        kind = CreditDecisionLoanData.EXCEPTION_SENT;
+                        message = "Sent to the decision engine and waiting for a scoring decision.";
+                    } else {
+                        kind = CreditDecisionLoanData.EXCEPTION_HELD;
+                        message = rs.getString("error_message");
+                    }
                     return ExceptionData.builder().loanId(rs.getLong("loan_id")).applicationRef(rs.getString("account_no"))
                             .customerRef(rs.getString("client_account_no")).productName(rs.getString("product_name")).kind(kind)
                             .message(message).failureCount(rs.getInt("failure_count")).lastAttemptOn(iso(rs.getTimestamp("last_attempt_on")))
@@ -1204,9 +1260,13 @@ public class CreditDecisionLoanService {
     /**
      * True when a LIVE AUTO_APPROVE (GO) outcome should enter at the last configured IC review level after Due Diligence
      * (CGLT-876). Shadow mode never routes this way. Does not approve the loan — the last IC review remains mandatory.
+     * Revalidates first so a failed FR-03 recheck cannot still look like GO routing (CGLT-876 D-11).
      */
-    @Transactional(readOnly = true)
+    @Transactional
     public boolean routesToLastIcReview(final Long loanId) {
+        if (!revalidateAutomation(loanId)) {
+            return false;
+        }
         final DecisionRow row = decision(loanId);
         return row != null && row.required && CreditDecisionLoanData.DECIDED.equals(row.requestStatus)
                 && CreditDecisionOutcome.AUTO_APPROVE.equals(row.decision) && live(loanId) && !killSwitchOn(loanId);

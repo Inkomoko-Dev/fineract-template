@@ -43,7 +43,8 @@ public class ThirdPartyDisbursementProductMapper {
                 product.getInterestType(), product.getInterestCalculationPeriodType(), product.getGraceOnPrincipalPayment(),
                 product.getGraceOnInterestPayment(), product.getGraceOnInterestCharged(), product.getGraceOnArrearsAgeing(),
                 product.getTransactionProcessingStrategyName(), product.getBnplLoanProduct(), product.getRequiresEquityContribution(),
-                product.getEquityContributionLoanPercentage(), mapCharges(product.getChargeOptions()));
+                product.getEquityContributionLoanPercentage(), mapCharges(product.getChargeOptions()),
+                product.isInterestRecalculationEnabled());
     }
 
     private List<ThirdPartyDisbursementProductChargeData> mapCharges(final Collection<ChargeData> charges) {

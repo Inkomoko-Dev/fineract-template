@@ -2302,6 +2302,11 @@ public abstract class AbstractLoanScheduleGenerator implements LoanScheduleGener
         LoanScheduleParams loanScheduleParams = null;
         Collection<LoanScheduleModelPeriod> periods = new ArrayList<>();
         final List<LoanRepaymentScheduleInstallment> retainedInstallments = new ArrayList<>();
+        final List<LocalDate> originalDueDates = loanApplicationTerms.getPreservedRepaymentDueDates();
+        final boolean preserveDates = !originalDueDates.isEmpty();
+        if (preserveDates) {
+            loanApplicationTerms.getLoanTermVariations().clearDueDateVariations();
+        }
 
         // this block is to retain the schedule installments prior to the
         // provided date and creates late and early payment details for further
@@ -2388,20 +2393,32 @@ public abstract class AbstractLoanScheduleGenerator implements LoanScheduleGener
             LoanTermVariationParams loanTermVariationParams = null;
 
             // identify retain installments
-            final List<LoanRepaymentScheduleInstallment> processInstallmentsInstallments = loanApplicationTerms
-                    .getPreservedTermCadence() == null ? fetchRetainedInstallments(loan.getRepaymentScheduleInstallments(), rescheduleFrom, currency)
-                            : loan.getRepaymentScheduleInstallments().stream().filter(i -> i.getDueDate().isBefore(rescheduleFrom)).toList();
+            final List<LoanRepaymentScheduleInstallment> processInstallmentsInstallments = preserveDates
+                    || loanApplicationTerms.getPreservedTermCadence() != null
+                            ? loan.getRepaymentScheduleInstallments().stream().filter(i -> i.getDueDate().isBefore(rescheduleFrom)).toList()
+                            : fetchRetainedInstallments(loan.getRepaymentScheduleInstallments(), rescheduleFrom, currency);
             final List<LoanRepaymentScheduleInstallment> newRepaymentScheduleInstallments = new ArrayList<>();
 
             // Block process the installment and creates the period if it falls
             // before reschedule from date
             // This will create the recalculation details by applying the
             // transactions
-            for (LoanRepaymentScheduleInstallment installment : processInstallmentsInstallments) {
-                // this will generate the next schedule due date and allows to
-                // process the installment only if recalculate from date is
-                // greater than due date
-                if (installment.getDueDate().isAfter(lastInstallmentDate)) {
+            for (LoanRepaymentScheduleInstallment original : processInstallmentsInstallments) {
+                final LoanRepaymentScheduleInstallment installment;
+                if (preserveDates) {
+                    installment = new LoanRepaymentScheduleInstallment(loan);
+                    installment.setInstallmentNumber(original.getInstallmentNumber());
+                    installment.copyFrom(original);
+                } else {
+                    installment = original;
+                }
+                if (preserveDates) {
+                    if (originalDueDates.contains(installment.getDueDate()) && !installment.isRecalculatedInterestComponent()) {
+                        periodNumber++;
+                        actualRepaymentDate = installment.getDueDate();
+                        lastInstallmentDate = actualRepaymentDate;
+                    }
+                } else if (installment.getDueDate().isAfter(lastInstallmentDate)) {
                     if (totalCumulativePrincipal.isGreaterThanOrEqualTo(loanApplicationTerms.getTotalDisbursedAmount())) {
                         break;
                     }
@@ -2571,7 +2588,7 @@ public abstract class AbstractLoanScheduleGenerator implements LoanScheduleGener
 
             // for partial schedule generation
             if (!newRepaymentScheduleInstallments.isEmpty()
-                    && (totalCumulativeInterest.isGreaterThanZero() || loanApplicationTerms.getPreservedTermCadence() != null)) {
+                    && (totalCumulativeInterest.isGreaterThanZero() || loanApplicationTerms.getPreservedTermCadence() != null || preserveDates)) {
                 Money totalOutstandingInterestPaymentDueToGrace = Money.zero(currency);
                 loanScheduleParams = LoanScheduleParams.createLoanScheduleParamsForPartialUpdate(periodNumber, instalmentNumber,
                         loanTermInDays, periodStartDate, actualRepaymentDate, totalCumulativePrincipal, totalCumulativeInterest,
@@ -2600,10 +2617,14 @@ public abstract class AbstractLoanScheduleGenerator implements LoanScheduleGener
             loanApplicationTerms.setInterestTobeApproppriated(
                     Money.of(loan.getCurrency(), retainedInstallments.get(retainedInstallments.size() - 1).getRescheduleInterestPortion()));
         }
-        final List<LocalDate> preservedDueDates = preservedTermDueDates(loanApplicationTerms, loan, rescheduleFrom, holidayDetailDTO);
+        final List<LocalDate> preservedDueDates = preserveDates
+                ? originalDueDates.stream().filter(date -> !date.isBefore(rescheduleFrom)).toList()
+                : preservedTermDueDates(loanApplicationTerms, loan, rescheduleFrom, holidayDetailDTO);
         if (!preservedDueDates.isEmpty()) {
             loanApplicationTerms.updateNumberOfRepayments(loanScheduleParams.getPeriodNumber() - 1 + preservedDueDates.size());
-            loanApplicationTerms.setPreservedMaturity(preservedDueDates.get(preservedDueDates.size() - 1));
+            if (!preserveDates) {
+                loanApplicationTerms.setPreservedMaturity(preservedDueDates.get(preservedDueDates.size() - 1));
+            }
         }
         LoanScheduleModel loanScheduleModel = generate(mc, loanApplicationTerms, loan.charges(), holidayDetailDTO, loanScheduleParams,
                 preservedDueDates);

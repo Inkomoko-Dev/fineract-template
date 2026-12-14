@@ -263,6 +263,26 @@
         </createIndex>
     </changeSet>
 
+    <changeSet id="add-bulk-reschedule-result-actor-and-timestamp" author="Felix Mutua">
+        <addColumn tableName="m_bulk_reschedule_result">
+            <column name="actor_username" type="varchar(100)"/>
+            <column name="action_timestamp" type="datetime"/>
+        </addColumn>
+    </changeSet>
+
+    <changeSet id="CGLT-679-reschedule-carry-forward-rollback-snapshot" author="Felix Mutua">
+        <addColumn tableName="m_loan_reschedule_request">
+            <column name="carried_overdue_charge_ids" type="text"/>
+            <column name="created_carry_forward_charge_id" type="bigint"/>
+        </addColumn>
+    </changeSet>
+
+    <changeSet id="CGLT-679-preserved-payment-allocations" author="Felix Mutua">
+        <addColumn tableName="m_loan_reschedule_request">
+            <column name="preserved_payment_allocations" type="boolean"/>
+        </addColumn>
+    </changeSet>
+
     <changeSet id="create-m_bulk_reschedule_audit-table" author="copilot">
         <preConditions onFail="MARK_RAN">
             <not>

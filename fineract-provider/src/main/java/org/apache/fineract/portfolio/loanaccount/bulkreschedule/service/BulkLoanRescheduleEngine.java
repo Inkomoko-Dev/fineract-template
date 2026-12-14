@@ -19,6 +19,7 @@
 package org.apache.fineract.portfolio.loanaccount.bulkreschedule.service;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import java.math.BigDecimal;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.core.api.JsonCommand;
@@ -74,7 +75,7 @@ public class BulkLoanRescheduleEngine {
      * @param rescheduleRequestId the reschedule request ID to approve
      */
     @Transactional
-    public void approveReschedule(final Long rescheduleRequestId) {
+    public void approveReschedule(final Long rescheduleRequestId, final boolean preserveApprovedDueDates) {
         try {
             log.info("Approving reschedule request {}", rescheduleRequestId);
             JsonObject jsonObject = new JsonObject();
@@ -82,13 +83,18 @@ public class BulkLoanRescheduleEngine {
             jsonObject.addProperty("locale", "en");
             jsonObject.addProperty("dateFormat", "yyyy-MM-dd");
             JsonCommand command = buildCommand(rescheduleRequestId, jsonObject);
-            loanRescheduleRequestService.approve(command);
+            loanRescheduleRequestService.approve(command, preserveApprovedDueDates);
             log.info("Approved reschedule request {}", rescheduleRequestId);
         } catch (Exception e) {
             final String message = BulkRescheduleExceptionMessages.describe("Approval failed", e);
             log.error("Approval failed for reschedule {}: {}", rescheduleRequestId, message, e);
             throw new RuntimeException(message, e);
         }
+    }
+
+    public BigDecimal projectTotalOutstanding(final Loan loan, final ReschedulingDetailsDto details) {
+        return loanRescheduleRequestService.projectTotalOutstanding(buildJsonCommand(loan, details),
+                BulkRescheduleValidationService.shouldPreserveApprovedDueDates(loan, details));
     }
 
     public void undoApprovedReschedule(final Long rescheduleRequestId, final String noteText,

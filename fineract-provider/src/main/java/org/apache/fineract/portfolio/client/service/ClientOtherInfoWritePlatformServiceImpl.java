@@ -48,6 +48,7 @@ import org.apache.fineract.portfolio.client.exception.ClientOtherInfoAlreadyPres
 import org.apache.fineract.portfolio.client.exception.ClientOtherInfoNationalIdentificationNumberAlreadyPresentException;
 import org.apache.fineract.portfolio.client.exception.ClientOtherInfoNotFoundException;
 import org.apache.fineract.portfolio.client.serialization.ClientOtherInfoCommandFromApiJsonDeserializer;
+import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionAutoStart;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -66,6 +67,7 @@ public class ClientOtherInfoWritePlatformServiceImpl implements ClientOtherInfoW
     private final RefBankRepository refBankRepository;
 
     private final ConfigurationReadPlatformService configurationReadPlatformService;
+    private final CreditDecisionAutoStart creditDecisionAutoStart;
     private static final Logger LOG = LoggerFactory.getLogger(ClientOtherInfoWritePlatformServiceImpl.class);
 
     @Override
@@ -124,6 +126,9 @@ public class ClientOtherInfoWritePlatformServiceImpl implements ClientOtherInfoW
             }
 
             ClientOtherInfo info = clientOtherInfoRepository.saveAndFlush(otherInfo);
+
+            // CGLT-877 D-02: Other Info (strata/KYC) can clear a HELD scoring hold.
+            this.creditDecisionAutoStart.scheduleHeldForClient(clientId);
 
             return new CommandProcessingResultBuilder().withCommandId(command.commandId()).withClientId(clientId).withEntityId(info.getId())
                     .build();
@@ -203,6 +208,7 @@ public class ClientOtherInfoWritePlatformServiceImpl implements ClientOtherInfoW
             if (!changes.isEmpty()) {
                 this.clientOtherInfoRepository.saveAndFlush(clientOtherInfo);
                 LOG.info("Update successfully");
+                this.creditDecisionAutoStart.scheduleHeldForClient(clientOtherInfo.clientId());
             }
             return new CommandProcessingResultBuilder() //
                     .withCommandId(command.commandId()) //

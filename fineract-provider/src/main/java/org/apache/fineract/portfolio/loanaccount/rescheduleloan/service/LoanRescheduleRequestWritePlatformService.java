@@ -26,7 +26,11 @@ public interface LoanRescheduleRequestWritePlatformService {
 
     CommandProcessingResult create(JsonCommand jsonCommand);
 
+    BigDecimal projectTotalOutstanding(JsonCommand jsonCommand, boolean preserveApprovedDueDates);
+
     CommandProcessingResult approve(JsonCommand jsonCommand);
+
+    CommandProcessingResult approve(JsonCommand jsonCommand, boolean preserveApprovedDueDates);
 
     CommandProcessingResult reject(JsonCommand jsonCommand);
 

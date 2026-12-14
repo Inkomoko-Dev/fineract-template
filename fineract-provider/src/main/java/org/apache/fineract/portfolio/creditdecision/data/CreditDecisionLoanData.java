@@ -88,6 +88,8 @@ public final class CreditDecisionLoanData {
     public static final String EXCEPTION_FAILED = "FAILED";
     public static final String EXCEPTION_HELD = "HELD";
     public static final String EXCEPTION_STUCK = "STUCK";
+    /** Dispatched to the engine; waiting for a scoring decision (CGLT-877 D-08). */
+    public static final String EXCEPTION_SENT = "SENT";
 
     /** The decision profile that covers a loan product, whatever state its versions are in. */
     @Getter

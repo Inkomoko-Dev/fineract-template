@@ -1012,11 +1012,17 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
 
         validateDueDiligenceBusinessRule(command, loan, loanDecision);
 
+        // FR-03 / CGLT-876 D-11: revalidate before assembling/routing. A failed recheck withdraws AUTO_APPROVE onto
+        // the exception queue and must stop Due Diligence / IC routing (do not ignore the boolean).
+        if (!this.creditDecisionLoanService.revalidateAutomation(loanId)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.revalidation.held",
+                    "Pre-approval revalidation failed for this application, so Due Diligence and IC routing cannot continue. "
+                            + "The automated decision was withdrawn onto the exception queue.");
+        }
+
         LoanDecision loanDecisionObj = loanDecisionAssembler.assembleDueDiligenceFrom(command, currentUser, loanDecision);
 
-        // FR-03: revalidate before GO routing so concurrent loans / arrears / status change withdraw AUTO_APPROVE.
         // CGLT-876: after Due Diligence, GO → last applicable IC (currency matrix); REVIEW → IC Level 1.
-        this.creditDecisionLoanService.revalidateAutomation(loanId);
         List<IcReviewLevelConfig> bypassedLevels = List.of();
         AppUser designatedApprover = null;
         String routedTo = null;
@@ -2113,8 +2119,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         loanDecisionStateUtilService.validateLoanDisbursementDataWithMeetingDate(loan);
         loanDecisionStateUtilService.validateLoanTopUp(loan);
         LocalDate dueDiligenceOn = command.localDateValueOfParameterNamed(LoanApiConstants.dueDiligenceOnDateParameterName);
-        // Review Loan Application should not be before Due Diligence date
-        if (dueDiligenceOn.isBefore(loanDecision.getReviewApplicationOn())) {
+        // Review Loan Application should not be before Due Diligence date (skip when review date was never stored)
+        if (loanDecision.getReviewApplicationOn() != null && dueDiligenceOn.isBefore(loanDecision.getReviewApplicationOn())) {
             throw new GeneralPlatformDomainRuleException("error.msg.loan.due.diligence.date.should.be.after.review.application.date",
                     "Approve Due Diligence date" + dueDiligenceOn + " should be after Loan Review Application date "
                             + loanDecision.getReviewApplicationOn());

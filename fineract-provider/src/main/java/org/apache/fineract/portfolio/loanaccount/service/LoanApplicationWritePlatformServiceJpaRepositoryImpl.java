@@ -2996,11 +2996,11 @@ public class LoanApplicationWritePlatformServiceJpaRepositoryImpl implements Loa
             this.fromApiJsonDeserializer.validateCashFlowProjectionUpdate(command.json());
         }
 
-        BigDecimal previousSales = BigDecimal.ZERO;
-        BigDecimal previousPurchases = BigDecimal.ZERO;
-
-        BigDecimal salesComputed;
-        BigDecimal purchaseComputed;
+        // CGLT-880 D-02: project every income/expense particular used by the financial-ratio report, not only Sales
+        // Income and Purchases (Other Income, Business Expenses, Household Expenses were previously left out).
+        final Set<String> incomeParticulars = Set.of("Sales Income", "Other Income");
+        final Set<String> expenseParticulars = Set.of("Purchases", "Business Expenses", "Household Expenses");
+        final Map<Long, BigDecimal> previousByCashflowInfo = new HashMap<>();
 
         final Integer month = command.integerValueOfParameterNamed("month");
         final Integer updatedProjectionRate = command.integerValueOfParameterNamed("projectionRate");
@@ -3024,71 +3024,49 @@ public class LoanApplicationWritePlatformServiceJpaRepositoryImpl implements Loa
             LOG.info("installment id: " + installment.getId() + " Month " + installment.getInstallmentNumber());
 
             for (LoanCashFlowData cashFlow : loanCashFlowDataList) {
-
-                if (cashFlow.getCashFlowType().equals("INCOME") && cashFlow.getParticularType().equals("Sales Income")) {
-                    LOG.info("INCOME -- cashflow Data :- " + cashFlow.getName() + " " + cashFlow.getMonth0() + "    * *"
-                            + cashFlow.getCashFlowType());
-
-                    if (!particularCashFlowProjectionList.isEmpty()) {
-                        List<LoanCashFlowProjection> list = particularCashFlowProjectionList.get(cashFlow.getId());
-                        if (list != null && !list.isEmpty()) {
-                            int installmentNumber = installment.getInstallmentNumber() - 1;
-                            if (installmentNumber < list.size()) {
-                                incomeProjectionRate = list.get(installment.getInstallmentNumber() - 1).getProjectionRate();
-                            }
-                        }
-                    }
-
-                    if (cashFlowType != null && cashFlowType == 1 && month != null
-                            && Objects.equals(month, installment.getInstallmentNumber())) {
-                        incomeProjectionRate = updatedProjectionRate;
-                    }
-                    if (installment.getInstallmentNumber() == 1) {
-                        salesComputed = computeProjection(incomeProjectionRate, cashFlow.getMonth0());
-                        previousSales = salesComputed;
-                    } else {
-                        salesComputed = computeProjection(incomeProjectionRate, previousSales);
-                        previousSales = salesComputed;
-                    }
-                    saveCashFlowProjection(incomeProjectionRate, salesComputed, installment, cashFlow);
-
-                    LOG.info("INCOME -- Computed :- " + salesComputed + "Previous sales" + previousSales);
+                final boolean isIncome = "INCOME".equals(cashFlow.getCashFlowType())
+                        && incomeParticulars.contains(cashFlow.getParticularType());
+                final boolean isExpense = "EXPENSE".equals(cashFlow.getCashFlowType())
+                        && expenseParticulars.contains(cashFlow.getParticularType());
+                if (!isIncome && !isExpense) {
+                    continue;
                 }
 
-                if (cashFlow.getCashFlowType().equals("EXPENSE") && cashFlow.getParticularType().equals("Purchases")) {
-                    LOG.info("EXPENSE -- cashflow Data :- " + cashFlow.getName() + " " + cashFlow.getMonth0() + "    * *"
-                            + cashFlow.getCashFlowType());
-
-                    if (!particularCashFlowProjectionList.isEmpty()) {
-                        List<LoanCashFlowProjection> list = particularCashFlowProjectionList.get(cashFlow.getId());
-                        if (list != null && !list.isEmpty()) {
-                            int installmentNumber = installment.getInstallmentNumber() - 1;
-                            if (installmentNumber < list.size()) {
-                                expenseProjectionRate = list.get(installment.getInstallmentNumber() - 1).getProjectionRate();
-                            }
+                Integer rateForRow = isIncome ? incomeProjectionRate : expenseProjectionRate;
+                if (!particularCashFlowProjectionList.isEmpty()) {
+                    List<LoanCashFlowProjection> list = particularCashFlowProjectionList.get(cashFlow.getId());
+                    if (list != null && !list.isEmpty()) {
+                        int installmentNumber = installment.getInstallmentNumber() - 1;
+                        if (installmentNumber < list.size()) {
+                            rateForRow = list.get(installmentNumber).getProjectionRate();
                         }
                     }
-
-                    if (cashFlowType != null && cashFlowType == 2 && month != null
-                            && Objects.equals(month, installment.getInstallmentNumber())) {
-                        expenseProjectionRate = updatedProjectionRate;
-                    }
-
-                    if (installment.getInstallmentNumber() == 1) {
-                        purchaseComputed = computeProjection(expenseProjectionRate, cashFlow.getMonth0());
-                        previousPurchases = purchaseComputed;
-                    } else {
-                        purchaseComputed = computeProjection(expenseProjectionRate, previousPurchases);
-                        previousPurchases = purchaseComputed;
-                    }
-                    saveCashFlowProjection(expenseProjectionRate, purchaseComputed, installment, cashFlow);
-
-                    LOG.info("EXPENSE -- Computed :- " + purchaseComputed + "Previous purchase" + previousPurchases);
-
                 }
+                if (cashFlowType != null && month != null && Objects.equals(month, installment.getInstallmentNumber())) {
+                    if (isIncome && cashFlowType == 1) {
+                        rateForRow = updatedProjectionRate;
+                    }
+                    if (isExpense && cashFlowType == 2) {
+                        rateForRow = updatedProjectionRate;
+                    }
+                }
+                if (isIncome) {
+                    incomeProjectionRate = rateForRow;
+                } else {
+                    expenseProjectionRate = rateForRow;
+                }
+
+                final BigDecimal previous = previousByCashflowInfo.getOrDefault(cashFlow.getId(), null);
+                final BigDecimal computed;
+                if (installment.getInstallmentNumber() == 1 || previous == null) {
+                    computed = computeProjection(rateForRow, cashFlow.getMonth0());
+                } else {
+                    computed = computeProjection(rateForRow, previous);
+                }
+                previousByCashflowInfo.put(cashFlow.getId(), computed);
+                saveCashFlowProjection(rateForRow, computed, installment, cashFlow);
+                LOG.info("{} -- Computed :- {} for {}", cashFlow.getCashFlowType(), computed, cashFlow.getParticularType());
             }
-            // incomeProjectionRate = projectionRate;
-            // expenseProjectionRate = projectionRate;
         }
         // Create audit note for cashflow generation/regeneration (satisfies §4.4 Audit/Logging requirement)
         final String actionType = isRegeneration ? "REGENERATION" : "GENERATION";

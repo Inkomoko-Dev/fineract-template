@@ -480,13 +480,14 @@ public class LoanRescheduleRequestDataValidator {
                     "Approval date cannot be before the request submission date.");
         }
 
-        LoanRescheduleRequestStatusEnumData loanRescheduleRequestStatusEnumData = LoanRescheduleRequestEnumerations
-                .status(loanRescheduleRequest.getStatusEnum());
-
-        if (!loanRescheduleRequestStatusEnumData.isPendingApproval()) {
-            final String message = loanRescheduleRequestStatusEnumData.isApproved()
-                    ? "This reschedule request has already been approved"
-                    : "Only a reschedule request waiting for approval can be approved";
+        final Integer status = loanRescheduleRequest.getStatusEnum();
+        if (!LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue().equals(status)) {
+            String message = "Only a reschedule request waiting for approval can be approved";
+            if (LoanStatus.APPROVED.getValue().equals(status)) {
+                message = "This reschedule request has already been approved";
+            } else if (LoanStatus.UNDO_LOAN_RESCHEDULE.getValue().equals(status)) {
+                message = "This reschedule request has been rolled back";
+            }
             dataValidationErrors.add(ApiParameterError.parameterError(
                     "validation.msg.rescheduleloan.request.is.not.in.submitted.and.pending.state", message, null));
             throw new PlatformApiDataValidationException(dataValidationErrors);

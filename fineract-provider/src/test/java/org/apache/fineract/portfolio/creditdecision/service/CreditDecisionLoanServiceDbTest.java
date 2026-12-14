@@ -21,6 +21,7 @@ package org.apache.fineract.portfolio.creditdecision.service;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -224,7 +225,7 @@ class CreditDecisionLoanServiceDbTest {
         // the head office: every client in these tests sits in it unless a test moves it
         jdbc.update("INSERT INTO m_office (hierarchy) VALUES ('.')");
         jdbc.update("INSERT INTO m_product_loan (name, currency_code) VALUES ('Business loan - individual', 'KES'), "
-                + "('Digital micro-loan', 'RWF')");
+                + "('Digital micro-loan', 'RWF'), ('Islamic-idea-stage(Startup)-KC', 'USD')");
         product = jdbc.queryForObject("SELECT id FROM m_product_loan WHERE currency_code = 'KES'", Long.class);
         otherProduct = jdbc.queryForObject("SELECT id FROM m_product_loan WHERE currency_code = 'RWF'", Long.class);
 
@@ -718,6 +719,43 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals("AUTO_APPROVE", service.status(first).getDecision(), "the first reply still stands");
     }
 
+    @Test
+    void aResendAfterDecidedUsesAFreshRequestIdAndKeepsThePriorDecisionOnConflict() {
+        // CGLT-876 D-11: Send on an already-decided REVIEW loan must not reuse requestId (stub conflict → stuck SENT).
+        // Only IC_REVIEW_REQUIRED may be sent again after DECIDED.
+        final long loanId = readyApplication();
+        engine.script.add(reply("{\"decisionId\":\"dec_prior\",\"recommendation\":\"IC_REVIEW_REQUIRED\",\"recommendedAction\":\"review\","
+                + "\"score\":500}"));
+        final LoanDecisionData first = service.send(loanId);
+        assertEquals(CreditDecisionLoanData.DECIDED, first.getRequestStatus());
+        assertEquals("IC_REVIEW_REQUIRED", first.getDecision());
+        final String firstRequestId = first.getRequestId();
+        assertNotNull(firstRequestId);
+
+        // Conflicting reply for the same decisionId — with a fresh requestId the send still reaches the engine, but the
+        // prior DECIDED outcome must be restored (not left as SENT / "waiting for a decision").
+        engine.script.add(reply("{\"decisionId\":\"dec_prior\",\"recommendation\":\"INELIGIBLE\",\"recommendedAction\":\"reject\","
+                + "\"score\":300}"));
+        final LoanDecisionData conflicted = service.send(loanId);
+        final String conflictRequestJson = engine.bodies.get(engine.bodies.size() - 1);
+        assertFalse(conflictRequestJson.contains("\"requestId\":\"" + firstRequestId + "\""),
+                "DECIDED resend must mint a new requestId: " + conflictRequestJson);
+        assertEquals(CreditDecisionLoanData.DECIDED, conflicted.getRequestStatus(), "must not stay SENT after conflict");
+        assertEquals("IC_REVIEW_REQUIRED", conflicted.getDecision(), "first reply still stands");
+        assertEquals(firstRequestId, conflicted.getRequestId(), "restored prior decision keeps its requestId");
+        assertTrue(conflicted.getErrorMessage().contains("different reply"), conflicted.getErrorMessage());
+        assertNotEquals(CreditDecisionLoanData.SENT, conflicted.getRequestStatus());
+
+        // A non-conflicting resend with a new decisionId replaces the outcome cleanly.
+        engine.script.add(reply("{\"decisionId\":\"dec_new\",\"recommendation\":\"IC_REVIEW_REQUIRED\",\"recommendedAction\":\"review\","
+                + "\"score\":510}"));
+        final LoanDecisionData replaced = service.send(loanId);
+        assertNotEquals(firstRequestId, replaced.getRequestId());
+        assertEquals(CreditDecisionLoanData.DECIDED, replaced.getRequestStatus());
+        assertEquals("IC_REVIEW_REQUIRED", replaced.getDecision());
+        assertNull(replaced.getErrorMessage());
+    }
+
     // ---------------------------------------------------------------- send
 
     @Test
@@ -1111,6 +1149,14 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals("LOW", m.getByRiskTier().get(0).getKey());
         assertEquals(1, m.getDropOffReasons().size());
         assertEquals(CreditDecisionReasonCodes.BUREAU_MISSING, m.getDropOffReasons().get(0).getKey());
+
+        // CGLT-849 D-16: a sync send that only wrote the DECIDED row must not report Application TAT as 0 ms —
+        // fall back to reply_ms (wall clock of that send). Use its own day so other fixtures do not dilute p50.
+        final String syncDay = "2020-01-15";
+        final long syncLoan = readyApplication("A-SYNC-TAT");
+        logRow("A-SYNC-TAT", syncLoan, "DECIDED", "AUTO_APPROVE", "LIVE", "req-sync", 850, syncDay + " 09:00:00", "LOW");
+        final CreditDecisionMetrics.MetricsData sync = new CreditDecisionMetrics(jdbc).metrics(syncDay, syncDay, null, null);
+        assertEquals(850, sync.getTatP50Ms().intValue(), "single DECIDED row: Application TAT uses reply_ms, not 0");
     }
 
     @Test
@@ -1228,6 +1274,9 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(CreditDecisionReasonCodes.REVALIDATION_ARREARS, CreditDecisionReasonCodes.forException(
                 CreditDecisionLoanData.EXCEPTION_HELD, jdbc.queryForObject(
                         "SELECT error_message FROM m_loan_credit_decision WHERE loan_id = ?", String.class, loanId)));
+        // CGLT-876 D-11: after a failed recheck, GO must not still look routable to the last IC level
+        assertFalse(service.routesToLastIcReview(loanId));
+        assertFalse(service.revalidateAutomation(loanId), "already held — revalidation stays false");
     }
 
     @Test
@@ -1800,6 +1849,23 @@ class CreditDecisionLoanServiceDbTest {
         assertFalse(values.containsKey("bbank"));
     }
 
+
+    @Test
+    void aBankGuaranteeLetterIsNotSentAsTheStatementReference() {
+        // CGLT-880 D-05
+        final long loanId = applicant("A-CF-STMT");
+        jdbc.update("INSERT INTO m_code_value (code_value) VALUES ('Guarantee')");
+        final long guarantee = jdbc.queryForObject("SELECT id FROM m_code_value WHERE code_value = 'Guarantee'", Long.class);
+        jdbc.update("INSERT INTO m_document (parent_entity_type, parent_entity_id, name, file_name, location, document_type_cv_id) "
+                + "VALUES ('loans', ?, 'QA Bank guarantee letter', 'guarantee.pdf', 'docs/guarantee.pdf', ?)", loanId, guarantee);
+        assertFalse(facts.resolve(loanId, List.of("cfStmt"), TODAY).containsKey("cfStmt"));
+        jdbc.update("INSERT INTO m_document (parent_entity_type, parent_entity_id, name, file_name, location) "
+                + "VALUES ('loans', ?, 'Bank statement March', 'stmt.pdf', 'docs/stmt.pdf')", loanId);
+        @SuppressWarnings("unchecked")
+        final Map<String, Object> stmt = (Map<String, Object>) facts.resolve(loanId, List.of("cfStmt"), TODAY).get("cfStmt");
+        assertEquals("Bank statement March", stmt.get("name"));
+    }
+
     @Test
     void cashflowFieldsUseActualsForRunningAndProjectionsForIdeaStage() {
         assertEquals("monthlyBusinessSales", CreditDecisionCatalogue.find("cfSales").getDefaultField());
@@ -1839,8 +1905,11 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(0, new BigDecimal("4500").compareTo((BigDecimal) actual.get("cfNet")));
         assertEquals("Stock purchase", actual.get("cfUse"));
         assertEquals("Restock inventory", actual.get("cfUseNote"));
-        assertEquals(0, new BigDecimal("50000").compareTo((BigDecimal) actual.get("cfLimit")));
+        assertFalse(actual.containsKey("cfLimit"), "cfLimit waits for approval (CGLT-880 D-06)");
         assertEquals(0, new BigDecimal("4200").compareTo((BigDecimal) actual.get("cfRepay")));
+        jdbc.update("UPDATE m_loan SET loan_status_id = 200 WHERE id = ?", running);
+        assertEquals(0, new BigDecimal("50000").compareTo(
+                (BigDecimal) facts.resolve(running, List.of("cfLimit"), TODAY).get("cfLimit")));
         @SuppressWarnings("unchecked")
         final Map<String, Object> stmt = (Map<String, Object>) actual.get("cfStmt");
         assertEquals("MoMo statement March", stmt.get("name"));
@@ -1865,33 +1934,97 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(0, new BigDecimal("7000").compareTo((BigDecimal) projected.get("cfExp")));
         assertEquals(0, new BigDecimal("5000").compareTo((BigDecimal) projected.get("cfNet")));
 
-        // flag unset at Review Application: Month0 alone must not invent Actual
+        // CGLT-880 D-01: flag unset at Review Application, Month0 actuals present → Actual
         final long unknown = applicant("A-CF-NULL");
         jdbc.update("INSERT INTO loan_cashflow_information (loan_id, `CashFlowType_cd_CashFlowType`, `ParticularType_cd_ParticularType`, "
-                + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES (?, ?, ?, 'Sales', 0, 0, 9000)", unknown, income, sales);
+                + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES (?, ?, ?, 'Sales', 0, 0, 9000), "
+                + "(?, ?, ?, 'Buy', 0, 0, 3000)", unknown, income, sales, unknown, expense, purchases);
         final Map<String, Object> unset = facts.resolve(unknown, List.of("cfSales", "cfExp", "cfNet", "cfType"), TODAY);
-        assertFalse(unset.containsKey("cfType"), "null is_idea_client must not invent Actual from Month0");
-        assertFalse(unset.containsKey("cfSales"));
-        assertFalse(unset.containsKey("cfNet"));
+        assertEquals("Actual", unset.get("cfType"), "null is_idea_client with Month0 sends Actual");
+        assertEquals(0, new BigDecimal("9000").compareTo((BigDecimal) unset.get("cfSales")));
+        assertEquals(0, new BigDecimal("3000").compareTo((BigDecimal) unset.get("cfExp")));
+        assertEquals(0, new BigDecimal("6000").compareTo((BigDecimal) unset.get("cfNet")));
 
-        // flag still null, but projection rows already stored → Projected (pre-DD idea path)
-        final long preDdIdea = applicant("A-CF-PRE");
+        // CGLT-880 D-04: flag still null, stage unknown (no start date), projection rows must not force Projected —
+        // Month0 Actual wins
+        final long preDdRunning = applicant("A-CF-PRE");
         jdbc.update("INSERT INTO loan_cashflow_information (loan_id, `CashFlowType_cd_CashFlowType`, `ParticularType_cd_ParticularType`, "
                 + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES (?, ?, ?, 'Sales', 0, 0, 1000), (?, ?, ?, 'Buy', 0, 0, 200)",
-                preDdIdea, income, sales, preDdIdea, expense, purchases);
+                preDdRunning, income, sales, preDdRunning, expense, purchases);
         final long preSalesInfo = jdbc.queryForObject(
                 "SELECT id FROM loan_cashflow_information WHERE loan_id = ? AND `ParticularType_cd_ParticularType` = ?", Long.class,
-                preDdIdea, sales);
+                preDdRunning, sales);
         final long preBuyInfo = jdbc.queryForObject(
                 "SELECT id FROM loan_cashflow_information WHERE loan_id = ? AND `ParticularType_cd_ParticularType` = ?", Long.class,
-                preDdIdea, purchases);
+                preDdRunning, purchases);
         jdbc.update("INSERT INTO m_loan_cashflow_projection (schedule_id, cashflow_info_id, projection_rate, amount) VALUES "
                 + "(1, ?, 10, 15000), (1, ?, 10, 9000)", preSalesInfo, preBuyInfo);
-        final Map<String, Object> preDd = facts.resolve(preDdIdea, List.of("cfSales", "cfExp", "cfNet", "cfType"), TODAY);
-        assertEquals("Projected", preDd.get("cfType"), "null is_idea_client with projection rows uses Projected");
-        assertEquals(0, new BigDecimal("15000").compareTo((BigDecimal) preDd.get("cfSales")));
-        assertEquals(0, new BigDecimal("9000").compareTo((BigDecimal) preDd.get("cfExp")));
-        assertEquals(0, new BigDecimal("6000").compareTo((BigDecimal) preDd.get("cfNet")));
+        final Map<String, Object> preDd = facts.resolve(preDdRunning, List.of("cfSales", "cfExp", "cfNet", "cfType"), TODAY);
+        assertEquals("Actual", preDd.get("cfType"), "null is_idea_client must not use Projected just because projections exist");
+        assertEquals(0, new BigDecimal("1000").compareTo((BigDecimal) preDd.get("cfSales")));
+        assertEquals(0, new BigDecimal("200").compareTo((BigDecimal) preDd.get("cfExp")));
+        assertEquals(0, new BigDecimal("800").compareTo((BigDecimal) preDd.get("cfNet")));
+
+        // CGLT-880 D-07: Idea before DD (future business start) must not send Month0 labelled Actual
+        final long ideaPreDd = applicant("A-CF-IDEA-PRE");
+        final Long ideaPreClient = jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, ideaPreDd);
+        jdbc.update("INSERT INTO m_business_detail (client_id, business_creation_date) VALUES (?, '2027-06-01')", ideaPreClient);
+        jdbc.update("INSERT INTO loan_cashflow_information (loan_id, `CashFlowType_cd_CashFlowType`, `ParticularType_cd_ParticularType`, "
+                + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES "
+                + "(?, ?, ?, 'Sales', 0, 0, 300000), (?, ?, ?, 'Buy', 0, 0, 170000)", ideaPreDd, income, sales, ideaPreDd, expense,
+                purchases);
+        final Map<String, Object> ideaActualTrap = facts.resolve(ideaPreDd, List.of("cfSales", "cfExp", "cfNet", "cfType", "bizStage"),
+                TODAY);
+        assertEquals("Idea", ideaActualTrap.get("bizStage"));
+        assertEquals("Projected", ideaActualTrap.get("cfType"), "Idea before DD never labels Month0 as Actual");
+        assertFalse(ideaActualTrap.containsKey("cfSales"), "Idea without projections must not send Month0 sales");
+        assertFalse(ideaActualTrap.containsKey("cfExp"));
+        assertFalse(ideaActualTrap.containsKey("cfNet"));
+
+        final long ideaSalesInfo = jdbc.queryForObject(
+                "SELECT id FROM loan_cashflow_information WHERE loan_id = ? AND `ParticularType_cd_ParticularType` = ?", Long.class,
+                ideaPreDd, sales);
+        final long ideaBuyInfo = jdbc.queryForObject(
+                "SELECT id FROM loan_cashflow_information WHERE loan_id = ? AND `ParticularType_cd_ParticularType` = ?", Long.class,
+                ideaPreDd, purchases);
+        jdbc.update("INSERT INTO m_loan_cashflow_projection (schedule_id, cashflow_info_id, projection_rate, amount) VALUES "
+                + "(1, ?, 10, 550000), (1, ?, 10, 220000)", ideaSalesInfo, ideaBuyInfo);
+        final Map<String, Object> ideaProjectedPreDd = facts.resolve(ideaPreDd, List.of("cfSales", "cfExp", "cfNet", "cfType"), TODAY);
+        assertEquals("Projected", ideaProjectedPreDd.get("cfType"));
+        assertEquals(0, new BigDecimal("550000").compareTo((BigDecimal) ideaProjectedPreDd.get("cfSales")));
+        assertEquals(0, new BigDecimal("220000").compareTo((BigDecimal) ideaProjectedPreDd.get("cfExp")));
+        assertEquals(0, new BigDecimal("330000").compareTo((BigDecimal) ideaProjectedPreDd.get("cfNet")));
+
+        // CGLT-880 D-07: Idea-stage product (past start + Month0) must still be Projected before DD — not Actual
+        final long ideaProductId = jdbc.queryForObject("SELECT id FROM m_product_loan WHERE currency_code = 'USD'", Long.class);
+        final long ideaByProduct = loan("A-CF-IDEA-PROD", client("C-A-CF-IDEA-PROD"), ideaProductId, 100, "40000");
+        jdbc.update("INSERT INTO m_business_detail (client_id, business_creation_date) VALUES (?, '2020-01-15')",
+                jdbc.queryForObject("SELECT client_id FROM m_loan WHERE id = ?", Long.class, ideaByProduct));
+        jdbc.update("INSERT INTO loan_cashflow_information (loan_id, `CashFlowType_cd_CashFlowType`, `ParticularType_cd_ParticularType`, "
+                + "`Name`, `PreviousMonth2`, `PreviousMonth1`, `Month0`) VALUES "
+                + "(?, ?, ?, 'Sales', 0, 0, 300000), (?, ?, ?, 'Buy', 0, 0, 170000)", ideaByProduct, income, sales, ideaByProduct, expense,
+                purchases);
+        final Map<String, Object> ideaProductTrap = facts.resolve(ideaByProduct,
+                List.of("cfSales", "cfExp", "cfNet", "cfType", "bizStage"), TODAY);
+        assertEquals("Idea", ideaProductTrap.get("bizStage"), "idea-stage product is Idea even with a past start date");
+        assertEquals("Projected", ideaProductTrap.get("cfType"), "idea-stage product must not send Month0 labelled Actual");
+        assertFalse(ideaProductTrap.containsKey("cfSales"));
+        assertFalse(ideaProductTrap.containsKey("cfExp"));
+        assertFalse(ideaProductTrap.containsKey("cfNet"));
+        final long ideaProdSales = jdbc.queryForObject(
+                "SELECT id FROM loan_cashflow_information WHERE loan_id = ? AND `ParticularType_cd_ParticularType` = ?", Long.class,
+                ideaByProduct, sales);
+        final long ideaProdBuy = jdbc.queryForObject(
+                "SELECT id FROM loan_cashflow_information WHERE loan_id = ? AND `ParticularType_cd_ParticularType` = ?", Long.class,
+                ideaByProduct, purchases);
+        jdbc.update("INSERT INTO m_loan_cashflow_projection (schedule_id, cashflow_info_id, projection_rate, amount) VALUES "
+                + "(1, ?, 10, 400000), (1, ?, 10, 180000)", ideaProdSales, ideaProdBuy);
+        final Map<String, Object> ideaProductProjected = facts.resolve(ideaByProduct, List.of("cfSales", "cfExp", "cfNet", "cfType"),
+                TODAY);
+        assertEquals("Projected", ideaProductProjected.get("cfType"));
+        assertEquals(0, new BigDecimal("400000").compareTo((BigDecimal) ideaProductProjected.get("cfSales")));
+        assertEquals(0, new BigDecimal("180000").compareTo((BigDecimal) ideaProductProjected.get("cfExp")));
+        assertEquals(0, new BigDecimal("220000").compareTo((BigDecimal) ideaProductProjected.get("cfNet")));
 
         // one-sided cashflow: present side is kept, net is omitted (missing side is not zero)
         final long oneSide = applicant("A-CF-ONE");
@@ -1903,6 +2036,14 @@ class CreditDecisionLoanServiceDbTest {
         assertEquals(0, new BigDecimal("8000").compareTo((BigDecimal) partial.get("cfSales")));
         assertFalse(partial.containsKey("cfExp"));
         assertFalse(partial.containsKey("cfNet"), "net requires both sales and expenses");
+
+        // CGLT-880 D-08: catalogue text matches the new rules
+        final String stmtDesc = CreditDecisionCatalogue.find("cfStmt").getDescription();
+        assertTrue(stmtDesc.toLowerCase().contains("bank statement"), stmtDesc);
+        assertTrue(stmtDesc.toLowerCase().contains("bare"), stmtDesc);
+        final String typeDesc = CreditDecisionCatalogue.find("cfType").getDescription();
+        assertTrue(typeDesc.contains("idea-stage"), typeDesc);
+        assertTrue(typeDesc.contains("business start date"), typeDesc);
     }
 
     private long code(final String value) {
@@ -2123,14 +2264,14 @@ class CreditDecisionLoanServiceDbTest {
     }
 
     @Test
-    void theCashflowRepaymentStaysOnTheFixedEmiAsItWasBefore() {
+    void cashflowRepaymentUsesTheSameRegularInstalmentAsTheApplicationField() {
+        // CGLT-880 D-03: cfRepay must reach the engine; reuse the regular instalment (not fixed EMI only)
         final long loanId = applicant("A-CF");
         jdbc.update("INSERT INTO m_loan_repayment_schedule (loan_id, installment, principal_amount, interest_amount) VALUES (?, 1, 3000, 400)",
                 loanId);
-        // no fixed EMI: the Application field falls back to the schedule, the Cashflow field is not touched by that rule
         final Map<String, Object> values = facts.resolve(loanId, List.of("monthlyRepay", "cfRepay"), TODAY);
         assertEquals(0, new BigDecimal("3400").compareTo((BigDecimal) values.get("monthlyRepay")));
-        assertFalse(values.containsKey("cfRepay"));
+        assertEquals(0, new BigDecimal("3400").compareTo((BigDecimal) values.get("cfRepay")));
     }
 
     @Test

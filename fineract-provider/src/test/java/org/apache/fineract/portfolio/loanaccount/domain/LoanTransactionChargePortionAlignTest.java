@@ -168,6 +168,28 @@ class LoanTransactionChargePortionAlignTest {
     }
 
     @Test
+    void reconcilesPostedFeePrecisionAfterRestoringRoundedReversalLines() {
+        final LoanCharge fee = mock(LoanCharge.class);
+        when(fee.getId()).thenReturn(55L);
+        for (final String value : List.of("17550.989255", "17550.991577")) {
+            final LoanTransaction reversal = bareRepayment();
+            final BigDecimal postedPortion = new BigDecimal(value);
+            ReflectionTestUtils.setField(reversal, "feeChargesPortion", postedPortion);
+            ReflectionTestUtils.setField(reversal, "reversed", true);
+            reversal.restoreChargePaymentLinesFromSnapshot(List.of(fee),
+                    List.of(new LoanTransaction.ChargePaymentLineSnapshot(55L, new BigDecimal("17550.99"), 1, false)));
+
+            assertThat(reversal.rebuildMissingChargePaymentLines(SSP, List.of(fee))).isTrue();
+
+            assertThat(reversal.getLoanChargesPaid()).singleElement().satisfies(line -> {
+                assertThat(line.getLoanCharge()).isSameAs(fee);
+                assertThat(line.getAmount()).isEqualByComparingTo(postedPortion);
+            });
+            assertThat(ReflectionTestUtils.getField(reversal, "feeChargesPortion")).isEqualTo(postedPortion);
+        }
+    }
+
+    @Test
     void reduceExcessDoesNotDrivePenaltyPortionNegative() {
         final LoanTransaction transaction = bareRepayment();
         ReflectionTestUtils.setField(transaction, "penaltyChargesPortion", new BigDecimal("100"));
