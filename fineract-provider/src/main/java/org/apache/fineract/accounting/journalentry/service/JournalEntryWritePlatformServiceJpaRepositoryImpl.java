@@ -536,6 +536,63 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
         }
     }
 
+    @Transactional
+    @Override
+    public void reverseLoanAccrualJournalEntries(final Map<String, Object> accountingBridgeData) {
+        final boolean cashBased = (Boolean) accountingBridgeData.get("cashBasedAccountingEnabled");
+        final boolean upfrontAccrual = (Boolean) accountingBridgeData.get("upfrontAccrualBasedAccountingEnabled");
+        final boolean periodicAccrual = (Boolean) accountingBridgeData.get("periodicAccrualBasedAccountingEnabled");
+        final LoanDTO loan = this.helper.populateLoanDtoFromMap(accountingBridgeData, cashBased, upfrontAccrual, periodicAccrual);
+        final List<LoanTransactionDTO> accruals = loan.getNewLoanTransactions();
+        if (accruals.size() != 1 || !accruals.get(0).isReversed() || !accruals.get(0).getTransactionType().isAccrual()) {
+            throw new IllegalArgumentException("Expected one reversed loan accrual");
+        }
+
+        final LoanTransactionDTO accrual = accruals.get(0);
+        final List<JournalEntry> originalEntries = this.glJournalEntryRepository
+                .findAllByLoanTransactionIdForUpdate(Long.valueOf(accrual.getTransactionId()));
+        if (originalEntries.isEmpty()) {
+            if ((upfrontAccrual || periodicAccrual) && accrual.getAmount().signum() != 0) {
+                throw new JournalEntriesNotFoundException(AccountingProcessorHelper.LOAN_TRANSACTION_IDENTIFIER + accrual.getTransactionId());
+            }
+            return;
+        }
+        if (originalEntries.stream().anyMatch(entry -> entry.isReversed() || entry.getReversalJournalEntry() != null)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.accrual.journals.already.reversed",
+                    "One or more original accrual journal entries have already been reversed.");
+        }
+
+        final Map<String, BigDecimal> originalBalances = new HashMap<>();
+        for (final JournalEntry original : originalEntries) {
+            final BigDecimal signedAmount = original.isDebitEntry() ? original.getAmount() : original.getAmount().negate();
+            originalBalances.merge(original.getCurrencyCode(), signedAmount, BigDecimal::add);
+        }
+        if (originalBalances.values().stream().anyMatch(balance -> balance.signum() != 0)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.accrual.journals.unbalanced",
+                    "The original accrual journal entries do not balance.");
+        }
+
+        for (final JournalEntry original : originalEntries) {
+            final JournalEntryType reversalType = original.isDebitEntry() ? JournalEntryType.CREDIT : JournalEntryType.DEBIT;
+            final JournalEntry reversal = JournalEntry.createNew(original.getOffice(), original.getPaymentDetail(), original.getGlAccount(),
+                    original.getCurrencyCode(), original.getTransactionId(), false, original.getTransactionDate(), reversalType,
+                    original.getAmount(), "Reversal of accrual journal entry " + original.getId(), original.getEntityType(),
+                    original.getEntityId(), original.getReferenceNumber(), original.getLoanTransaction(), original.getSavingsTransaction(),
+                    original.getClientTransaction(), original.getShareTransactionId());
+            final GLClosure closure = this.helper.getLatestClosureByBranch(original.getOffice().getId());
+            if (this.helper.checkForBranchClosures(closure, original.getTransactionDate())) {
+                reversal.setCorrection(true);
+                reversal.setCorrectionDate(DateUtils.getStartOfCurrentMonth());
+            }
+
+            this.glJournalEntryRepository.save(reversal);
+            original.setReversed(true);
+            original.setReversalJournalEntry(reversal);
+        }
+
+        this.afterCommitExecutor.execute(() -> postHookForLoanJournalEntries(loan));
+    }
+
     public void postHookForLoanJournalEntries(LoanDTO loanDTO){
 
         final boolean journalHookActive = !hookRepository.findAllHooksListeningToEvent("JOURNALENTRY", "CREATE").isEmpty();
