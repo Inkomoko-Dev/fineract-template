@@ -18,10 +18,12 @@
  */
 package org.apache.fineract.infrastructure.creditbureau.service;
 
+import java.io.IOException;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -115,6 +117,20 @@ public class CrbDuplicateRequestGuard {
                 LOG.debug("Retrying CRB verification with a fresh database snapshot after a guard conflict");
             }
         }
+    }
+
+    public Map<String, Object> changes(Long reportId, boolean reused) {
+        Map<String, Object> changes = new LinkedHashMap<>();
+        changes.put("reportId", reportId);
+        changes.put("reused", reused);
+        return changes;
+    }
+
+    public static String failureMessage(CrbRequestType type, String attemptId, Throwable cause) {
+        String detail = cause instanceof IOException && cause.getMessage() != null && !cause.getMessage().isBlank()
+                ? " (" + cause.getMessage() + ")"
+                : "";
+        return "The " + type.getLabel() + " could not be completed" + detail + ". Reference: " + attemptId;
     }
 
     public void complete(CrbRequestType type, Long loanId, Long reportId) {
