@@ -30,7 +30,6 @@ import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
 import org.apache.fineract.infrastructure.core.api.JsonCommand;
 import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant;
@@ -70,7 +69,9 @@ class LoanRescheduleApproveArchiveTest {
     void approvalDatesTheArchivedScheduleWithTheApprovalDateBeforeTheScheduleIsRegenerated() {
         final LoanRescheduleRequestWritePlatformServiceImpl service = mock(LoanRescheduleRequestWritePlatformServiceImpl.class,
                 CALLS_REAL_METHODS);
-        final LoanRescheduleRequestRepository requests = mock(LoanRescheduleRequestRepository.class);
+        final Loan loan = mock(Loan.class);
+        final LoanRescheduleRequest request = mock(LoanRescheduleRequest.class);
+        final LoanRescheduleRequestRepository requests = RescheduleServiceTestMocks.requestRepository(request, 7L);
         final LoanScheduleHistoryWritePlatformService archiver = mock(LoanScheduleHistoryWritePlatformService.class);
         final PlatformSecurityContext context = mock(PlatformSecurityContext.class);
         ReflectionTestUtils.setField(service, "loanRescheduleRequestRepository", requests);
@@ -78,12 +79,10 @@ class LoanRescheduleApproveArchiveTest {
         ReflectionTestUtils.setField(service, "loanRescheduleRequestDataValidator", mock(LoanRescheduleRequestDataValidator.class));
         ReflectionTestUtils.setField(service, "platformSecurityContext", context);
         ReflectionTestUtils.setField(service, "loanUtilService", mock(LoanUtilService.class));
+        RescheduleServiceTestMocks.mockUnsetCollaborators(service);
 
-        final Loan loan = mock(Loan.class);
-        final LoanRescheduleRequest request = mock(LoanRescheduleRequest.class);
         final LoanRepaymentScheduleHistory first = mock(LoanRepaymentScheduleHistory.class);
         final LoanRepaymentScheduleHistory second = mock(LoanRepaymentScheduleHistory.class);
-        when(requests.findById(3L)).thenReturn(Optional.of(request));
         when(request.getLoan()).thenReturn(loan);
         when(request.getRescheduleFromDate()).thenReturn(LocalDate.of(2026, 4, 30));
         when(context.authenticatedUser()).thenReturn(mock(AppUser.class));

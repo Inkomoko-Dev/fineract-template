@@ -809,6 +809,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
                 mapping.getLoanTermVariations().markAsInactive();
             }
         }
+        this.loanScheduleHistoryWritePlatformService.archiveSupersededSchedule(loan, DateUtils.getBusinessLocalDate());
         final List<LoanRepaymentScheduleHistory> archive = this.loanRepaymentScheduleHistoryRepository
                 .findByRescheduleRequestId(rescheduleRequestId);
         if (archive.isEmpty()) {
@@ -821,7 +822,6 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
                     history.getDueDate(), history.getPrincipal(), history.getInterestCharged(), history.getFeeChargesCharged(),
                     history.getPenaltyCharges(), false, null));
         }
-        this.loanScheduleHistoryWritePlatformService.archiveSupersededSchedule(loan, DateUtils.getBusinessLocalDate());
         restoreChargesAfterRescheduleUndo(loan, loanRescheduleRequest);
         loan.updateLoanSchedule(restored);
         if (originalInterestRatePerPeriod != null) {
