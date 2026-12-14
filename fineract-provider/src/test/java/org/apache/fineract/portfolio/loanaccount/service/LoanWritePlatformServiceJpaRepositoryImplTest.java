@@ -43,8 +43,11 @@ import java.util.List;
 import java.util.Map;
 import org.apache.fineract.accounting.journalentry.service.JournalEntryWritePlatformService;
 import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
+import org.apache.fineract.infrastructure.core.api.JsonCommand;
 import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
+import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
+import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.organisation.monetary.domain.ApplicationCurrency;
 import org.apache.fineract.organisation.monetary.domain.ApplicationCurrencyRepositoryWrapper;
@@ -184,6 +187,7 @@ class LoanWritePlatformServiceJpaRepositoryImplTest {
         when(applicationCurrencyRepository.findOneWithNotFoundDetection(KES)).thenReturn(mock(ApplicationCurrency.class));
         final JournalEntryWritePlatformService journalEntryWritePlatformService = mock(JournalEntryWritePlatformService.class);
         final LoanDailyLateFeeService loanDailyLateFeeService = mock(LoanDailyLateFeeService.class);
+        final LoanArrearsAgingService loanArrearsAgingService = mock(LoanArrearsAgingService.class);
 
         ReflectionTestUtils.setField(service, "loanAssembler", loanAssembler);
         ReflectionTestUtils.setField(service, "accountTransferRepository", accountTransferRepository);
@@ -191,6 +195,7 @@ class LoanWritePlatformServiceJpaRepositoryImplTest {
         ReflectionTestUtils.setField(service, "applicationCurrencyRepository", applicationCurrencyRepository);
         ReflectionTestUtils.setField(service, "journalEntryWritePlatformService", journalEntryWritePlatformService);
         ReflectionTestUtils.setField(service, "loanDailyLateFeeService", loanDailyLateFeeService);
+        ReflectionTestUtils.setField(service, "loanArrearsAgingService", loanArrearsAgingService);
 
         final Boolean reopened = ReflectionTestUtils.invokeMethod(service, "reopenToppedUpLoan", TOPUP_LOAN_ID,
                 TOPPED_UP_LOAN_ID);
@@ -203,8 +208,8 @@ class LoanWritePlatformServiceJpaRepositoryImplTest {
         verify(toppedUpLoan).setLoanSubStatus(null);
         verify(loanRepositoryWrapper).saveAndFlush(toppedUpLoan);
         verify(journalEntryWritePlatformService).createJournalEntriesForLoan(any());
-        verify(loanDailyLateFeeService).rebuildAndSyncDailyLateFeesForLoan(TOPPED_UP_LOAN_ID, DISBURSEMENT_DATE,
-                DISBURSEMENT_DATE);
+        verify(loanArrearsAgingService).updateLoanArrearsAgeingDetails(toppedUpLoan);
+        verify(loanDailyLateFeeService, never()).rebuildAndSyncDailyLateFeesForLoan(any(), any(), any());
     }
 
     @Test
@@ -289,6 +294,7 @@ class LoanWritePlatformServiceJpaRepositoryImplTest {
         when(applicationCurrencyRepository.findOneWithNotFoundDetection(KES)).thenReturn(mock(ApplicationCurrency.class));
         final JournalEntryWritePlatformService journalEntryWritePlatformService = mock(JournalEntryWritePlatformService.class);
         final LoanDailyLateFeeService loanDailyLateFeeService = mock(LoanDailyLateFeeService.class);
+        final LoanArrearsAgingService loanArrearsAgingService = mock(LoanArrearsAgingService.class);
 
         ReflectionTestUtils.setField(service, "loanAssembler", loanAssembler);
         ReflectionTestUtils.setField(service, "accountTransferRepository", accountTransferRepository);
@@ -296,6 +302,7 @@ class LoanWritePlatformServiceJpaRepositoryImplTest {
         ReflectionTestUtils.setField(service, "applicationCurrencyRepository", applicationCurrencyRepository);
         ReflectionTestUtils.setField(service, "journalEntryWritePlatformService", journalEntryWritePlatformService);
         ReflectionTestUtils.setField(service, "loanDailyLateFeeService", loanDailyLateFeeService);
+        ReflectionTestUtils.setField(service, "loanArrearsAgingService", loanArrearsAgingService);
 
         final Boolean reopened = ReflectionTestUtils.invokeMethod(service, "reopenToppedUpLoan", TOPUP_LOAN_ID,
                 TOPPED_UP_LOAN_ID);
@@ -303,6 +310,99 @@ class LoanWritePlatformServiceJpaRepositoryImplTest {
         assertFalse(reopened, "the loan is still closed, so the response must not report it as reopened");
         verify(settlement).reverse();
         verify(toppedUpLoan, never()).setLoanSubStatus(null);
+        verify(loanArrearsAgingService, never()).updateLoanArrearsAgeingDetails(toppedUpLoan);
+    }
+
+    @Test
+    void topupUndoRequiresAReasonNote() {
+        final LoanWritePlatformServiceJpaRepositoryImpl service = mock(LoanWritePlatformServiceJpaRepositoryImpl.class,
+                CALLS_REAL_METHODS);
+        final JsonCommand command = jsonCommand("{\"note\":\"   \"}");
+
+        assertThrows(PlatformApiDataValidationException.class,
+                () -> ReflectionTestUtils.invokeMethod(service, "validateTopupUndoReason", command));
+    }
+
+    @Test
+    void topupUndoIsBlockedWhenTheNewLoanHasARepayment() {
+        final LoanWritePlatformServiceJpaRepositoryImpl service = mock(LoanWritePlatformServiceJpaRepositoryImpl.class,
+                CALLS_REAL_METHODS);
+        final Loan loan = mock(Loan.class);
+        final LoanTransaction repayment = mock(LoanTransaction.class);
+        when(repayment.isRepayment()).thenReturn(true);
+        when(loan.getLoanTransactions()).thenReturn(new ArrayList<>(List.of(repayment)));
+
+        final GeneralPlatformDomainRuleException exception = assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> ReflectionTestUtils.invokeMethod(service, "validateTopupUndoHasNoLaterActivity", loan, TOPPED_UP_LOAN_ID));
+
+        assertTrue(exception.getDefaultUserMessage().contains("Reverse that transaction first"));
+    }
+
+    @Test
+    void topupUndoAllowsTheSettlementRepaymentOnThePreviousLoan() {
+        final LoanWritePlatformServiceJpaRepositoryImpl service = mock(LoanWritePlatformServiceJpaRepositoryImpl.class,
+                CALLS_REAL_METHODS);
+        final Loan topupLoan = mock(Loan.class);
+        when(topupLoan.getId()).thenReturn(TOPUP_LOAN_ID);
+        when(topupLoan.getLoanTransactions()).thenReturn(new ArrayList<>());
+
+        final Loan toppedUpLoan = mock(Loan.class);
+        when(toppedUpLoan.getId()).thenReturn(TOPPED_UP_LOAN_ID);
+        final LoanTransaction settlement = mock(LoanTransaction.class);
+        when(settlement.getId()).thenReturn(SETTLEMENT_TRANSACTION_ID);
+        when(settlement.getLoan()).thenReturn(toppedUpLoan);
+        when(settlement.isRepayment()).thenReturn(true);
+        when(toppedUpLoan.getLoanTransactions()).thenReturn(new ArrayList<>(List.of(settlement)));
+
+        final AccountTransferTransaction accountTransfer = mock(AccountTransferTransaction.class);
+        when(accountTransfer.getToLoanTransaction()).thenReturn(settlement);
+        final AccountTransferRepository accountTransferRepository = mock(AccountTransferRepository.class);
+        when(accountTransferRepository.findAllByLoanId(TOPUP_LOAN_ID)).thenReturn(new ArrayList<>(List.of(accountTransfer)));
+        final LoanAssembler loanAssembler = mock(LoanAssembler.class);
+        when(loanAssembler.assembleFrom(TOPPED_UP_LOAN_ID)).thenReturn(toppedUpLoan);
+        ReflectionTestUtils.setField(service, "accountTransferRepository", accountTransferRepository);
+        ReflectionTestUtils.setField(service, "loanAssembler", loanAssembler);
+
+        assertDoesNotThrow(() -> ReflectionTestUtils.invokeMethod(service, "validateTopupUndoHasNoLaterActivity", topupLoan,
+                TOPPED_UP_LOAN_ID));
+    }
+
+    @Test
+    void topupUndoIsBlockedWhenThePreviousLoanHasALaterRepayment() {
+        final LoanWritePlatformServiceJpaRepositoryImpl service = mock(LoanWritePlatformServiceJpaRepositoryImpl.class,
+                CALLS_REAL_METHODS);
+        final Loan topupLoan = mock(Loan.class);
+        when(topupLoan.getId()).thenReturn(TOPUP_LOAN_ID);
+        when(topupLoan.getLoanTransactions()).thenReturn(new ArrayList<>());
+
+        final Loan toppedUpLoan = mock(Loan.class);
+        when(toppedUpLoan.getId()).thenReturn(TOPPED_UP_LOAN_ID);
+        final LoanTransaction settlement = mock(LoanTransaction.class);
+        when(settlement.getId()).thenReturn(SETTLEMENT_TRANSACTION_ID);
+        when(settlement.getLoan()).thenReturn(toppedUpLoan);
+        when(settlement.isRepayment()).thenReturn(true);
+        final LoanTransaction laterRepayment = mock(LoanTransaction.class);
+        when(laterRepayment.getId()).thenReturn(502L);
+        when(laterRepayment.isRepayment()).thenReturn(true);
+        when(toppedUpLoan.getLoanTransactions()).thenReturn(new ArrayList<>(List.of(settlement, laterRepayment)));
+
+        final AccountTransferTransaction accountTransfer = mock(AccountTransferTransaction.class);
+        when(accountTransfer.getToLoanTransaction()).thenReturn(settlement);
+        final AccountTransferRepository accountTransferRepository = mock(AccountTransferRepository.class);
+        when(accountTransferRepository.findAllByLoanId(TOPUP_LOAN_ID)).thenReturn(new ArrayList<>(List.of(accountTransfer)));
+        final LoanAssembler loanAssembler = mock(LoanAssembler.class);
+        when(loanAssembler.assembleFrom(TOPPED_UP_LOAN_ID)).thenReturn(toppedUpLoan);
+        ReflectionTestUtils.setField(service, "accountTransferRepository", accountTransferRepository);
+        ReflectionTestUtils.setField(service, "loanAssembler", loanAssembler);
+
+        assertThrows(GeneralPlatformDomainRuleException.class, () -> ReflectionTestUtils.invokeMethod(service,
+                "validateTopupUndoHasNoLaterActivity", topupLoan, TOPPED_UP_LOAN_ID));
+    }
+
+    private JsonCommand jsonCommand(final String json) {
+        final FromJsonHelper fromJsonHelper = new FromJsonHelper();
+        return JsonCommand.from(json, fromJsonHelper.parse(json), fromJsonHelper, "LOAN", TOPUP_LOAN_ID, null, null, null, TOPUP_LOAN_ID,
+                null, null, null, null, null, null);
     }
 
     @Test

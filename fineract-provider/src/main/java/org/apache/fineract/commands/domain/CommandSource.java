@@ -43,6 +43,7 @@ public class CommandSource extends AbstractPersistableCustom {
 
     public static final int NOTES_MAX_LENGTH = 500;
     private static final String NOTES_PARAM_NAME = "notes";
+    private static final String NOTE_PARAM_NAME = "note";
 
     @Column(name = "action_name", nullable = true, length = 100)
     private String actionName;
@@ -158,11 +159,20 @@ public class CommandSource extends AbstractPersistableCustom {
             return null;
         }
         final JsonObject jsonObject = parsedJson.getAsJsonObject();
-        if (!jsonObject.has(NOTES_PARAM_NAME) || !jsonObject.get(NOTES_PARAM_NAME).isJsonPrimitive()) {
+        final String notes = textualParameter(jsonObject, NOTES_PARAM_NAME);
+        if (notes != null) {
+            return notes;
+        }
+        // Loan actions, including undo disbursal, send the reason as "note".
+        return textualParameter(jsonObject, NOTE_PARAM_NAME);
+    }
+
+    private static String textualParameter(final JsonObject jsonObject, final String parameterName) {
+        if (!jsonObject.has(parameterName) || !jsonObject.get(parameterName).isJsonPrimitive()) {
             return null;
         }
-        final String notes = jsonObject.get(NOTES_PARAM_NAME).getAsString();
-        return notes.length() > NOTES_MAX_LENGTH ? notes.substring(0, NOTES_MAX_LENGTH) : notes;
+        final String value = jsonObject.get(parameterName).getAsString();
+        return value.length() > NOTES_MAX_LENGTH ? value.substring(0, NOTES_MAX_LENGTH) : value;
     }
 
     public void markAsChecked(final AppUser checker, final ZonedDateTime checkedOnDate) {

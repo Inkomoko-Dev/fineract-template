@@ -312,6 +312,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
     private final GuarantorDomainService guarantorDomainService;
     private final LoanUtilService loanUtilService;
     private final LoanDailyLateFeeService loanDailyLateFeeService;
+    private final LoanArrearsAgingService loanArrearsAgingService;
     private final LoanSummaryWrapper loanSummaryWrapper;
     private final EntityDatatableChecksWritePlatformService entityDatatableChecksWritePlatformService;
     private final LoanRepaymentScheduleTransactionProcessorFactory transactionProcessingStrategy;
@@ -1002,6 +1003,10 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 ? loan.getTopupLoanDetails().getTopupAmount()
                 : null;
         final LocalDate topupDisbursementDate = toppedUpLoanId == null ? null : loan.getDisbursementDate();
+        if (loan.isTopup()) {
+            validateTopupUndoReason(command);
+            validateTopupUndoHasNoLaterActivity(loan, toppedUpLoanId);
+        }
 
         for (final LoanCharge loanCharge : loan.charges()) {
             if (loanCharge.isDisburseToSavings()) {
@@ -1049,6 +1054,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             if (command.hasParameter("note")) {
                 noteText = command.stringValueOfParameterNamed("note");
                 if (StringUtils.isNotBlank(noteText)) {
+                    changes.put("note", noteText);
                     final Note note = Note.loanNote(loan, noteText);
                     this.noteRepository.save(note);
                 }
@@ -1124,8 +1130,78 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 existingTransactionIds, existingReversedTransactionIds, false);
         this.journalEntryWritePlatformService.createJournalEntriesForLoan(accountingBridgeData);
 
-        rebuildAndSyncDailyLateFeesForLoan(toppedUpLoanId, toppedUpLoan.getDisbursementDate(), DateUtils.getBusinessLocalDate());
+        // Closing the loan removes its arrears row, and the loan summary then reports overdue as zero. Rebuild that
+        // row from the restored schedule. Do not regenerate daily late fees from the original disbursement date: that
+        // posts penalties the loan did not have when the top-up closed it.
+        if (reopened) {
+            this.loanArrearsAgingService.updateLoanArrearsAgeingDetails(toppedUpLoan);
+        }
         return reopened;
+    }
+
+    private void validateTopupUndoReason(final JsonCommand command) {
+        final List<ApiParameterError> dataValidationErrors = new ArrayList<>();
+        final DataValidatorBuilder baseDataValidator = new DataValidatorBuilder(dataValidationErrors).resource("loan");
+        final String noteText = command.stringValueOfParameterNamed("note");
+        baseDataValidator.reset().parameter("note").value(noteText).notBlank();
+        if (!dataValidationErrors.isEmpty()) {
+            throw new PlatformApiDataValidationException(dataValidationErrors);
+        }
+    }
+
+    /**
+     * Undo reverses every live transaction on the top-up loan. A customer repayment, waiver, charge payment, refund or
+     * write-off made after disbursement has to be reversed first, otherwise undo silently undoes that activity too.
+     * The settlement repayment on the loan being topped up is the top-up itself and does not block the undo.
+     */
+    private void validateTopupUndoHasNoLaterActivity(final Loan loan, final Long toppedUpLoanId) {
+        if (hasBlockingUndoActivity(loan, Set.of())) {
+            throw undoBlockedByLaterActivity();
+        }
+        if (toppedUpLoanId == null) {
+            return;
+        }
+        final Loan toppedUpLoan = this.loanAssembler.assembleFrom(toppedUpLoanId);
+        if (hasBlockingUndoActivity(toppedUpLoan, settlementTransactionIds(loan.getId(), toppedUpLoanId))) {
+            throw undoBlockedByLaterActivity();
+        }
+    }
+
+    private GeneralPlatformDomainRuleException undoBlockedByLaterActivity() {
+        return new GeneralPlatformDomainRuleException("error.msg.loan.undo.disbursal.repayment.exists",
+                "Undo disbursal is not allowed because a repayment or other transaction has been made after disbursement. Reverse that transaction first.");
+    }
+
+    private Set<Long> settlementTransactionIds(final Long topupLoanId, final Long toppedUpLoanId) {
+        final Set<Long> settlementIds = new HashSet<>();
+        for (final AccountTransferTransaction accountTransfer : this.accountTransferRepository.findAllByLoanId(topupLoanId)) {
+            final LoanTransaction settlement = accountTransfer.getToLoanTransaction();
+            if (settlement != null && settlement.getId() != null && settlement.getLoan() != null
+                    && toppedUpLoanId.equals(settlement.getLoan().getId())) {
+                settlementIds.add(settlement.getId());
+            }
+        }
+        return settlementIds;
+    }
+
+    private boolean hasBlockingUndoActivity(final Loan loan, final Set<Long> ignoredTransactionIds) {
+        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
+            if (transaction.getId() != null && ignoredTransactionIds.contains(transaction.getId())) {
+                continue;
+            }
+            if (isBlockingUndoActivity(transaction)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isBlockingUndoActivity(final LoanTransaction transaction) {
+        return transaction.isRepayment() || transaction.isWaiver() || transaction.isChargePayment()
+                || transaction.isRecoveryRepayment() || transaction.isWriteOff() || transaction.isPartialWriteOff()
+                || transaction.isRefund() || transaction.isCreditBalanceRefund() || transaction.isRefundForActiveLoan()
+                || transaction.isResidualBalanceAdjustment()
+                || (transaction.getTypeOf().isPayOff() && transaction.isNotReversed());
     }
 
     private LoanTransaction findLoanTransactionById(final Loan loan, final Long loanTransactionId) {
