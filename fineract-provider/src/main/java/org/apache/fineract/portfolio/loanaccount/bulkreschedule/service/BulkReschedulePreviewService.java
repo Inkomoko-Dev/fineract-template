@@ -170,6 +170,21 @@ public class BulkReschedulePreviewService {
         // 3. Persist matching loan IDs only. Row snapshots run in the background.
         final List<Long> officeIds = validationService.resolveOfficeIds(user, filters.getOfficeId());
         validateExcludedLoans(filters.getExcludedLoanIds(), officeIds);
+        final List<Long> reviewedLoanIds = filters.getReviewedDueDateOverrideLoanIds();
+        if (reviewedLoanIds != null && !reviewedLoanIds.isEmpty()) {
+            if (reviewedLoanIds.stream().anyMatch(id -> id == null || id <= 0)) {
+                throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.reviewed.loan.id.invalid",
+                        "Reviewed due-date override loan IDs must be positive integers");
+            }
+            final List<Long> distinctReviewedLoanIds = reviewedLoanIds.stream().distinct().toList();
+            final List<Loan> reviewedLoans = loanRepository.findAllById(distinctReviewedLoanIds);
+            if (reviewedLoans.size() != distinctReviewedLoanIds.size()
+                    || reviewedLoans.stream().anyMatch(loan -> !validationService.isLoanInOfficeScope(loan, officeIds))) {
+                throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.reviewed.loan.office.denied",
+                        "All reviewed due-date override loans must exist in the selected office or one of its child offices");
+            }
+            filters.setReviewedDueDateOverrideLoanIds(distinctReviewedLoanIds);
+        }
 
         final Specification<Loan> specification = LoanBulkRescheduleSpecification.createPreviewSpecification(filters, officeIds);
 

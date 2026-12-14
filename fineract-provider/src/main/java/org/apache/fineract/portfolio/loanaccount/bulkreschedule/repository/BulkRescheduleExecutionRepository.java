@@ -22,9 +22,11 @@ import java.time.LocalDateTime;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import javax.persistence.LockModeType;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleExecution;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleExecution.BulkRescheduleExecutionStatus;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -203,6 +205,10 @@ public interface BulkRescheduleExecutionRepository
      */
     @Override
     Optional<BulkRescheduleExecution> findById(Long executionId);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT e FROM BulkRescheduleExecution e WHERE e.id = :executionId")
+    Optional<BulkRescheduleExecution> findByIdForUpdate(@Param("executionId") Long executionId);
 
     /**
      * Find approved/executing/completed executions.

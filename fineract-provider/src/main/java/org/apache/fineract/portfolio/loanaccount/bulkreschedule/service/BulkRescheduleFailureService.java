@@ -18,11 +18,13 @@
  */
 package org.apache.fineract.portfolio.loanaccount.bulkreschedule.service;
 
+import javax.persistence.EntityManager;
+import javax.persistence.LockModeType;
+import javax.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleResult;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleResult.BulkRescheduleResultStatus;
-import org.apache.fineract.portfolio.loanaccount.bulkreschedule.repository.BulkRescheduleExecutionRepository;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.repository.BulkRescheduleResultRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
@@ -34,24 +36,24 @@ import org.springframework.transaction.annotation.Transactional;
 @RequiredArgsConstructor
 public class BulkRescheduleFailureService {
 
-    private final BulkRescheduleExecutionRepository executionRepository;
+    @PersistenceContext
+    private EntityManager entityManager;
     private final BulkRescheduleResultRepository resultRepository;
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void markFailed(final Long resultId, final Long executionId, final Long loanId, final Exception failure) {
-        final BulkRescheduleResult result = resultRepository.findById(resultId).orElse(null);
+        final BulkRescheduleResult result = entityManager.find(BulkRescheduleResult.class, resultId, LockModeType.PESSIMISTIC_WRITE);
         if (result == null || !executionId.equals(result.getExecution().getId()) || !loanId.equals(result.getLoanId())) {
             log.error("Could not persist failure for execution {} loan {}", executionId, loanId, failure);
             return;
         }
+        if (result.getStatus() != BulkRescheduleResultStatus.PREVIEW_MATCHED) {
+            return;
+        }
+        result.setRetryableFailure(BulkRescheduleLockRetry.isRetryable(failure));
         result.setStatus(BulkRescheduleResultStatus.FAILED);
         result.setErrorMessage(BulkRescheduleExceptionMessages.describe(failure));
         resultRepository.save(result);
-        executionRepository.findById(executionId).ifPresent(execution -> {
-            final int failures = execution.getTotalExecutionFailed() == null ? 0 : execution.getTotalExecutionFailed();
-            execution.setTotalExecutionFailed(failures + 1);
-            executionRepository.save(execution);
-        });
     }
 
 }
