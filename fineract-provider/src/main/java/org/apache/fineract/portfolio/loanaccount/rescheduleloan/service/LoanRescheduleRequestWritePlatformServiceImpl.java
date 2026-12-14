@@ -598,6 +598,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
 
             final Collection<LoanRepaymentScheduleHistory> loanRepaymentScheduleHistoryList = this.loanScheduleHistoryWritePlatformService
                     .createLoanScheduleArchive(loan.getRepaymentScheduleInstallments(), loan, loanRescheduleRequest);
+            loanRepaymentScheduleHistoryList.forEach(history -> history.supersededOn(approvedOnDate));
 
             final RescheduleCalculation calculation = calculateReschedule(loanRescheduleRequest, jsonCommand, changes, preserveApprovedDueDates);
             final ChangedTransactionDetail changedTransactionDetail = calculation.changedTransactions();
@@ -972,6 +973,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
                 mapping.getLoanTermVariations().markAsInactive();
             }
         }
+        this.loanScheduleHistoryWritePlatformService.archiveSupersededSchedule(loan, DateUtils.getBusinessLocalDate());
         final List<LoanRepaymentScheduleHistory> archive = this.loanRepaymentScheduleHistoryRepository
                 .findByRescheduleRequestId(rescheduleRequestId);
         if (archive.isEmpty()) {

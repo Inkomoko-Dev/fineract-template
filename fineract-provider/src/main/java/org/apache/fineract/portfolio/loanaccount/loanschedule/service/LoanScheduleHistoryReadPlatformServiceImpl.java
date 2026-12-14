@@ -36,6 +36,7 @@ import org.apache.fineract.portfolio.loanaccount.data.RepaymentScheduleRelatedLo
 import org.apache.fineract.portfolio.loanaccount.exception.LoanNotFoundException;
 import org.apache.fineract.portfolio.loanaccount.loanschedule.data.LoanScheduleData;
 import org.apache.fineract.portfolio.loanaccount.loanschedule.data.LoanSchedulePeriodData;
+import org.apache.fineract.portfolio.loanaccount.loanschedule.domain.LoanRepaymentScheduleHistory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.EmptyResultDataAccessException;
@@ -65,13 +66,21 @@ public class LoanScheduleHistoryReadPlatformServiceImpl implements LoanScheduleH
         return ObjectUtils.defaultIfNull(max, 0);
     }
 
+    @SuppressWarnings("deprecation")
+    private Integer fetchOriginalScheduleVersionNumber(final Long loanId) {
+        final String sql = "select MAX(lrs.version) from m_loan_repayment_schedule_history lrs where lrs.loan_id = ? and "
+                + LoanRepaymentScheduleHistory.originalScheduleArchiveFilter("lrs");
+        Integer max = this.jdbcTemplate.queryForObject(sql, new Object[] { loanId }, Integer.class);
+        return ObjectUtils.defaultIfNull(max, 0);
+    }
+
     @Override
     public LoanScheduleData retrieveRepaymentArchiveSchedule(final Long loanId,
             final RepaymentScheduleRelatedLoanData repaymentScheduleRelatedLoanData, Collection<DisbursementData> disbursementData) {
 
         try {
             this.context.authenticatedUser();
-            Integer versionNumber = fetchCurrentVersionNumber(loanId);
+            Integer versionNumber = fetchOriginalScheduleVersionNumber(loanId);
             if (versionNumber == 0) {
                 return null;
             }
@@ -221,7 +230,8 @@ public class LoanScheduleHistoryReadPlatformServiceImpl implements LoanScheduleH
 
     @Override
     public Integer totalInstallmentsFromOriginalSchedule(Long loanId) {
-        final String sql = "select coalesce(count(1),0) from m_loan_repayment_schedule_history mlrsh where mlrsh.loan_id = ?";
+        final String sql = "select coalesce(count(1),0) from m_loan_repayment_schedule_history mlrsh where mlrsh.loan_id = ? and "
+                + LoanRepaymentScheduleHistory.originalScheduleArchiveFilter("mlrsh");
 
         return this.jdbcTemplate.queryForObject(sql, new Object[] { loanId }, Integer.class);
     }
