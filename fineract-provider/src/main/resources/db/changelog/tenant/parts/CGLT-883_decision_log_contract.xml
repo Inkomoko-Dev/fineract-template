@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+
+    Licensed to the Apache Software Foundation (ASF) under one
+    or more contributor license agreements. See the NOTICE file
+    distributed with this work for additional information
+    regarding copyright ownership. The ASF licenses this file
+    to you under the Apache License, Version 2.0 (the
+    "License"); you may not use this file except in compliance
+    with the License. You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing,
+    software distributed under the License is distributed on an
+    "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+    KIND, either express or implied. See the License for the
+    specific language governing permissions and limitations
+    under the License.
+
+-->
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.1.xsd">
+
+    <!-- CGLT-883 / CGLT-884: Persist the full 16-parameter scoring engine response contract on the decision log
+         and loan credit decision tables, plus workflow handoff state and duplicate-conflict tracking. -->
+
+    <changeSet id="CGLT-883-decision-log-contract-columns" author="omoi">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <columnExists tableName="m_credit_decision_log" columnName="decision_id"/>
+            </not>
+        </preConditions>
+        <addColumn tableName="m_credit_decision_log">
+            <column name="decision_id" type="VARCHAR(100)"/>
+            <column name="decision_scenario" type="VARCHAR(60)"/>
+            <column name="tranche_number" type="INT"/>
+            <column name="recommended_action" type="VARCHAR(120)"/>
+            <column name="failed_rules_json" type="LONGTEXT"/>
+            <column name="passed_rules_json" type="LONGTEXT"/>
+            <column name="not_applicable_rules_json" type="LONGTEXT"/>
+            <column name="deferred_rules_json" type="LONGTEXT"/>
+            <column name="failure_reasons_json" type="LONGTEXT"/>
+            <column name="missing_fields_json" type="LONGTEXT"/>
+            <column name="policy_version" type="VARCHAR(100)"/>
+            <column name="decision_timestamp" type="VARCHAR(64)"/>
+            <column name="assessment_status" type="VARCHAR(20)"/>
+            <column name="workflow_state" type="VARCHAR(40)"/>
+            <column name="duplicate_conflict" type="BOOLEAN" defaultValueBoolean="false">
+                <constraints nullable="false"/>
+            </column>
+        </addColumn>
+    </changeSet>
+
+    <changeSet id="CGLT-883-decision-log-contract-indexes" author="omoi">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <indexExists tableName="m_credit_decision_log" indexName="idx_cd_log_decision_id"/>
+            </not>
+        </preConditions>
+        <createIndex tableName="m_credit_decision_log" indexName="idx_cd_log_decision_id">
+            <column name="decision_id"/>
+        </createIndex>
+        <createIndex tableName="m_credit_decision_log" indexName="idx_cd_log_loan_id">
+            <column name="loan_id"/>
+            <column name="created_on"/>
+        </createIndex>
+        <createIndex tableName="m_credit_decision_log" indexName="idx_cd_log_assessment_status">
+            <column name="assessment_status"/>
+        </createIndex>
+    </changeSet>
+
+    <!-- Review of CGLT-883 (Niceta): the date filters follow the engine's decision date, not the day CBS received the reply. -->
+    <changeSet id="CGLT-883-decision-log-decision-date" author="omoi">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <columnExists tableName="m_credit_decision_log" columnName="decision_date"/>
+            </not>
+        </preConditions>
+        <addColumn tableName="m_credit_decision_log">
+            <column name="decision_date" type="DATE"/>
+        </addColumn>
+        <createIndex tableName="m_credit_decision_log" indexName="idx_cd_log_decision_date">
+            <column name="decision_date"/>
+        </createIndex>
+    </changeSet>
+
+    <!-- Raw request and reply bodies carry borrower data. Only the super user can read them by default; grant the
+         permission deliberately to anyone else who needs them. -->
+    <changeSet id="CGLT-883-decision-log-payload-permission" author="omoi">
+        <sql>
+            INSERT INTO m_permission (`grouping`, code, entity_name, action_name, can_maker_checker)
+            VALUES ('portfolio', 'READ_CREDITDECISIONPAYLOAD', 'CREDITDECISIONPAYLOAD', 'READ', 0)
+            ON DUPLICATE KEY UPDATE entity_name = VALUES(entity_name);
+            INSERT INTO m_role_permission (role_id, permission_id)
+            SELECT r.id, p.id
+            FROM m_role r
+            JOIN m_permission p ON p.code = 'READ_CREDITDECISIONPAYLOAD'
+            WHERE r.name = 'Super user'
+              AND NOT EXISTS (
+                  SELECT 1 FROM m_role_permission rp
+                  WHERE rp.role_id = r.id AND rp.permission_id = p.id
+              );
+        </sql>
+    </changeSet>
+
+    <changeSet id="CGLT-884-loan-decision-contract-columns" author="omoi">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <columnExists tableName="m_loan_credit_decision" columnName="decision_id"/>
+            </not>
+        </preConditions>
+        <addColumn tableName="m_loan_credit_decision">
+            <column name="decision_id" type="VARCHAR(100)"/>
+            <column name="decision_scenario" type="VARCHAR(60)"/>
+            <column name="tranche_number" type="INT"/>
+            <column name="recommended_action" type="VARCHAR(120)"/>
+            <column name="failed_rules_json" type="LONGTEXT"/>
+            <column name="passed_rules_json" type="LONGTEXT"/>
+            <column name="not_applicable_rules_json" type="LONGTEXT"/>
+            <column name="deferred_rules_json" type="LONGTEXT"/>
+            <column name="failure_reasons_json" type="LONGTEXT"/>
+            <column name="missing_fields_json" type="LONGTEXT"/>
+            <column name="policy_version" type="VARCHAR(100)"/>
+            <column name="decision_timestamp" type="VARCHAR(64)"/>
+            <column name="assessment_status" type="VARCHAR(20)"/>
+            <column name="workflow_state" type="VARCHAR(40)"/>
+        </addColumn>
+    </changeSet>
+
+</databaseChangeLog>

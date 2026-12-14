@@ -26,11 +26,13 @@ import java.time.format.DateTimeParseException;
 import java.util.List;
 import javax.ws.rs.Consumes;
 import javax.ws.rs.GET;
+import javax.ws.rs.POST;
 import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
 import javax.ws.rs.Produces;
 import javax.ws.rs.QueryParam;
 import javax.ws.rs.core.MediaType;
+import javax.ws.rs.core.Response;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.fineract.infrastructure.core.data.ApiParameterError;
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
@@ -42,6 +44,7 @@ import org.apache.fineract.portfolio.loanaccount.data.ThirdPartyDisbursementLoan
 import org.apache.fineract.portfolio.loanaccount.data.ThirdPartyDisbursementLoanData;
 import org.apache.fineract.portfolio.loanaccount.data.ThirdPartyDisbursementRepaymentData;
 import org.apache.fineract.portfolio.loanaccount.service.ThirdPartyDisbursementLoanReadPlatformService;
+import org.apache.fineract.portfolio.loanaccount.service.ThirdPartyDisbursementRepaymentEventService;
 import org.apache.fineract.portfolio.loanproduct.domain.ThirdPartyDisbursementProvider;
 import org.apache.fineract.portfolio.loanproduct.service.DisbursementPartnerAccessService;
 import org.apache.fineract.useradministration.domain.AppUser;
@@ -56,16 +59,19 @@ public class ThirdPartyDisbursementLoansApiResource {
     private final PlatformSecurityContext context;
     private final ThirdPartyDisbursementLoanReadPlatformService readPlatformService;
     private final DisbursementPartnerAccessService disbursementPartnerAccessService;
+    private final ThirdPartyDisbursementRepaymentEventService repaymentEventService;
     private final DefaultToApiJsonSerializer<ThirdPartyDisbursementLoanData> toApiJsonSerializer;
 
     @Autowired
     public ThirdPartyDisbursementLoansApiResource(final PlatformSecurityContext context,
             final ThirdPartyDisbursementLoanReadPlatformService readPlatformService,
             final DisbursementPartnerAccessService disbursementPartnerAccessService,
+            final ThirdPartyDisbursementRepaymentEventService repaymentEventService,
             final DefaultToApiJsonSerializer<ThirdPartyDisbursementLoanData> toApiJsonSerializer) {
         this.context = context;
         this.readPlatformService = readPlatformService;
         this.disbursementPartnerAccessService = disbursementPartnerAccessService;
+        this.repaymentEventService = repaymentEventService;
         this.toApiJsonSerializer = toApiJsonSerializer;
     }
 
@@ -129,7 +135,8 @@ public class ThirdPartyDisbursementLoansApiResource {
     @Consumes({ MediaType.APPLICATION_JSON })
     @Produces({ MediaType.APPLICATION_JSON })
     @Operation(summary = "List third-party loan repayments",
-            description = "Returns ordinary repayment transactions for a loan owned by the authenticated partner.")
+            description = "Returns repayments for a loan owned by the authenticated partner. For Kifiya it also returns future interest "
+                    + "cancellations, with the cancelled amount in interestCancelled and zero cash amount.")
     public String retrieveRepayments(@PathParam("loanId") final Long loanId, @QueryParam("fromDate") final String fromDate,
             @QueryParam("toDate") final String toDate, @QueryParam("includeReversed") final Boolean includeReversed,
             @QueryParam(ThirdPartyDisbursementLoanApiConstants.OFFSET) final Integer offset,
@@ -139,6 +146,19 @@ public class ThirdPartyDisbursementLoansApiResource {
         final Page<ThirdPartyDisbursementRepaymentData> transactions = this.readPlatformService.retrieveRepayments(requireBoundProvider(user),
                 loanId, parseDate("fromDate", fromDate), parseDate("toDate", toDate), Boolean.TRUE.equals(includeReversed), offset, limit);
         return this.toApiJsonSerializer.serialize(transactions);
+    }
+
+    @POST
+    @Path("/{loanId}/transactions/{transactionId}/queue-interest-cancellation")
+    @Operation(summary = "Queue a Kifiya future interest cancellation for webhook delivery",
+            description = "Queues one existing active cancellation for the authenticated partner's loan. Pending and delivered events "
+                    + "are left as-is. A failed delivery can be retried with the same event ID.")
+    public Response queueInterestCancellation(@PathParam("loanId") final Long loanId,
+            @PathParam("transactionId") final Long transactionId) {
+        final AppUser user = this.context.authenticatedUser();
+        user.validateHasPermissionTo(ThirdPartyDisbursementLoanApiConstants.PERMISSION_CODE);
+        this.repaymentEventService.queueExistingInterestCancellation(requireBoundProvider(user), loanId, transactionId);
+        return Response.accepted().build();
     }
 
     private static LocalDate parseDate(final String parameterName, final String value) {

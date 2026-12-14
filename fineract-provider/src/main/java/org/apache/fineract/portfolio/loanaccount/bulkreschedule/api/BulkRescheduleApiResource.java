@@ -56,6 +56,7 @@ import org.apache.fineract.organisation.office.domain.Office;
 import org.apache.fineract.organisation.office.domain.OfficeRepository;
 import org.apache.fineract.organisation.office.exception.OfficeNotFoundException;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.BulkRescheduleExecutionDto;
+import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.BulkRescheduleFilterDto;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.BulkRescheduleResponseDto;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.TemplateDataDto;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleExecution;
@@ -230,6 +231,8 @@ public class BulkRescheduleApiResource {
                 BulkRescheduleResultStatus.SUCCEEDED));
         response.addProperty("totalExcluded", resultRepository.countByExecutionIdAndStatus(executionId,
                 BulkRescheduleResultStatus.EXCLUDED));
+        response.addProperty("totalSkipped", resultRepository.countByExecutionIdAndStatus(executionId,
+                BulkRescheduleResultStatus.SKIPPED));
         response.addProperty("totalFailed", resultRepository.countByExecutionIdAndStatus(executionId,
                 BulkRescheduleResultStatus.FAILED));
         response.add("pageItems", gson.toJsonTree(resultPage.getContent().stream().map(BulkRescheduleLoanPreviewDto::fromResult).toList()));
@@ -275,8 +278,10 @@ public class BulkRescheduleApiResource {
     @Operation(summary = "Get bulk reschedule workflow audit history")
     public String getAuditHistory(@PathParam("executionId") final Long executionId) {
         final var user = platformSecurityContext.authenticatedUser();
-        user.validateHasPermissionTo("READ_AUDIT");
         final BulkRescheduleExecution execution = findAccessibleExecution(executionId, user);
+        if (user.hasNotPermissionForAnyOf("ALL_FUNCTIONS_READ", "READ_AUDIT")) {
+            validateCanViewExecution(user, execution);
+        }
         final var items = auditRepository.findByExecutionIdOrdered(execution.getId()).stream().map(audit -> {
             final Map<String, Object> item = new LinkedHashMap<>();
             item.put("id", audit.getId());
@@ -302,8 +307,8 @@ public class BulkRescheduleApiResource {
 
     private void validateCanViewExecution(final org.apache.fineract.useradministration.domain.AppUser user,
             final BulkRescheduleExecution execution) {
-        if (!execution.getUser().getId().equals(user.getId()) && !hasPermission(user, "READ_RESCHEDULELOAN")
-                && !hasPermission(user, "CREATE_RESCHEDULELOAN") && !hasPermission(user, "APPROVE_RESCHEDULELOAN")) {
+        if (!execution.getUser().getId().equals(user.getId()) && user.hasNotPermissionForAnyOf("ALL_FUNCTIONS_READ",
+                "READ_RESCHEDULELOAN", "CREATE_RESCHEDULELOAN", "APPROVE_RESCHEDULELOAN")) {
             throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.execution.read.denied",
                     "User does not have permission to view this bulk reschedule execution");
         }
@@ -500,15 +505,20 @@ public class BulkRescheduleApiResource {
         final BulkRescheduleExecution execution = findAccessibleExecution(executionId, user);
         validateCanViewExecution(user, execution);
         final String officeName = officeRepository.findById(execution.getOfficeId()).map(Office::getName).orElse(null);
-        final BulkRescheduleExecutionDto response = BulkRescheduleExecutionDto.toExecutionDto(execution, officeName);
-        applyLiveResultCounts(response, executionId);
+        final BulkRescheduleExecutionDto response = BulkRescheduleExecutionDto.toExecutionDto(execution, officeName, false);
+        final BulkRescheduleFilterDto filters = gson.fromJson(execution.getFiltersJson(), BulkRescheduleFilterDto.class);
+        if (filters != null) {
+            response.setReviewedDueDateOverrideLoanIds(filters.getReviewedDueDateOverrideLoanIds());
+        }
+        applyLiveResultCounts(response, execution);
 
         final ApiRequestJsonSerializationSettings settings = apiRequestParameterHelper
                 .process(uriInfo.getQueryParameters());
         return apiJsonSerializer.serialize(settings, response);
     }
 
-    private void applyLiveResultCounts(final BulkRescheduleExecutionDto response, final Long executionId) {
+    private void applyLiveResultCounts(final BulkRescheduleExecutionDto response, final BulkRescheduleExecution execution) {
+        final Long executionId = execution.getId();
         final int succeeded = (int) resultRepository.countByExecutionIdAndStatus(executionId,
                 BulkRescheduleResultStatus.SUCCEEDED);
         final int failed = (int) resultRepository.countByExecutionIdAndStatus(executionId,
@@ -552,11 +562,9 @@ public class BulkRescheduleApiResource {
         response.setTotalFailed(failed);
         response.setTotalProcessed(succeeded + failed + skipped);
         response.setTotalRemaining(remaining);
-        if ("PARTIAL_SUCCESS".equals(response.getStatus()) || "COMPLETED".equals(response.getStatus())) {
-            response.setRollbackAvailable(remaining == 0);
-        }
+        response.setRollbackAvailable(BulkRescheduleExecutionService.isRollbackEligible(execution.getStatus(), succeeded, remaining));
         if (Boolean.TRUE.equals(response.getRecoveryAvailable())) {
-            response.setRecoveryAvailable(remaining > 0);
+            response.setRecoveryAvailable(resultRepository.countRecoverableExecutionRows(executionId) > 0);
         }
     }
 
@@ -597,8 +605,8 @@ public class BulkRescheduleApiResource {
                 status, officeId, limit, offset);
 
         final var user = platformSecurityContext.authenticatedUser();
-        if (!hasPermission(user, "READ_RESCHEDULELOAN") && !hasPermission(user, "CREATE_RESCHEDULELOAN")
-                && !hasPermission(user, "APPROVE_RESCHEDULELOAN")) {
+        if (user.hasNotPermissionForAnyOf("ALL_FUNCTIONS_READ", "READ_RESCHEDULELOAN", "CREATE_RESCHEDULELOAN",
+                "APPROVE_RESCHEDULELOAN")) {
             user.validateHasPermissionTo("READ_RESCHEDULELOAN");
         }
 
@@ -704,7 +712,8 @@ public class BulkRescheduleApiResource {
                             .map(execution ->
                                     BulkRescheduleExecutionDto.toExecutionDto(
                                             execution,
-                                            officeNames.get(execution.getOfficeId())))
+                                            officeNames.get(execution.getOfficeId()),
+                                            bulkRescheduleExecutionService.isRollbackAvailable(execution)))
                             .collect(Collectors.toList());
 
             response.add(

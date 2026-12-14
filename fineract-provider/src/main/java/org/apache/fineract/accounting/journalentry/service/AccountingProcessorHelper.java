@@ -897,9 +897,9 @@ public class AccountingProcessorHelper {
             loanTransaction = this.loanTransactionRepository.findById(id).orElseThrow();
             modifiedTransactionId = LOAN_TRANSACTION_IDENTIFIER + transactionId;
         }
-        final LocalDate journalEntryDate = isCorrection && correctionDate != null ? correctionDate : transactionDate;
+        // entry_date follows the loan transaction date. A closed-period correction keeps its own correction_date.
         final JournalEntry journalEntry = JournalEntry.createNew(office, paymentDetail, account, currencyCode, modifiedTransactionId,
-                manualEntry, journalEntryDate, JournalEntryType.CREDIT, amount, null, PortfolioProductType.LOAN.getValue(), loanId, null,
+                manualEntry, transactionDate, JournalEntryType.CREDIT, amount, null, PortfolioProductType.LOAN.getValue(), loanId, null,
                 loanTransaction, savingsAccountTransaction, clientTransaction, shareTransactionId);
         if (isCorrection) {
             journalEntry.setCorrection(true);
@@ -952,9 +952,9 @@ public class AccountingProcessorHelper {
             loanTransaction = this.loanTransactionRepository.findById(id).orElseThrow();
             modifiedTransactionId = LOAN_TRANSACTION_IDENTIFIER + transactionId;
         }
-        final LocalDate journalEntryDate = isCorrection && correctionDate != null ? correctionDate : transactionDate;
+        // entry_date follows the loan transaction date. A closed-period correction keeps its own correction_date.
         final JournalEntry journalEntry = JournalEntry.createNew(office, paymentDetail, account, currencyCode, modifiedTransactionId,
-                manualEntry, journalEntryDate, JournalEntryType.DEBIT, amount, null, PortfolioProductType.LOAN.getValue(), loanId, null,
+                manualEntry, transactionDate, JournalEntryType.DEBIT, amount, null, PortfolioProductType.LOAN.getValue(), loanId, null,
                 loanTransaction, savingsAccountTransaction, clientTransaction, shareTransactionId);
         if (isCorrection) {
             journalEntry.setCorrection(true);

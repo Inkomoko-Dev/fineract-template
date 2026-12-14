@@ -19,37 +19,28 @@
 package org.apache.fineract.infrastructure.creditbureau.service;
 
 import java.io.IOException;
-import java.net.ConnectException;
-import java.net.NoRouteToHostException;
-import java.net.UnknownHostException;
-import java.sql.PreparedStatement;
-import java.sql.Statement;
+import java.sql.SQLException;
 import java.sql.Timestamp;
-import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.Response;
-import okhttp3.ResponseBody;
+import java.util.function.Supplier;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.creditbureau.data.CrbRequestType;
-import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
-import org.apache.fineract.useradministration.domain.AppUser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.env.Environment;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.TransientDataAccessException;
+import org.springframework.dao.support.DataAccessUtils;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.support.GeneratedKeyHolder;
-import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Component
@@ -58,36 +49,35 @@ public class CrbDuplicateRequestGuard {
     private static final Logger LOG = LoggerFactory.getLogger(CrbDuplicateRequestGuard.class);
 
     public static final String WINDOW_SECONDS_PROPERTY = "fineract.integrations.crb.duplicateRequestWindowSeconds";
-    public static final String OUTCOME_IN_FLIGHT = "IN_FLIGHT";
-    public static final String OUTCOME_SUCCEEDED = "SUCCEEDED";
-    public static final String OUTCOME_NO_REPORT = "NO_REPORT";
-    public static final String OUTCOME_REJECTED = "REJECTED";
-    public static final String OUTCOME_NOT_SENT = "NOT_SENT";
-    public static final String OUTCOME_NO_ANSWER = "NO_ANSWER";
-    public static final String OUTCOME_ANSWER_NOT_SAVED = "ANSWER_NOT_SAVED";
     private static final long DEFAULT_WINDOW_SECONDS = 60L;
-    static final long UNANSWERED_HOLD_SECONDS = 300L;
-    private static final int DETAIL_LENGTH = 1000;
+    private static final int MARIADB_RECORD_CHANGED = 1020;
+    private static final int MAX_SNAPSHOT_RETRIES = 3;
 
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate newTransaction;
     private final Environment env;
-    private final PlatformSecurityContext context;
 
-    public CrbDuplicateRequestGuard(JdbcTemplate jdbcTemplate, PlatformTransactionManager transactionManager, Environment env,
-            PlatformSecurityContext context) {
+    public CrbDuplicateRequestGuard(JdbcTemplate jdbcTemplate, PlatformTransactionManager transactionManager, Environment env) {
         this.jdbcTemplate = jdbcTemplate;
         this.newTransaction = new TransactionTemplate(transactionManager);
         this.newTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.env = env;
-        this.context = context;
     }
 
     public Optional<Long> acquire(CrbRequestType type, Long loanId) {
         ensureGuardRow(type, loanId);
-        Map<String, Object> guard = jdbcTemplate.queryForMap(
-                "SELECT last_report_id, last_completed_on_utc FROM m_crb_request_guard WHERE request_type = ? AND loan_id = ? FOR UPDATE",
-                type.name(), loanId);
+        final Map<String, Object> guard;
+        try {
+            guard = jdbcTemplate.queryForMap(
+                    "SELECT last_report_id, last_completed_on_utc FROM m_crb_request_guard WHERE request_type = ? AND loan_id = ? FOR UPDATE",
+                    type.name(), loanId);
+        } catch (DataAccessException e) {
+            // MariaDB may reject a locking read when another transaction created or updated the guard after the command's snapshot.
+            if (e.getMostSpecificCause() instanceof SQLException sql && sql.getErrorCode() == MARIADB_RECORD_CHANGED) {
+                throw new StaleGuardSnapshotException(e);
+            }
+            throw e;
+        }
         Long lastReportId = guard.get("last_report_id") == null ? null : ((Number) guard.get("last_report_id")).longValue();
         LocalDateTime lastCompletedOn = toLocalDateTime(guard.get("last_completed_on_utc"));
         long windowSeconds = windowSeconds();
@@ -96,74 +86,37 @@ public class CrbDuplicateRequestGuard {
                     lastReportId, lastCompletedOn, windowSeconds);
             return Optional.of(lastReportId);
         }
-        holdIfLastAttemptWentUnanswered(type, loanId);
+        // While holding the guard lock, read committed attempts from a fresh transaction. The waiting command's snapshot
+        // may predate the previous attempt, and its completion callback may still be turning PENDING into a failure.
+        LocalDateTime previousUnsuccessfulAttempt = newTransaction.execute(status -> DataAccessUtils.singleResult(jdbcTemplate.query("""
+                SELECT CASE WHEN status <> 'SUCCEEDED' THEN COALESCE(finished_on_utc, deadline_on_utc) END
+                FROM m_crb_verification_attempt
+                WHERE request_type = ? AND loan_id = ?
+                ORDER BY started_on_utc DESC, id DESC LIMIT 1
+                """, (rs, row) -> toLocalDateTime(rs.getTimestamp(1)), type.name(), loanId)));
+        if (previousUnsuccessfulAttempt != null && !previousUnsuccessfulAttempt.plusSeconds(windowSeconds).isBefore(now())) {
+            LOG.info("CRB {} request for loan {} not sent: a recent attempt has no confirmed result", type, loanId);
+            throw new GeneralPlatformDomainRuleException("error.msg.crb.verification.retry.too.soon",
+                    "A recent CRB verification has no confirmed result. Wait before trying again.");
+        }
+        LOG.info("CRB {} request for loan {} sent to the bureau", type, loanId);
         return Optional.empty();
     }
 
-    public void complete(CrbRequestType type, Long loanId, Long reportId) {
-        jdbcTemplate.update(
-                "UPDATE m_crb_request_guard SET last_report_id = ?, last_completed_on_utc = ? WHERE request_type = ? AND loan_id = ?",
-                reportId, now(), type.name(), loanId);
-        LOG.info("CRB {} request for loan {} completed with report {}", type, loanId, reportId);
-    }
-
-    public CrbBureauAttempt newAttempt(CrbRequestType type, Long loanId, Long clientId) {
-        return new CrbBureauAttempt(type, loanId, clientId);
-    }
-
-    public String send(CrbBureauAttempt attempt, OkHttpClient httpClient, Request request) {
-        Long userId = currentUserId();
-        attempt.sent(newTransaction.execute(status -> insertAttempt(attempt, userId)));
-        LOG.info("CRB {} request for loan {} sent to the bureau (attempt {})", attempt.getType(), attempt.getLoanId(), attempt.getId());
-        try (Response response = httpClient.newCall(request).execute()) {
-            ResponseBody responseBody = response.body();
-            String body = responseBody == null ? "" : responseBody.string();
-            if (!response.isSuccessful()) {
-                finish(attempt, OUTCOME_REJECTED, response.code(), response.code() + " " + response.message() + " " + body);
-                String reason = body.isBlank() ? response.message() : body.replaceAll("\\s+", " ").trim();
-                throw new GeneralPlatformDomainRuleException("error.msg.crb.request.rejected", "The bureau refused the "
-                        + attempt.getType().getLabel() + " (HTTP " + response.code() + "): " + excerpt(reason, 300));
+    /**
+     * Retries a command when its guard read conflicts before any bureau request. Each invocation must open its own command transaction.
+     */
+    public static <T> T retryOnStaleSnapshot(Supplier<T> command) {
+        for (int retry = 0;; retry++) {
+            try {
+                return command.get();
+            } catch (StaleGuardSnapshotException e) {
+                if (retry == MAX_SNAPSHOT_RETRIES || TransactionSynchronizationManager.isActualTransactionActive()) {
+                    throw e;
+                }
+                LOG.debug("Retrying CRB verification with a fresh database snapshot after a guard conflict");
             }
-            attempt.answered();
-            newTransaction.executeWithoutResult(status -> jdbcTemplate
-                    .update("UPDATE m_crb_request_attempt SET http_status = ? WHERE id = ?", response.code(), attempt.getId()));
-            return body;
-        } catch (IOException e) {
-            if (e instanceof ConnectException || e instanceof UnknownHostException || e instanceof NoRouteToHostException) {
-                finish(attempt, OUTCOME_NOT_SENT, null, e.toString());
-                throw new GeneralPlatformDomainRuleException("error.msg.crb.request.bureau.unreachable",
-                        "Could not reach the bureau for the " + attempt.getType().getLabel() + " (" + reason(e)
-                                + "). Nothing was sent, so it is safe to try again.");
-            }
-            finish(attempt, OUTCOME_NO_ANSWER, null, e.toString());
-            throw new GeneralPlatformDomainRuleException("error.msg.crb.request.no.answer",
-                    "The " + attempt.getType().getLabel() + " was sent to the bureau but no answer came back (" + reason(e)
-                            + "). The bureau may already have charged for it, so it can be sent again in about "
-                            + minutes(UNANSWERED_HOLD_SECONDS) + ".");
         }
-    }
-
-    public void succeeded(CrbBureauAttempt attempt, Long reportId) {
-        complete(attempt.getType(), attempt.getLoanId(), reportId);
-        jdbcTemplate.update("UPDATE m_crb_request_attempt SET outcome = ?, report_id = ?, finished_on_utc = ? WHERE id = ?",
-                OUTCOME_SUCCEEDED, reportId, now(), attempt.getId());
-        attempt.finished();
-    }
-
-    public GeneralPlatformDomainRuleException noReport(CrbBureauAttempt attempt) {
-        finish(attempt, OUTCOME_NO_REPORT, null, "The bureau answered without a report");
-        return new GeneralPlatformDomainRuleException("error.msg.crb.request.no.report",
-                "The bureau answered the " + attempt.getType().getLabel() + " but returned no report for this client.");
-    }
-
-    public void failed(CrbBureauAttempt attempt, Throwable cause) {
-        if (attempt == null || !attempt.isSent() || attempt.isFinished()) {
-            return;
-        }
-        String outcome = attempt.isAnswered() ? OUTCOME_ANSWER_NOT_SAVED : OUTCOME_NO_ANSWER;
-        finish(attempt, outcome, null, cause == null ? null : cause.toString());
-        LOG.warn("CRB {} request for loan {} ended as {} (attempt {}): {}", attempt.getType(), attempt.getLoanId(), outcome,
-                attempt.getId(), cause);
     }
 
     public Map<String, Object> changes(Long reportId, boolean reused) {
@@ -173,72 +126,24 @@ public class CrbDuplicateRequestGuard {
         return changes;
     }
 
-    public static String reason(Throwable e) {
-        String message = e.getMessage();
-        return message == null || message.isBlank() ? e.getClass().getSimpleName() : message;
+    public static String failureMessage(CrbRequestType type, String attemptId, Throwable cause) {
+        String detail = cause instanceof IOException && cause.getMessage() != null && !cause.getMessage().isBlank()
+                ? " (" + cause.getMessage() + ")"
+                : "";
+        return "The " + type.getLabel() + " could not be completed" + detail + ". Reference: " + attemptId;
     }
 
-    private void holdIfLastAttemptWentUnanswered(CrbRequestType type, Long loanId) {
-        long holdSeconds = UNANSWERED_HOLD_SECONDS;
-        List<Map<String, Object>> rows = newTransaction.execute(status -> jdbcTemplate.queryForList(
-                "SELECT id, outcome, started_on_utc, finished_on_utc FROM m_crb_request_attempt WHERE request_type = ? AND loan_id = ?"
-                        + " ORDER BY id DESC LIMIT 1",
-                type.name(), loanId));
-        if (rows == null || rows.isEmpty()) {
-            return;
-        }
-        Map<String, Object> last = rows.get(0);
-        String outcome = (String) last.get("outcome");
-        if (!OUTCOME_NO_ANSWER.equals(outcome) && !OUTCOME_ANSWER_NOT_SAVED.equals(outcome) && !OUTCOME_IN_FLIGHT.equals(outcome)) {
-            return;
-        }
-        LocalDateTime finishedOn = toLocalDateTime(last.get("finished_on_utc"));
-        LocalDateTime since = finishedOn != null ? finishedOn : toLocalDateTime(last.get("started_on_utc"));
-        if (since == null || !since.plusSeconds(holdSeconds).isAfter(now())) {
-            return;
-        }
-        long remaining = Math.max(1, Duration.between(now(), since.plusSeconds(holdSeconds)).getSeconds());
-        LOG.info("CRB {} request for loan {} not sent: attempt {} ended as {} at {} UTC and may have been charged", type, loanId,
-                last.get("id"), outcome, since);
-        throw new GeneralPlatformDomainRuleException("error.msg.crb.request.held.previous.unanswered",
-                "The previous " + type.getLabel() + " for this loan reached the bureau but its answer was not received or not saved,"
-                        + " so the bureau may already have charged for it. It was not sent again. Please try again in about "
-                        + minutes(remaining) + ".");
-    }
-
-    private Long insertAttempt(CrbBureauAttempt attempt, Long userId) {
-        KeyHolder keyHolder = new GeneratedKeyHolder();
-        Timestamp startedOn = Timestamp.valueOf(now());
-        jdbcTemplate.update(connection -> {
-            PreparedStatement statement = connection.prepareStatement(
-                    "INSERT INTO m_crb_request_attempt (request_type, loan_id, client_id, requested_by, outcome, started_on_utc)"
-                            + " VALUES (?, ?, ?, ?, ?, ?)",
-                    Statement.RETURN_GENERATED_KEYS);
-            statement.setString(1, attempt.getType().name());
-            statement.setLong(2, attempt.getLoanId());
-            statement.setObject(3, attempt.getClientId());
-            statement.setObject(4, userId);
-            statement.setString(5, OUTCOME_IN_FLIGHT);
-            statement.setTimestamp(6, startedOn);
-            return statement;
-        }, keyHolder);
-        return keyHolder.getKey() == null ? null : keyHolder.getKey().longValue();
-    }
-
-    private void finish(CrbBureauAttempt attempt, String outcome, Integer httpStatus, String detail) {
-        newTransaction.executeWithoutResult(status -> jdbcTemplate.update(
-                "UPDATE m_crb_request_attempt SET outcome = ?, http_status = COALESCE(?, http_status), finished_on_utc = ?, detail = ?"
-                        + " WHERE id = ?",
-                outcome, httpStatus, now(), excerpt(detail, DETAIL_LENGTH), attempt.getId()));
-        attempt.finished();
+    public void complete(CrbRequestType type, Long loanId, Long reportId) {
+        jdbcTemplate.update("UPDATE m_crb_request_guard SET last_report_id = ?, last_completed_on_utc = ? WHERE request_type = ? AND loan_id = ?",
+                reportId, now(), type.name(), loanId);
+        LOG.info("CRB {} request for loan {} completed with report {}", type, loanId, reportId);
     }
 
     private void ensureGuardRow(CrbRequestType type, Long loanId) {
         try {
             newTransaction.executeWithoutResult(status -> {
                 Integer existing = jdbcTemplate.queryForObject(
-                        "SELECT COUNT(*) FROM m_crb_request_guard WHERE request_type = ? AND loan_id = ?", Integer.class, type.name(),
-                        loanId);
+                        "SELECT COUNT(*) FROM m_crb_request_guard WHERE request_type = ? AND loan_id = ?", Integer.class, type.name(), loanId);
                 if (existing == null || existing == 0) {
                     jdbcTemplate.update("INSERT INTO m_crb_request_guard (request_type, loan_id) VALUES (?, ?)", type.name(), loanId);
                 }
@@ -250,30 +155,6 @@ public class CrbDuplicateRequestGuard {
 
     private long windowSeconds() {
         return env.getProperty(WINDOW_SECONDS_PROPERTY, Long.class, DEFAULT_WINDOW_SECONDS);
-    }
-
-    private Long currentUserId() {
-        if (context == null) {
-            return null;
-        }
-        try {
-            AppUser user = context.getAuthenticatedUserIfPresent();
-            return user == null ? null : user.getId();
-        } catch (RuntimeException e) {
-            return null;
-        }
-    }
-
-    private static String minutes(long seconds) {
-        long minutes = Math.max(1, (seconds + 59) / 60);
-        return minutes == 1 ? "1 minute" : minutes + " minutes";
-    }
-
-    private static String excerpt(String text, int length) {
-        if (text == null) {
-            return null;
-        }
-        return text.length() <= length ? text : text.substring(0, length);
     }
 
     private static LocalDateTime now() {
@@ -288,5 +169,14 @@ public class CrbDuplicateRequestGuard {
             return (LocalDateTime) value;
         }
         return null;
+    }
+
+    public static final class StaleGuardSnapshotException extends TransientDataAccessException {
+
+        private static final long serialVersionUID = 1L;
+
+        private StaleGuardSnapshotException(DataAccessException cause) {
+            super("CRB request guard changed after the command transaction started", cause);
+        }
     }
 }

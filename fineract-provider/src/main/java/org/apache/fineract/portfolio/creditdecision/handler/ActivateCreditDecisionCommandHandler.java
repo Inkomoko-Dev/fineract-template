@@ -32,7 +32,8 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * Runs when a checker approves, in the Checker Inbox, the task that activates a policy version. Nothing is activated
  * before that. The checker is the signed-in user, and the version still cannot be approved by whoever prepared,
- * edited or submitted it.
+ * edited or submitted it. Maker in-app notification for inbox approve is handled by
+ * {@code MakerCheckerNotificationServiceImpl} (CGLT-846 R3-40).
  */
 @Service
 @RequiredArgsConstructor

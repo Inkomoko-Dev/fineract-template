@@ -60,6 +60,7 @@ import org.apache.fineract.accounting.provisioning.domain.ProvisioningEntry;
 import org.apache.fineract.accounting.rule.domain.AccountingRule;
 import org.apache.fineract.accounting.rule.domain.AccountingRuleRepository;
 import org.apache.fineract.accounting.rule.exception.AccountingRuleNotFoundException;
+import org.apache.fineract.infrastructure.Odoo.OdooService;
 import org.apache.fineract.infrastructure.core.api.JsonCommand;
 import org.apache.fineract.infrastructure.core.data.ApiParameterError;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
@@ -72,6 +73,8 @@ import org.apache.fineract.infrastructure.core.exception.PlatformDataIntegrityEx
 import org.apache.fineract.infrastructure.core.persistence.AfterCommitExecutor;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
+import org.apache.fineract.infrastructure.Odoo.OdooJournalDispatchClaim;
+import org.apache.fineract.infrastructure.hooks.domain.HookRepository;
 import org.apache.fineract.infrastructure.hooks.event.HookEvent;
 import org.apache.fineract.infrastructure.hooks.event.HookEventSource;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
@@ -79,8 +82,6 @@ import org.apache.fineract.organisation.office.domain.Office;
 import org.apache.fineract.organisation.office.domain.OfficeRepositoryWrapper;
 import org.apache.fineract.organisation.office.domain.OrganisationCurrencyRepositoryWrapper;
 import org.apache.fineract.portfolio.address.service.ClientAddressLocationValidator;
-import org.apache.fineract.portfolio.businessevent.domain.loan.transaction.LoanJournalEntryCreatedBusinessEvent;
-import org.apache.fineract.portfolio.businessevent.service.BusinessEventNotifierService;
 import org.apache.fineract.portfolio.client.domain.Client;
 import org.apache.fineract.portfolio.client.domain.ClientAddressRepositoryWrapper;
 import org.apache.fineract.portfolio.client.domain.ClientTransaction;
@@ -93,6 +94,7 @@ import org.apache.fineract.portfolio.loanaccount.service.EntityDisbursementDefau
 import org.apache.fineract.portfolio.paymentdetail.domain.PaymentDetail;
 import org.apache.fineract.portfolio.paymentdetail.service.PaymentDetailWritePlatformService;
 import org.apache.fineract.useradministration.domain.AppUser;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -139,13 +141,15 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
     private final ApplicationEventPublisher eventPublisher;
     private final AfterCommitExecutor afterCommitExecutor;
     private final ClientAddressRepositoryWrapper clientAddressRepositoryWrapper;
-    private final BusinessEventNotifierService businessEventNotifierService;
     private final LoanTransactionRepository loanTransactionRepository;
     private final EntityDisbursementDefaultsService entityDisbursementDefaultsService;
     private final ClientAddressLocationValidator clientAddressLocationValidator;
+    private final HookRepository hookRepository;
+    private final OdooJournalDispatchClaim odooJournalDispatchClaim;
+    private final ObjectProvider<OdooService> odooService;
 
-    // transaction types createJournalEntriesForLoan actually posts to Odoo, shared with the real-time notifier below
-    private static final List<Long> ODOO_POSTABLE_TRANSACTION_TYPES = Arrays.asList(1L, 2L, 4L, 5L, 6L, 8L, 9L, 10L, 19L, 26L, 27L, 31L, 33L);
+    private static final List<Long> ODOO_POSTABLE_TRANSACTION_TYPES = Arrays.asList(1L, 2L, 4L, 5L, 6L, 8L, 9L, 10L, 19L, 20L,
+            26L, 27L, 31L, 33L);
 
     @Value("${app.local-ip}")
     private String localIpAddress;
@@ -529,28 +533,12 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
             accountingProcessorForLoan.createJournalEntriesForLoan(loanDTO);
             // ensure to post only after the commit
             afterCommitExecutor.execute(() -> postHookForLoanJournalEntries(loanDTO));
-            // captures every transaction type this call journals, not just disbursement — independent of the webhook above
-            afterCommitExecutor.execute(() -> notifyOdooOfNewLoanTransactions(loanDTO));
-        }
-    }
-
-    // fires one event per postable transaction so OdooServiceImpl's real-time listener covers every transaction
-    // type that reaches this method, not only disbursement; own try/catch per transaction so one bad id can't
-    // block the rest, same resilience pattern as OdooServiceImpl's own afterCommit tasks
-    private void notifyOdooOfNewLoanTransactions(LoanDTO loanDTO) {
-        for (final LoanTransactionDTO loanTransactionDTO : loanDTO.getNewLoanTransactions()) {
-            if (!ODOO_POSTABLE_TRANSACTION_TYPES.contains(loanTransactionDTO.getTransactionType().id())) continue; // not a transaction to post
-            try {
-                businessEventNotifierService
-                        .notifyPostBusinessEvent(new LoanJournalEntryCreatedBusinessEvent(Long.valueOf(loanTransactionDTO.getTransactionId())));
-            } catch (Exception e) {
-                log.error("Failed to notify Odoo listeners for loan transaction " + loanTransactionDTO.getTransactionId(), e);
-            }
         }
     }
 
     public void postHookForLoanJournalEntries(LoanDTO loanDTO){
 
+        final boolean journalHookActive = !hookRepository.findAllHooksListeningToEvent("JOURNALENTRY", "CREATE").isEmpty();
         for (final LoanTransactionDTO loanTransactionDTO : loanDTO.getNewLoanTransactions()) {
             final LocalDate transactionDate = loanTransactionDTO.getTransactionDate();
             final String transactionId = loanTransactionDTO.getTransactionId();
@@ -564,6 +552,12 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
             // a waiver alongside a reversal and a replacement for every repayment it reallocates.
             if(!ODOO_POSTABLE_TRANSACTION_TYPES.contains(paymentTypeId.id()))
                 continue; // not a transaction to post
+
+            if (LoanTransactionType.CREDIT_BALANCE_REFUND.getValue().longValue() == paymentTypeId.id()) {
+                // Keep real-time refunds on the same journal delivery path as the scheduled retry.
+                this.odooService.getObject().postJournalEntryToOddoTask(Long.valueOf(transactionId));
+                continue;
+            }
 
             List<JournalEntry> journalEntries = glJournalEntryRepository.findJournalEntriesByLoanTransactionId("L" + transactionId);
 
@@ -635,6 +629,11 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
             JsonObject payload = convertJournalDataToJson(journalData, currentUser);
 
             payload.addProperty("localIp", localIpAddress);
+
+            if (journalHookActive && !odooJournalDispatchClaim.claim(Long.valueOf(transactionId))) {
+                log.info("Odoo idempotency match: loan transaction {} is already on its way to Odoo, webhook not sent", transactionId);
+                continue;
+            }
 
             postWebHook(payload,currentUser);
 

@@ -38,8 +38,30 @@ public final class CreditDecisionLoanData {
     public static final String VERIFIED = "VERIFIED";
 
     public static final String NOT_SENT = "NOT_SENT";
+    /**
+     * CGLT-877 TC-16: the scoring request was accepted by the engine (HTTP 2xx) and CBS is waiting for a usable decision.
+     * Distinct from {@link #DECIDED} (final scoring outcome applied) and {@link #FAILED}.
+     */
+    public static final String SENT = "SENT";
     public static final String DECIDED = "DECIDED";
     public static final String FAILED = "FAILED";
+
+    // Which assessment the Credit Decision tab is showing. Only ATTEMPT_CURRENT is a live assessment; the others say why a
+    // completed one (if any) is no longer the current one.
+    /** Not required, so there is no assessment. */
+    public static final String ATTEMPT_NONE = "NONE";
+    /** Required but not sent yet, or sent again after the verification was reopened. */
+    public static final String ATTEMPT_NOT_SENT = "NOT_SENT";
+    /** The last send was held because details are missing; no assessment exists yet. */
+    public static final String ATTEMPT_HELD = "HELD";
+    /** Dispatched to the engine; waiting for a final scoring decision. */
+    public static final String ATTEMPT_SENT = "SENT";
+    /** A completed assessment is in place and is the current one. */
+    public static final String ATTEMPT_CURRENT = "CURRENT";
+    /** A completed assessment exists, but the last send was held; the completed one is not replaced. */
+    public static final String ATTEMPT_HELD_AFTER_DECISION = "HELD_AFTER_DECISION";
+    /** The last send failed or was incomplete; the previous completed assessment, if any, is superseded. */
+    public static final String ATTEMPT_FAILED = "FAILED";
 
     /** Why the request cannot be sent right now. The screen words each one in the user's language. */
     public static final String BLOCKER_NOT_REQUIRED = "NOT_REQUIRED";
@@ -55,6 +77,7 @@ public final class CreditDecisionLoanData {
     public static final String EVENT_FAILED = "FAILED";
     public static final String EVENT_HELD = "HELD";
     public static final String EVENT_REJECTED = "REJECTED";
+    public static final String EVENT_ROUTED = "ROUTED";
     public static final String BLOCKER_PENDING_VERIFICATION = "PENDING_VERIFICATION";
     public static final String BLOCKER_PROFILE_OFF = "PROFILE_OFF";
     public static final String BLOCKER_NO_ACTIVE_VERSION = "NO_ACTIVE_VERSION";
@@ -65,6 +88,8 @@ public final class CreditDecisionLoanData {
     public static final String EXCEPTION_FAILED = "FAILED";
     public static final String EXCEPTION_HELD = "HELD";
     public static final String EXCEPTION_STUCK = "STUCK";
+    /** Dispatched to the engine; waiting for a scoring decision (CGLT-877 D-08). */
+    public static final String EXCEPTION_SENT = "SENT";
 
     /** The decision profile that covers a loan product, whatever state its versions are in. */
     @Getter
@@ -80,7 +105,7 @@ public final class CreditDecisionLoanData {
     }
 
     @Getter
-    @Builder
+    @Builder(toBuilder = true)
     public static class LoanDecisionData {
 
         private final Long loanId;
@@ -107,11 +132,16 @@ public final class CreditDecisionLoanData {
         private final String verifiedBy;
         private final String verifiedOn;
         private final String verificationNote;
-        /** NOT_SENT, DECIDED or FAILED */
+        /** NOT_SENT, SENT (waiting for decision), DECIDED or FAILED */
         private final String requestStatus;
         private final String requestedBy;
         private final String requestedOn;
         private final String decision;
+        /**
+         * What the engine itself recommended (AUTO_APPROVE, IC_REVIEW_REQUIRED or INELIGIBLE), read from the stored reply. The
+         * decision above is where CBS routed it, which can differ (full DD is held for IC). Null when the reply cannot be read.
+         */
+        private final String engineDecision;
         private final BigDecimal score;
         private final String reasonCodes;
         /** What the engine reported besides the decision: the risk tier, the largest exposure it allows, and the model that scored. */
@@ -138,12 +168,59 @@ public final class CreditDecisionLoanData {
         /** Approval is refused until the engine has replied. */
         private final boolean blocksApproval;
         /**
-         * Prepare and sign contract is refused: from Due Diligence only an AUTO_APPROVE goes straight to the contract. An application
-         * that needs IC review gets there through the IC levels, and an ineligible one cannot get there.
+         * Prepare and sign contract is refused until the application has progressed past Due Diligence through IC review
+         * (GO and REVIEW both require the last/first IC path). An ineligible application cannot get there.
          */
         private final boolean blocksContract;
-        /** IC review is refused: only an IC_REVIEW_REQUIRED outcome goes through the IC levels. */
+        /**
+         * IC review is refused unless the engine returned AUTO_APPROVE (last IC) or IC_REVIEW_REQUIRED (IC Level 1).
+         */
         private final boolean blocksIcReview;
+        /** CGLT-884: 16-parameter engine contract + assessment context for the loan-level Credit Decision tab. */
+        private final String decisionId;
+        private final String decisionScenario;
+        private final Integer trancheNumber;
+        private final String recommendedAction;
+        private final String failedRulesJson;
+        private final String passedRulesJson;
+        private final String notApplicableRulesJson;
+        private final String deferredRulesJson;
+        private final String failureReasonsJson;
+        private final String missingFieldsJson;
+        private final String policyVersion;
+        private final String decisionTimestamp;
+        private final String assessmentStatus;
+        private final String workflowState;
+        /** The currency, requested amount and previous loan amount the assessment was made on, kept when it was sent. */
+        private final String currencyCode;
+        private final BigDecimal requestedAmount;
+        private final BigDecimal previousLoanAmount;
+        /** Which assessment is showing: see {@link CreditDecisionLoanData#ATTEMPT_CURRENT} and the other ATTEMPT_ values. */
+        private final String attemptState;
+        /** The last completed assessment, when it is no longer the current one. Shown as superseded, never as current. */
+        private final PriorAssessmentData priorCompleted;
+    }
+
+    @Getter
+    @Builder
+    public static class PriorAssessmentData {
+
+        private final Long logId;
+        private final String decisionId;
+        private final String requestId;
+        private final String decision;
+        private final String recommendedAction;
+        private final String assessmentStatus;
+        private final String policyVersion;
+        private final String decisionTimestamp;
+        private final String createdOn;
+        /** The rule-level explanation of the earlier completed assessment, kept so it can be read as superseded. */
+        private final String failedRulesJson;
+        private final String passedRulesJson;
+        private final String notApplicableRulesJson;
+        private final String deferredRulesJson;
+        private final String failureReasonsJson;
+        private final String missingFieldsJson;
     }
 
     @Getter
@@ -198,5 +275,16 @@ public final class CreditDecisionLoanData {
         /** Set once the credit team was told. */
         private final String alertedOn;
         private final String requestId;
+        /** Stable reason tag such as ENGINE_TIMEOUT or MISSING_KYC. */
+        private final String reasonCode;
+        /**
+         * Every reason tag that applies, the primary one first; a held application missing several kinds of detail has
+         * several.
+         */
+        private final java.util.List<String> reasonCodes;
+        /** Pending maker-checker override id, when one exists. */
+        private final Long pendingOverrideId;
+        private final String pendingOverrideAction;
+        private final String pendingOverrideBy;
     }
 }

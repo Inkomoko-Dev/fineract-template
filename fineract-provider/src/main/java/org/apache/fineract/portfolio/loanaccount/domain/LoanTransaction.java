@@ -23,6 +23,8 @@ import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -496,13 +498,59 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
         if (!excess.isGreaterThanZero()) {
             return;
         }
-        if (isPenaltyPortion) {
-            this.penaltyChargesPortion = defaultToNullIfZero(getPenaltyChargesPortion(currency).minus(excess).getAmount());
-        } else {
-            this.feeChargesPortion = defaultToNullIfZero(getFeeChargesPortion(currency).minus(excess).getAmount());
+        final Money currentPortion = isPenaltyPortion ? getPenaltyChargesPortion(currency) : getFeeChargesPortion(currency);
+        // Never drive fee/penalty portions negative — move at most the current portion to overpayment.
+        final Money movable = excess.isGreaterThan(currentPortion) ? currentPortion : excess;
+        if (!movable.isGreaterThanZero()) {
+            return;
         }
-        this.overPaymentPortion = defaultToNullIfZero(getOverPaymentPortion(currency).plus(excess).getAmount());
+        if (isPenaltyPortion) {
+            this.penaltyChargesPortion = defaultToNullIfZero(getPenaltyChargesPortion(currency).minus(movable).getAmount());
+        } else {
+            this.feeChargesPortion = defaultToNullIfZero(getFeeChargesPortion(currency).minus(movable).getAmount());
+        }
+        this.overPaymentPortion = defaultToNullIfZero(getOverPaymentPortion(currency).plus(movable).getAmount());
     }
+
+    /**
+     * Restore {@link LoanChargePaidBy} rows for a transaction that was reversed during replay, using a pre-replay
+     * snapshot so reversal journals keep fee/penalty charge lines matching the posted portions.
+     *
+     * @return true when lines were restored
+     */
+    public boolean restoreChargePaymentLinesFromSnapshot(final Collection<LoanCharge> loanCharges,
+            final Collection<ChargePaymentLineSnapshot> snapshots) {
+        if (snapshots == null || snapshots.isEmpty()) {
+            return false;
+        }
+        final Map<Long, LoanCharge> chargesById = new HashMap<>();
+        if (loanCharges != null) {
+            for (final LoanCharge charge : loanCharges) {
+                if (charge != null && charge.getId() != null) {
+                    chargesById.put(charge.getId(), charge);
+                }
+            }
+        }
+        final Set<LoanChargePaidBy> restored = new HashSet<>();
+        for (final ChargePaymentLineSnapshot snapshot : snapshots) {
+            if (snapshot == null || snapshot.chargeId() == null || snapshot.amount() == null) {
+                continue;
+            }
+            final LoanCharge charge = chargesById.get(snapshot.chargeId());
+            if (charge == null) {
+                continue;
+            }
+            restored.add(new LoanChargePaidBy(this, charge, snapshot.amount(), snapshot.installmentNumber()));
+        }
+        if (restored.isEmpty()) {
+            return false;
+        }
+        updateLoanChargesPaid(restored);
+        return true;
+    }
+
+    /** Immutable pre-replay charge-payment line used to journal newly reversed transactions. */
+    public record ChargePaymentLineSnapshot(Long chargeId, BigDecimal amount, Integer installmentNumber, boolean penalty) {}
 
     /**
      * Rebuild {@link LoanChargePaidBy} rows so fee/penalty line sums match the posted portions. Portions are never
@@ -512,9 +560,9 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
      * @throws IllegalStateException when residual cannot be allocated to any eligible loan charge
      */
     public boolean rebuildMissingChargePaymentLines(final MonetaryCurrency currency, final Collection<LoanCharge> loanCharges) {
-        final Money feePortion = getFeeChargesPortion(currency);
-        final Money penaltyPortion = getPenaltyChargesPortion(currency);
-        if (!feePortion.isGreaterThanZero() && !penaltyPortion.isGreaterThanZero()) {
+        final BigDecimal feeTarget = this.feeChargesPortion == null ? BigDecimal.ZERO : this.feeChargesPortion.max(BigDecimal.ZERO);
+        final BigDecimal penaltyTarget = this.penaltyChargesPortion == null ? BigDecimal.ZERO : this.penaltyChargesPortion.max(BigDecimal.ZERO);
+        if (feeTarget.signum() == 0 && penaltyTarget.signum() == 0) {
             return false;
         }
 
@@ -535,9 +583,15 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
             }
         }
 
-        boolean changed = false;
-        final BigDecimal feeTarget = feePortion.getAmount() == null ? BigDecimal.ZERO : feePortion.getAmount();
-        final BigDecimal penaltyTarget = penaltyPortion.getAmount() == null ? BigDecimal.ZERO : penaltyPortion.getAmount();
+        final BigDecimal minorUnit = BigDecimal.ONE.movePointLeft(currency.getDigitsAfterDecimal());
+        boolean changed = alignFractionalChargeResidual(rebuilt, false, feeTarget.subtract(feeAllocated), minorUnit);
+        if (changed) {
+            feeAllocated = feeTarget;
+        }
+        if (alignFractionalChargeResidual(rebuilt, true, penaltyTarget.subtract(penaltyAllocated), minorUnit)) {
+            penaltyAllocated = penaltyTarget;
+            changed = true;
+        }
 
         if (feeAllocated.compareTo(feeTarget) > 0) {
             feeAllocated = trimChargePaymentLines(rebuilt, false, feeTarget);
@@ -568,6 +622,20 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
             updateLoanChargesPaid(rebuilt);
         }
         return changed;
+    }
+
+    private boolean alignFractionalChargeResidual(final Set<LoanChargePaidBy> lines, final boolean penalty,
+            final BigDecimal residual, final BigDecimal minorUnit) {
+        if (residual.signum() == 0 || residual.abs().compareTo(minorUnit) >= 0) {
+            return false;
+        }
+        final var line = lines.stream().filter(paidBy -> paidBy.getLoanCharge().isPenaltyCharge() == penalty)
+                .filter(paidBy -> paidBy.getAmount().add(residual).signum() > 0)
+                .max(Comparator.comparing(LoanChargePaidBy::getAmount)
+                        .thenComparing(paidBy -> paidBy.getLoanCharge().getId(), Comparator.nullsFirst(Comparator.naturalOrder()))
+                        .thenComparing(LoanChargePaidBy::getInstallmentNumber, Comparator.nullsFirst(Comparator.naturalOrder())));
+        line.ifPresent(paidBy -> paidBy.setAmount(paidBy.getAmount().add(residual)));
+        return line.isPresent();
     }
 
     private BigDecimal trimChargePaymentLines(final Set<LoanChargePaidBy> rebuilt, final boolean penalty, final BigDecimal target) {

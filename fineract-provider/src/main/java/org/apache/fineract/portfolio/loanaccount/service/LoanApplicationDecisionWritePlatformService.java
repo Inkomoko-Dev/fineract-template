@@ -29,6 +29,12 @@ public interface LoanApplicationDecisionWritePlatformService {
 
     CommandProcessingResult applyDueDiligence(Long loanId, JsonCommand command);
 
+    /**
+     * CGLT-876: after a LIVE GO/REVIEW scoring outcome, complete Due Diligence from loan defaults and route to the
+     * applicable IC level without a manual form submit.
+     */
+    CommandProcessingResult completeDueDiligenceFromCreditDecision(Long loanId);
+
     CommandProcessingResult rejectDueDiligence(Long loanId, JsonCommand command);
 
     CommandProcessingResult acceptLoanCollateralReview(Long loanId, JsonCommand command);

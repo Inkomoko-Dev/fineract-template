@@ -32,6 +32,7 @@ import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRu
 import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.apache.fineract.notification.service.NotificationWritePlatformService;
 import org.apache.fineract.useradministration.domain.AppUser;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -50,6 +51,10 @@ public class CreditDecisionMakerChecker {
     private final PortfolioCommandSourceWritePlatformService commandSourceService;
     private final CommandSourceRepository commandSourceRepository;
     private final FromJsonHelper fromJsonHelper;
+    private final NotificationWritePlatformService notifications;
+
+    /** The notification object type of a credit decision version decision (CGLT-886 / CGLT-846). */
+    public static final String OBJECT_TYPE = "CREDIT_DECISION";
 
     /** Files the task that activates the version, in the name of the signed-in user (the maker). Returns the task id. */
     @Transactional
@@ -67,18 +72,83 @@ public class CreditDecisionMakerChecker {
         return commandProcessingService.logCommand(task).commandId();
     }
 
-    /** The checker approves the task: the version becomes the live one. Needs the checker permission. */
+    /**
+     * The checker approves the task: the version becomes the live one. Users with ACTIVATE_CREDITDECISION_CHECKER
+     * (or superuser/checker superuser) go through the standard Checker Inbox service; users with APPROVE_CREDITDECISION
+     * approve via {@link CreditDecisionPolicyWorkflow} and have the matching inbox task marked as checked so both stay
+     * in sync without requiring superuser access.
+     */
     @Transactional
-    public void approve(final Long taskId) {
-        commandSourceService.approveEntry(taskId, null);
+    public boolean approve(final Long taskId) {
+        if (hasCheckerPermission()) {
+            commandSourceService.approveEntry(taskId, null);
+            return true;
+        }
+        final AppUser checker = context.authenticatedUser();
+        checker.validateHasPermissionTo("APPROVE_CREDITDECISION");
+        final CommandSource task = commandSourceRepository.findById(taskId).orElseThrow(
+                () -> new GeneralPlatformDomainRuleException("error.msg.creditdecision.task.missing",
+                        "This version has no approval task in the Checker Inbox. Withdraw it and submit it again."));
+        if (!task.isMarkedAsAwaitingApproval()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.task.closed",
+                    "The approval task of this version has already been decided in the Checker Inbox.");
+        }
+        task.markAsChecked(checker, ZonedDateTime.now(DateUtils.getDateTimeZoneOfTenant()));
+        commandSourceRepository.save(task);
+        return false;
     }
 
-    /** The checker turns the task down, with the reason. Needs the checker permission. */
+    /**
+     * The checker turns the task down, with the reason. Returns true when the platform rejectEntry path ran (and already
+     * wrote the maker's in-app notification — CGLT-846 R3-40); false when only the APPROVE_CREDITDECISION path marked
+     * the task, so the caller must notify.
+     */
     @Transactional
-    public void reject(final Long taskId, final String reason) {
-        final JsonObject note = new JsonObject();
-        note.addProperty("note", reason == null ? "" : reason.trim());
-        commandSourceService.rejectEntry(taskId, note.toString());
+    public boolean reject(final Long taskId, final String reason) {
+        if (hasCheckerPermission()) {
+            final JsonObject note = new JsonObject();
+            note.addProperty("note", reason == null ? "" : reason.trim());
+            commandSourceService.rejectEntry(taskId, note.toString());
+            return true;
+        }
+        final AppUser checker = context.authenticatedUser();
+        checker.validateHasPermissionTo("APPROVE_CREDITDECISION");
+        final CommandSource task = commandSourceRepository.findById(taskId).orElse(null);
+        if (task == null) {
+            return false;
+        }
+        if (!task.isMarkedAsAwaitingApproval()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.task.closed",
+                    "The approval task of this version has already been decided in the Checker Inbox.");
+        }
+        task.markAsRejected(checker, ZonedDateTime.now(DateUtils.getDateTimeZoneOfTenant()));
+        commandSourceRepository.save(task);
+        return false;
+    }
+
+    /**
+     * Tells the maker of the task that the checker decided it, so the maker does not have to find out from the profile page.
+     * Nobody is told about their own decision. Uses the task's recorded checker when present (inbox reject settled later
+     * on the maker's page load — CGLT-846 R3-40), otherwise the signed-in user.
+     */
+    @Transactional
+    public void tellMaker(final Long taskId, final Long profileId, final String action, final String message) {
+        final CommandSource task = commandSourceRepository.findById(taskId).orElse(null);
+        if (task == null || task.getMaker() == null) {
+            return;
+        }
+        final Long makerId = task.getMaker().getId();
+        final AppUser recordedChecker = task.getChecker();
+        final AppUser actor = recordedChecker != null ? recordedChecker : context.authenticatedUser();
+        if (makerId.equals(actor.getId())) {
+            return;
+        }
+        notifications.notify(makerId, OBJECT_TYPE, profileId, action, actor.getId(), message, true);
+    }
+
+    private boolean hasCheckerPermission() {
+        return context.authenticatedUser().hasAnyPermission("ALL_FUNCTIONS", "CHECKER_SUPER_USER",
+                "ACTIVATE_CREDITDECISION_CHECKER");
     }
 
     /** The maker takes the task back. */

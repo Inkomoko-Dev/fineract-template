@@ -21,8 +21,10 @@ package org.apache.fineract.portfolio.loanaccount.bulkreschedule.service;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import javax.persistence.criteria.CriteriaBuilder;
 import javax.persistence.criteria.CriteriaQuery;
+import javax.persistence.criteria.JoinType;
 import javax.persistence.criteria.Predicate;
 import javax.persistence.criteria.Root;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
@@ -51,9 +53,13 @@ public class LoanBulkRescheduleSpecification implements Specification<Loan> {
     public static Specification<Loan> byOfficeIds(final List<Long> officeIds) {
         return (root, query, builder) -> {
             if (officeIds == null || officeIds.isEmpty()) {
-                return builder.conjunction();
+                return builder.disjunction();
             }
-            return root.get("client").get("office").get("id").in(officeIds);
+            final var loanOffice = root.join("office", JoinType.LEFT);
+            final var clientOffice = root.join("client", JoinType.LEFT).join("office", JoinType.LEFT);
+            final var groupOffice = root.join("group", JoinType.LEFT).join("office", JoinType.LEFT);
+            return builder.<Long>coalesce().value(loanOffice.get("id")).value(clientOffice.get("id")).value(groupOffice.get("id"))
+                    .in(officeIds);
         };
     }
 
@@ -133,7 +139,7 @@ public class LoanBulkRescheduleSpecification implements Specification<Loan> {
         if (value == null || value.isBlank()) {
             return null;
         }
-        final String normalized = value.trim().toUpperCase().replace(' ', '_');
+        final String normalized = value.trim().toUpperCase(Locale.ROOT).replace(' ', '_');
         if ("FLAT".equals(normalized)) {
             return InterestMethod.FLAT;
         }
@@ -155,15 +161,24 @@ public class LoanBulkRescheduleSpecification implements Specification<Loan> {
      */
     public static Specification<Loan> createSpecification(final BulkRescheduleFilterDto filters,
             final List<Long> userAccessibleOffices) {
+        return createSpecification(filters, userAccessibleOffices, true);
+    }
 
-        if (filters == null) {
-            return Specification.where(null);
-        }
+    static Specification<Loan> createPreviewSpecification(final BulkRescheduleFilterDto filters, final List<Long> selectedOfficeIds) {
+        return createSpecification(filters, selectedOfficeIds, false);
+    }
+
+    private static Specification<Loan> createSpecification(final BulkRescheduleFilterDto filters, final List<Long> userAccessibleOffices,
+            final boolean filterByInterestMethod) {
 
         // Office filter is mandatory.
         if (userAccessibleOffices == null || userAccessibleOffices.isEmpty()) {
             throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.office.required",
                     "At least one accessible office is required for bulk reschedule");
+        }
+
+        if (filters == null) {
+            return byOfficeIds(userAccessibleOffices);
         }
 
         if (filters.getOfficeId() != null && !userAccessibleOffices.contains(filters.getOfficeId())) {
@@ -199,7 +214,7 @@ public class LoanBulkRescheduleSpecification implements Specification<Loan> {
         }
 
         final InterestMethod interestMethod = parseInterestMethod(filters.getInterestMethod());
-        if (interestMethod != null) {
+        if (filterByInterestMethod && interestMethod != null) {
             spec = spec.and(byInterestMethod(interestMethod));
         }
 

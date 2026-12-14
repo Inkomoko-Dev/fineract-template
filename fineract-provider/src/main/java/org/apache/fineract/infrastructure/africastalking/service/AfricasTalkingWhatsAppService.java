@@ -110,9 +110,9 @@ public class AfricasTalkingWhatsAppService {
 
     @Transactional
     public void processInboundMessage(final String payload) {
-        final Map<String, String> values = AfricasTalkingPayloadParser.toMap(payload);
+        final Map<String, String> values = AfricasTalkingPayloadParser.toWhatsAppInboundMap(payload);
         final String phoneNumber = AfricasTalkingPayloadParser.firstNonBlank(values, "from", "phoneNumber", "waId", "sender");
-        final String messageBody = AfricasTalkingPayloadParser.firstNonBlank(values, "message", "text", "body");
+        final String messageBody = values.get("message");
         final String externalId = AfricasTalkingPayloadParser.firstNonBlank(values, "messageId", "id");
         if (StringUtils.isAnyBlank(phoneNumber, messageBody)) {
             log.warn("Ignoring incomplete WhatsApp inbound payload");

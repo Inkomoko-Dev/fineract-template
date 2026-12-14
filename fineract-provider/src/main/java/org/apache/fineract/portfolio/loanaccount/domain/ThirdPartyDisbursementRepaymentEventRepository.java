@@ -20,6 +20,7 @@ package org.apache.fineract.portfolio.loanaccount.domain;
 
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Optional;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -29,6 +30,8 @@ import org.springframework.stereotype.Repository;
 public interface ThirdPartyDisbursementRepaymentEventRepository extends JpaRepository<ThirdPartyDisbursementRepaymentEvent, Long> {
 
     boolean existsByLoanTransactionIdAndAction(Long loanTransactionId, String action);
+
+    Optional<ThirdPartyDisbursementRepaymentEvent> findByLoanTransactionIdAndAction(Long loanTransactionId, String action);
 
     @Query("select e from ThirdPartyDisbursementRepaymentEvent e where e.deliveryStatus = 'PENDING' and e.nextAttemptOn <= :now order by e.id")
     List<ThirdPartyDisbursementRepaymentEvent> findPending(@Param("now") OffsetDateTime now);

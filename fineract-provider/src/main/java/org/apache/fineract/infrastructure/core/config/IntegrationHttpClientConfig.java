@@ -49,12 +49,6 @@ public class IntegrationHttpClientConfig {
     }
 
     @Bean
-    @Qualifier("crbVerificationHttpClient")
-    public OkHttpClient crbVerificationHttpClient() {
-        return new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
-    }
-
-    @Bean
     @Qualifier("kivaHttpClient")
     public OkHttpClient kivaHttpClient() {
         return buildClient("fineract.integrations.kiva.http");

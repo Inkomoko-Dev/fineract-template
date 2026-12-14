@@ -63,11 +63,12 @@ public class ThirdPartyDisbursementProductData {
     private final Boolean requiresEquityContribution;
     private final BigDecimal equityContributionLoanPercentage;
     private final List<ThirdPartyDisbursementProductChargeData> charges;
+    private final Boolean isInterestRecalculationEnabled;
 
     public static ThirdPartyDisbursementProductData deactivated(final LoanProduct loanProduct) {
         return new ThirdPartyDisbursementProductData(loanProduct.getId(), loanProduct.productName(), null,
                 loanProduct.getStartDate(), loanProduct.getCloseDate(), false, null, null, null, null,
                 null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
-                null, null);
+                null, null, null);
     }
 }

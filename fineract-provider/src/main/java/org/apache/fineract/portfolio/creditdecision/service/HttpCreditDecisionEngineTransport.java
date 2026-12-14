@@ -41,7 +41,8 @@ public class HttpCreditDecisionEngineTransport implements CreditDecisionEngineTr
         } catch (final IllegalArgumentException e) {
             throw new IOException("The engine address is not a valid URL");
         }
-        if (uri.getScheme() == null || !("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))) {
+        // Temporarily allow http:// as well as https:// (test/QA engines without TLS).
+        if (uri.getScheme() == null || (!"https".equalsIgnoreCase(uri.getScheme()) && !"http".equalsIgnoreCase(uri.getScheme()))) {
             throw new IOException("The engine address must start with http:// or https://");
         }
         final Duration timeout = Duration.ofSeconds(Math.max(1, timeoutSeconds));

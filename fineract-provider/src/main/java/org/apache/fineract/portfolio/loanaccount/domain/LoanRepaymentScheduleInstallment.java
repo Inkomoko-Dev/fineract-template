@@ -223,8 +223,8 @@ public final class LoanRepaymentScheduleInstallment extends AbstractAuditableCus
         if (owningLoan == null) {
             return false;
         }
-        final LocalDate maturityDate = owningLoan.getMaturityDate() != null ? owningLoan.getMaturityDate()
-                : owningLoan.getExpectedMaturityDate();
+        final LocalDate maturityDate = owningLoan.getExpectedMaturityDate() != null ? owningLoan.getExpectedMaturityDate()
+                : owningLoan.getMaturityDate();
         return maturityDate != null && DateUtils.getBusinessLocalDate().isAfter(maturityDate);
     }
 

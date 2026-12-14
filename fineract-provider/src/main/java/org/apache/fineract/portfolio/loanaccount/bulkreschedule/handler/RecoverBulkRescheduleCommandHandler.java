@@ -55,7 +55,7 @@ public class RecoverBulkRescheduleCommandHandler implements NewCommandSourceHand
     @Override
     public CommandProcessingResult processCommand(final JsonCommand command) {
         final var user = securityContext.authenticatedUser();
-        final var execution = executionRepository.findById(command.entityId())
+        final var execution = executionRepository.findByIdForUpdate(command.entityId())
                 .orElseThrow(() -> new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.execution.not.found",
                         "Execution not found with ID: " + command.entityId()));
         if (!canResume(user, execution)) {
@@ -115,14 +115,12 @@ public class RecoverBulkRescheduleCommandHandler implements NewCommandSourceHand
             return new CommandProcessingResultBuilder().withCommandId(command.commandId()).withEntityId(execution.getId())
                     .withOfficeId(execution.getOfficeId()).build();
         }
-        resultRepository.resetUncommittedFailures(execution.getId(), BulkRescheduleResultStatus.FAILED,
-                BulkRescheduleResultStatus.PREVIEW_MATCHED);
-        final long remaining = resultRepository.countByExecutionIdAndStatus(execution.getId(),
-                BulkRescheduleResultStatus.PREVIEW_MATCHED);
-        if (remaining == 0) {
+        if (resultRepository.countRecoverableExecutionRows(execution.getId()) == 0) {
             throw new GeneralPlatformDomainRuleException("error.msg.bulk.reschedule.recovery.nothing.pending",
                     "There are no remaining loans to resume");
         }
+        resultRepository.resetRetryableFailures(execution.getId(), BulkRescheduleResultStatus.FAILED,
+                BulkRescheduleResultStatus.PREVIEW_MATCHED);
         if (incomplete) {
             execution.setStatus(BulkRescheduleExecutionStatus.EXECUTING);
             execution.setExecutionError(null);

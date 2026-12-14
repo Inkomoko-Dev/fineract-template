@@ -23,9 +23,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import java.util.Collections;
 import java.util.Optional;
+import javax.ws.rs.core.Response;
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
 import org.apache.fineract.infrastructure.core.service.Page;
 import org.apache.fineract.infrastructure.core.serialization.DefaultToApiJsonSerializer;
@@ -35,6 +37,7 @@ import org.apache.fineract.portfolio.loanaccount.data.ThirdPartyDisbursementLoan
 import org.apache.fineract.portfolio.loanaccount.data.ThirdPartyDisbursementLoanByClientData;
 import org.apache.fineract.portfolio.loanaccount.data.ThirdPartyDisbursementLoanData;
 import org.apache.fineract.portfolio.loanaccount.service.ThirdPartyDisbursementLoanReadPlatformService;
+import org.apache.fineract.portfolio.loanaccount.service.ThirdPartyDisbursementRepaymentEventService;
 import org.apache.fineract.portfolio.loanproduct.service.DisbursementPartnerAccessService;
 import org.apache.fineract.useradministration.domain.AppUser;
 import org.junit.jupiter.api.BeforeEach;
@@ -65,6 +68,9 @@ class ThirdPartyDisbursementLoansApiResourceTest {
     @Mock
     private AppUser appUser;
 
+    @Mock
+    private ThirdPartyDisbursementRepaymentEventService repaymentEventService;
+
     @InjectMocks
     private ThirdPartyDisbursementLoansApiResource underTest;
 
@@ -72,6 +78,23 @@ class ThirdPartyDisbursementLoansApiResourceTest {
     void setUp() {
         given(this.context.authenticatedUser()).willReturn(this.appUser);
         given(this.disbursementPartnerAccessService.resolveProviderCodeForUser(this.appUser)).willReturn(Optional.of("KIFIYA"));
+    }
+
+    @Test
+    void queuesOnlyTheRequestedCancellationForTheBoundPartner() {
+        try (var response = this.underTest.queueInterestCancellation(438395L, 3554241L)) {
+            assertThat(response.getStatus()).isEqualTo(Response.Status.ACCEPTED.getStatusCode());
+        }
+        verify(this.appUser).validateHasPermissionTo(ThirdPartyDisbursementLoanApiConstants.PERMISSION_CODE);
+        verify(this.repaymentEventService).queueExistingInterestCancellation("KIFIYA", 438395L, 3554241L);
+    }
+
+    @Test
+    void rejectsCancellationRequestsWithoutPartnerBinding() {
+        given(this.disbursementPartnerAccessService.resolveProviderCodeForUser(this.appUser)).willReturn(Optional.empty());
+        assertThatThrownBy(() -> this.underTest.queueInterestCancellation(438395L, 3554241L))
+                .isInstanceOf(PlatformApiDataValidationException.class);
+        verifyNoInteractions(this.repaymentEventService);
     }
 
     @Test

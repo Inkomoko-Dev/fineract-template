@@ -250,6 +250,7 @@ import org.apache.fineract.portfolio.loanproduct.exception.LinkedAccountRequired
 import org.apache.fineract.portfolio.loanproduct.service.LoanEnumerations;
 import org.apache.fineract.portfolio.note.domain.Note;
 import org.apache.fineract.portfolio.note.domain.NoteRepository;
+import org.apache.fineract.portfolio.paymentdetail.PaymentDetailConstants;
 import org.apache.fineract.portfolio.paymentdetail.domain.PaymentDetail;
 import org.apache.fineract.portfolio.paymentdetail.service.PaymentDetailWritePlatformService;
 import org.apache.fineract.portfolio.paymenttype.domain.PaymentType;
@@ -498,7 +499,18 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
         this.entityDisbursementDefaultsService.applyDisbursementDefaults(loan, actualDisbursementDate, command, changes);
 
-        final PaymentDetail paymentDetail = this.paymentDetailWritePlatformService.createAndPersistPaymentDetail(command, changes);
+        PaymentDetail paymentDetail = this.paymentDetailWritePlatformService.createPaymentDetail(command, changes);
+        if (paymentDetail != null) {
+            final LoanDisbursementDetails postingDetail = loan.getNextUndisbursedDisbursementDetail();
+            final String storedMfiCode = postingDetail == null ? null : postingDetail.getMfiCode();
+            final String postingMfiCode = this.loanEventApiJsonValidator.resolveDisbursementPaymentMfiCode(
+                    command.parameterExists(LoanApiConstants.mfiCodeParameterName), paymentDetail.getMfiCode(), storedMfiCode);
+            paymentDetail.setMfiCode(postingMfiCode);
+            if (postingMfiCode != null) {
+                changes.put(LoanApiConstants.mfiCodeParameterName, postingMfiCode);
+            }
+            paymentDetail = this.paymentDetailWritePlatformService.persistPaymentDetail(paymentDetail);
+        }
         if (paymentDetail != null && paymentDetail.getPaymentType() != null && paymentDetail.getPaymentType().isCashPayment()) {
             BigDecimal transactionAmount = command.bigDecimalValueOfParameterNamed("transactionAmount");
             this.cashierTransactionDataValidator.validateOnLoanDisbursal(currentUser, loan.getCurrencyCode(), transactionAmount);
@@ -780,17 +792,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
     }
 
     private static LoanTransaction latestLivePayment(final Loan loan, final LoanTransaction fallback) {
-        LoanTransaction latest = null;
-        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
-            if (!(transaction.isRepaymentType() || transaction.isPayoff())) {
-                continue;
-            }
-            if (latest == null || transaction.getTransactionDate().isAfter(latest.getTransactionDate())
-                    || (transaction.getTransactionDate().isEqual(latest.getTransactionDate()) && transaction.getId() != null
-                            && latest.getId() != null && transaction.getId() > latest.getId())) {
-                latest = transaction;
-            }
-        }
+        final LoanTransaction latest = loan.getLatestLivePayment();
         return latest == null ? fallback : latest;
     }
 
@@ -990,6 +992,17 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         final AppUser currentUser = getAppUserIfPresent();
         final Loan loan = this.loanAssembler.assembleFrom(loanId);
 
+        // A top-up disbursal first settles the loan it tops up, which closes that loan. Undoing the disbursal therefore
+        // has to reopen it. The references needed for that (the topped-up loan and the amount transferred to it) are
+        // cleared off the top-up loan by undoDisbursal(), so they are captured while the loan is still disbursed.
+        final Long toppedUpLoanId = loan.isTopup() && loan.getTopupLoanDetails() != null
+                ? loan.getTopupLoanDetails().getLoanIdToClose()
+                : null;
+        final BigDecimal topupSettlementAmount = loan.isTopup() && loan.getTopupLoanDetails() != null
+                ? loan.getTopupLoanDetails().getTopupAmount()
+                : null;
+        final LocalDate topupDisbursementDate = toppedUpLoanId == null ? null : loan.getDisbursementDate();
+
         for (final LoanCharge loanCharge : loan.charges()) {
             if (loanCharge.isDisburseToSavings()) {
                 loanCharge.setDueDate(loan.getExpectedDisbursedOnLocalDate());
@@ -1016,22 +1029,22 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 existingReversedTransactionIds);
 
         if (!changes.isEmpty()) {
-            if (loan.isTopup() && loan.getClientId() != null) {
-                final Long loanIdToClose = loan.getTopupLoanDetails().getLoanIdToClose();
-                final LocalDate expectedDisbursementDate = command
-                        .localDateValueOfParameterNamed(LoanApiConstants.disbursementDateParameterName);
-                BigDecimal loanOutstanding = this.loanReadPlatformService
-                        .retrieveLoanPrePaymentTemplate(LoanTransactionType.REPAYMENT, loanIdToClose, expectedDisbursementDate).getAmount();
-                BigDecimal netDisbursalAmount = loan.getApprovedPrincipal().subtract(loanOutstanding);
-                loan.adjustNetDisbursalAmount(netDisbursalAmount);
-            }
             if (loan.getLoanType().equals(AccountType.GLIM.getValue())) {
                 GroupLoanIndividualMonitoringAccount parentLoan = glimRepository.findById(loan.getGlimId()).orElseThrow();
                 updateGlimActualPrincipal(parentLoan);
             }
             saveAndFlushLoanWithDataIntegrityViolationChecks(loan);
             rebuildAndSyncDailyLateFeesForLoan(loanId, loan.getExpectedDisbursedOnLocalDate(), DateUtils.getBusinessLocalDate());
+            // A top-up loan is disbursed by transferring (part of) its principal to the loan it tops up: that transfer
+            // leg is what closed the topped-up loan, so it is reversed and the loan is reopened before the remaining
+            // transfers of this loan are reversed.
+            final boolean toppedUpLoanReopened = toppedUpLoanId != null && reopenToppedUpLoan(loanId, toppedUpLoanId);
             this.accountTransfersWritePlatformService.reverseAllTransactions(loanId, PortfolioAccountType.LOAN, loan);
+            if (toppedUpLoanReopened) {
+                changes.put("reopenedLoanId", toppedUpLoanId);
+                resetTopupNetDisbursalAmount(loan, command, toppedUpLoanId, topupSettlementAmount, topupDisbursementDate);
+                saveAndFlushLoanWithDataIntegrityViolationChecks(loan);
+            }
             String noteText = null;
             if (command.hasParameter("note")) {
                 noteText = command.stringValueOfParameterNamed("note");
@@ -1056,6 +1069,90 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 .withLoanId(loanId) //
                 .with(changes) //
                 .build();
+    }
+
+    /**
+     * Undoing the disbursal of a top-up loan has to give back the loan the top-up settled. That settlement is the
+     * loan-to-loan transfer leg which repaid (and thereby closed) the topped-up loan, so the leg is reversed here and
+     * the loan is rebuilt from its remaining transactions: installments become outstanding again, summary and status
+     * return to the pre top-up position and the reversal is posted to the ledger.
+     *
+     * @return true when a settlement was reversed and the topped-up loan was reopened
+     */
+    private boolean reopenToppedUpLoan(final Long topupLoanId, final Long toppedUpLoanId) {
+        final Loan toppedUpLoan = this.loanAssembler.assembleFrom(toppedUpLoanId);
+
+        // Snapshot before reversing anything, so the reversal is picked up by the accounting bridge.
+        final List<Long> existingTransactionIds = new ArrayList<>(toppedUpLoan.findExistingTransactionIds());
+        final List<Long> existingReversedTransactionIds = new ArrayList<>(toppedUpLoan.findExistingReversedTransactionIds());
+
+        final boolean wasClosed = toppedUpLoan.status().isClosed();
+        boolean settlementReversed = false;
+        for (final AccountTransferTransaction accountTransfer : this.accountTransferRepository.findAllByLoanId(topupLoanId)) {
+            final LoanTransaction settlement = accountTransfer.getToLoanTransaction();
+            if (settlement == null || settlement.getLoan() == null || !toppedUpLoanId.equals(settlement.getLoan().getId())
+                    || settlement.isReversed()) {
+                continue;
+            }
+            // reverse the instance held by the loan, so the rebuild below sees the reversal
+            final LoanTransaction settlementOnLoan = findLoanTransactionById(toppedUpLoan, settlement.getId());
+            (settlementOnLoan != null ? settlementOnLoan : settlement).reverse();
+            accountTransfer.reverse();
+            this.accountTransferRepository.save(accountTransfer);
+            settlementReversed = true;
+        }
+
+        // A closed loan with no settlement transfer to reverse has not been reopened. Rebuilding it here would leave
+        // it closed while the caller reported reopenedLoanId.
+        if (!settlementReversed) {
+            return false;
+        }
+
+        // Rebuild the loan from its remaining transactions. Accrual rows are kept: they are already posted to the
+        // ledger and the FK on acc_gl_journal_entry.loan_transaction_id forbids deleting them.
+        toppedUpLoan.restoreLoanScheduleAndTransactionsPreservingAccruals();
+        final boolean reopened = !toppedUpLoan.status().isClosed();
+        if (wasClosed && reopened && toppedUpLoan.getLoanSubStatus() != null) {
+            // the loan is active again, so it is no longer foreclosed or pending disbursement
+            toppedUpLoan.setLoanSubStatus(null);
+        }
+        saveAndFlushLoanWithDataIntegrityViolationChecks(toppedUpLoan);
+
+        final ApplicationCurrency toppedUpLoanCurrency = this.applicationCurrencyRepository
+                .findOneWithNotFoundDetection(toppedUpLoan.getCurrency());
+        final Map<String, Object> accountingBridgeData = toppedUpLoan.deriveAccountingBridgeData(toppedUpLoanCurrency.toData(),
+                existingTransactionIds, existingReversedTransactionIds, false);
+        this.journalEntryWritePlatformService.createJournalEntriesForLoan(accountingBridgeData);
+
+        rebuildAndSyncDailyLateFeesForLoan(toppedUpLoanId, toppedUpLoan.getDisbursementDate(), DateUtils.getBusinessLocalDate());
+        return reopened;
+    }
+
+    private LoanTransaction findLoanTransactionById(final Loan loan, final Long loanTransactionId) {
+        for (final LoanTransaction loanTransaction : loan.getLoanTransactions()) {
+            if (loanTransaction.getId() != null && loanTransaction.getId().equals(loanTransactionId)) {
+                return loanTransaction;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The amount a top-up loan actually disburses to the client is its approved principal less the amount transferred
+     * to settle the loan it tops up.
+     */
+    private void resetTopupNetDisbursalAmount(final Loan loan, final JsonCommand command, final Long toppedUpLoanId,
+            final BigDecimal topupSettlementAmount, final LocalDate topupDisbursementDate) {
+        BigDecimal settlementAmount = topupSettlementAmount;
+        if (settlementAmount == null) {
+            LocalDate settlementDate = command.localDateValueOfParameterNamed(LoanApiConstants.disbursementDateParameterName);
+            if (settlementDate == null) {
+                settlementDate = topupDisbursementDate;
+            }
+            settlementAmount = this.loanReadPlatformService
+                    .retrieveLoanPrePaymentTemplate(LoanTransactionType.REPAYMENT, toppedUpLoanId, settlementDate).getAmount();
+        }
+        loan.adjustNetDisbursalAmount(loan.getApprovedPrincipal().subtract(settlementAmount));
     }
 
     @Transactional
@@ -1160,6 +1257,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         lock.lock();
         try {
             final AppUser currentUser = getAppUserIfPresent();
+            this.loanRepositoryWrapper.findOneForUpdate(loanId);
             final Loan loan = this.loanAssembler.assembleFrom(loanId);
             if (loan.getLoanStatus() != 300 && isRecoveryRepayment != true) {
                 throw new GeneralPlatformDomainRuleException("error.msg.loan.not.in.active.status.repayment.or.waiver.is.not.allowed",
@@ -1175,7 +1273,8 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             }
 
             this.loanUtilService.validateRepaymentTransactionType(repaymentTransactionType, isPayOff);
-            this.loanEventApiJsonValidator.validateNewRepaymentTransaction(command.json());
+            this.loanEventApiJsonValidator.validateNewRepaymentTransaction(command.json(),
+                    repaymentTransactionType.isRepayment() || repaymentTransactionType.isPayOff());
 
             final LocalDate transactionDate = command.localDateValueOfParameterNamed("transactionDate");
             final BigDecimal transactionAmount = command.bigDecimalValueOfParameterNamed("transactionAmount");
@@ -1276,13 +1375,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 // Don't react to this exception because If messaging fails, RpPayment Transaction shouldn't rollback
             }
 
-            // CGLT-592: only sweep a genuine overpayment into the redraw account once the loan is fully
-            // settled. Sweeping a transient/false surplus while a balance is still outstanding creates a
-            // spurious deposit redraw that then flips an active loan to OVERPAID (closed with arrears).
-            if (loan.isGenuineOverpaymentReadyForRedraw()) {
-                loanRepositoryWrapper.updateRedrawAmount(loan, currentUser, loanId, loan.getTotalOverpaid(), true, transactionDate,
-                        paymentDetail);
-            }
+            // Settlement surplus remains in overpayment liability for the controlled refund workflow.
             // update account to cache these value. They will be used on GLIM Overview Table and used to post Loan
             // Account
             // to CRB TransUnion
@@ -1395,6 +1488,9 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         checkClientOrGroupActive(loan);
         final LoanTransaction transactionToAdjust = this.loanTransactionRepository.findById(transactionId)
                 .orElseThrow(() -> new LoanTransactionNotFoundException(transactionId));
+        if (transactionToAdjust.isRepaymentType() || transactionToAdjust.isRecoveryRepayment()) {
+            this.loanEventApiJsonValidator.validateRepaymentAdjustment(command.json());
+        }
         businessEventNotifierService.notifyPreBusinessEvent(
                 new LoanAdjustTransactionBusinessEvent(new LoanAdjustTransactionBusinessEvent.Data(transactionToAdjust)));
         if (this.accountTransfersReadPlatformService.isAccountTransfer(transactionId, PortfolioAccountType.LOAN)) {
@@ -2744,12 +2840,28 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
         final Locale locale = command.extractLocale();
         final DateTimeFormatter fmt = DateTimeFormatter.ofPattern(command.dateFormat()).withLocale(locale);
+        final PaymentDetail topUpPaymentDetail = topUpPaymentDetail(loan);
         final AccountTransferDTO accountTransferDTO = new AccountTransferDTO(transactionDate, amount, PortfolioAccountType.LOAN,
                 PortfolioAccountType.LOAN, loan.getId(), loan.getTopupLoanDetails().getLoanIdToClose(), "Loan Topup", locale, fmt,
-                LoanTransactionType.DISBURSEMENT.getValue(), LoanTransactionType.REPAYMENT.getValue(), txnExternalId, loan, null);
+                topUpPaymentDetail, LoanTransactionType.DISBURSEMENT.getValue(), LoanTransactionType.REPAYMENT.getValue(), txnExternalId,
+                loan, null);
         AccountTransferDetails accountTransferDetails = this.accountTransfersWritePlatformService.repayLoanWithTopup(accountTransferDTO);
         loan.getTopupLoanDetails().setAccountTransferDetails(accountTransferDetails.getId());
         loan.getTopupLoanDetails().setTopupAmount(amount);
+    }
+
+    private PaymentDetail topUpPaymentDetail(final Loan loan) {
+        final Optional<PaymentType> topUpPayment = this.paymentTypeRepositoryWrapper
+                .findByName(PaymentDetailConstants.topUpPaymentTypeName);
+        if (topUpPayment.isEmpty()) {
+            log.warn("Payment type '{}' is missing, so the top-up closure of loan {} is posted without a payment type",
+                    PaymentDetailConstants.topUpPaymentTypeName, loan.getTopupLoanDetails().getLoanIdToClose());
+            return null;
+        }
+        final PaymentDetail paymentDetail = PaymentDetail.instance(topUpPayment.get(), null, null, null, loan.getAccountNumber(), null,
+                null);
+        this.paymentDetailWritePlatformService.persistPaymentDetail(paymentDetail);
+        return paymentDetail;
     }
 
     public void disburseLoanToSavings(final Loan loan, final JsonCommand command, final Money amount, final PaymentDetail paymentDetail) {
@@ -4362,7 +4474,6 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
             if (this.thirdPartySupplierDisbursementGuard.allowsManualRecipientEdit(loan, currentUser)) {
                 // Update disbursement details
-                final String mfiCode = command.stringValueOfParameterNamed(LoanApiConstants.mfiCodeParameterName);
                 final String clientPhoneNumber = command.stringValueOfParameterNamed("clientPhoneNumber");
                 final String clientBankName = command.stringValueOfParameterNamed("clientBankName");
                 final String clientAccountNumber = command.stringValueOfParameterNamed("clientAccountNumber");
@@ -4471,7 +4582,6 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                     if (fxTimestamp != null) {
                         disbursementDetail.setFxTimestamp(fxTimestamp);
                     }
-                    disbursementDetail.applyMfiCodeIfProvided(mfiCode);
                     if (this.thirdPartySupplierDisbursementGuard.isThirdPartyDisbursementProduct(loan)) {
                         this.supplierDisbursementAuditService.recordChange(loan, disbursementDetail, recipientSnapshotBeforeUpdate,
                                 SupplierDisbursementSnapshot.from(disbursementDetail),
@@ -4486,6 +4596,10 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         // Non-cash payments are sent to the integration for both single and
         // multi-disbursement loans. The integration service selects the next
         // undisbursed tranche and sends its net payment instruction.
+        final LoanDisbursementDetails postingDetail = loan.getNextUndisbursedDisbursementDetail();
+        this.loanEventApiJsonValidator.resolveDisbursementPaymentMfiCode(command.parameterExists(LoanApiConstants.mfiCodeParameterName),
+                command.stringValueOfParameterNamed(LoanApiConstants.mfiCodeParameterName),
+                postingDetail == null ? null : postingDetail.getMfiCode());
         final String transactionReference = this.disbursementRequestService.disburseRequestLoan(loan, command);
         loan.handleDisbursementRequest();
         this.saveLoanWithDataIntegrityViolationChecks(loan);
@@ -4658,17 +4772,17 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         final boolean originalDateClosed = isDateInClosedAccountingPeriod(loan, originalTransactionDate);
         final boolean transactionDateChanged = !newTransactionDate.isEqual(originalTransactionDate);
 
-        // When the charge (or the requested new date) falls in a closed accounting period, redirect the correcting
-        // GL entries into the first open day instead of blocking the edit. Mirrors the recovery-payment correction
-        // flow (resolveCorrectionDate / CGLT-530) and requires the corrections-in-closed-period global configuration
-        // to be enabled. resolveCorrectionDate returns null when neither date is in a closed period (entries then
-        // post on the transaction date) and rejects a client-supplied correctionDate for open-period edits.
+        // When the charge (or the requested new date) falls in a closed accounting period, flag the correcting
+        // GL entries with a correction date in the open period instead of blocking the edit. The journal entry
+        // date stays on the loan transaction date. Mirrors the recovery-payment correction flow
+        // (resolveCorrectionDate / CGLT-530) and requires the corrections-in-closed-period global configuration
+        // to be enabled. resolveCorrectionDate returns null when neither date is in a closed period and rejects a
+        // client-supplied correctionDate for open-period edits.
         final LocalDate suppliedCorrectionDate = command.parameterExists("correctionDate")
                 ? command.localDateValueOfParameterNamed("correctionDate")
                 : null;
         final LocalDate closedPeriodAnchor = originalDateClosed ? originalTransactionDate : newTransactionDate;
         final LocalDate correctionDate = resolveCorrectionDate(loan, closedPeriodAnchor, suppliedCorrectionDate);
-        final LocalDate postingDate = correctionDate != null ? correctionDate : newTransactionDate;
 
         final BigDecimal amountDelta = newAmount.subtract(previousAmount);
         final boolean amountChanged = amountDelta.compareTo(BigDecimal.ZERO) != 0;
@@ -4864,7 +4978,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         final LoanTransaction chargeAdjustmentJournalTransaction = amountAdjustmentTransaction != null ? amountAdjustmentTransaction
                 : replacementTransaction == null ? originalTransaction : replacementTransaction;
         postChargeCustomerBalanceAdjustmentJournalEntries(loan, chargeAdjustmentJournalTransaction, allocation, previousIncomeGlAccount,
-                newIncomeGlAccount, postingDate, correctionDate, changes);
+                newIncomeGlAccount, newTransactionDate, correctionDate, changes);
 
         if (paidIncomeGlReclassificationNeeded) {
             final LoanTransaction reclassificationTransaction = replacementTransaction != null ? replacementTransaction
@@ -4872,10 +4986,10 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             this.journalEntryRepository.save(buildManualJournalEntry(loan, paidIncomeReclassificationSourceGlAccount,
                     JournalEntryType.DEBIT, paidIncomeReclassificationPortion,
                     "Disbursement charge paid portion reclassification - reduce previous income GL", reclassificationTransaction,
-                    postingDate, correctionDate));
+                    newTransactionDate, correctionDate));
             this.journalEntryRepository.save(buildManualJournalEntry(loan, newIncomeGlAccount, JournalEntryType.CREDIT,
                     paidIncomeReclassificationPortion, "Disbursement charge paid portion reclassification - apply charge income GL",
-                    reclassificationTransaction, postingDate, correctionDate));
+                    reclassificationTransaction, newTransactionDate, correctionDate));
             changes.put("previousIncomeGlAccountId", glAccountId(previousIncomeGlAccount));
             changes.put("newIncomeGlAccountId", newIncomeGlAccount.getId());
             changes.put("replacementIncomeGlAccountId", glAccountId(replacementIncomeGlAccount));
@@ -4888,11 +5002,11 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             this.journalEntryRepository.save(
                     buildManualJournalEntry(loan, previousIncomeGlAccount, JournalEntryType.DEBIT, outstandingIncomeReclassificationPortion,
                             "Disbursement charge outstanding portion reclassification - reduce previous income GL",
-                            reclassificationTransaction, postingDate, correctionDate));
+                            reclassificationTransaction, newTransactionDate, correctionDate));
             this.journalEntryRepository.save(
                     buildManualJournalEntry(loan, newIncomeGlAccount, JournalEntryType.CREDIT, outstandingIncomeReclassificationPortion,
                             "Disbursement charge outstanding portion reclassification - apply charge income GL",
-                            reclassificationTransaction, postingDate, correctionDate));
+                            reclassificationTransaction, newTransactionDate, correctionDate));
             changes.put("previousIncomeGlAccountId", glAccountId(previousIncomeGlAccount));
             changes.put("newIncomeGlAccountId", newIncomeGlAccount.getId());
             changes.put("outstandingIncomeGlReclassifiedAmount", outstandingIncomeReclassificationPortion);
@@ -5620,8 +5734,8 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 null, // clientTransaction
                 null // shareTransactionId
         );
-        // Flag closed-period corrections so downstream consumers (Odoo export, correction reporting) treat the
-        // manual entry as a correction posted into the open period rather than a normal current-period entry.
+        // Flag closed-period corrections so downstream consumers (Odoo export, correction reporting) can
+        // tell this entry apart from a normal one. entry_date stays on the loan transaction date.
         if (correctionDate != null) {
             journalEntry.setCorrection(true);
             journalEntry.setCorrectionDate(correctionDate);

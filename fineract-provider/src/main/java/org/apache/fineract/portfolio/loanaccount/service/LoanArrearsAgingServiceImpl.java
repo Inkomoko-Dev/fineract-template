@@ -99,6 +99,37 @@ public class LoanArrearsAgingServiceImpl implements LoanArrearsAgingService {
 
         this.jdbcTemplate.execute("truncate table m_loan_arrears_aging");
 
+        List<String> insertStatements = updateLoanArrearsAgeingDetailsWithOriginalSchedule();
+        insertStatements.add(0, upsertCurrentScheduleArrears(currentScheduleArrearsSelect(false)));
+        insertStatements.stream().forEach(statement -> log.info("Insert statement : {}", statement));
+        final int[] results = this.jdbcTemplate.batchUpdate(insertStatements.toArray(new String[0]));
+        int result = 0;
+        for (int i : results) {
+            result += i;
+        }
+
+        log.info("{}: Records affected by updateLoanArrearsAgeingDetails: {}", ThreadLocalContextUtil.getTenant().getName(), result);
+    }
+
+    @Override
+    @Transactional
+    public void refreshLoanArrearsAgeingDetails(final Loan loan) {
+        if (!loan.status().isActive()) {
+            this.jdbcTemplate.update("DELETE FROM m_loan_arrears_aging WHERE loan_id = ?", loan.getId());
+        } else if (loan.loanProduct().isArrearsBasedOnOriginalSchedule()) {
+            refreshOriginalScheduleArrears(loan, true);
+        } else {
+            final String arrearsSelect = currentScheduleArrearsSelect(true);
+            final int affected = this.jdbcTemplate.update(upsertCurrentScheduleArrears(arrearsSelect), loan.getId());
+            if (affected == 0) {
+                // An unchanged upsert can also report zero. Clear stale ageing only if no balance qualifies.
+                this.jdbcTemplate.update("DELETE FROM m_loan_arrears_aging WHERE loan_id = ? AND NOT EXISTS (" + arrearsSelect + ")",
+                        loan.getId(), loan.getId());
+            }
+        }
+    }
+
+    private String currentScheduleArrearsSelect(final boolean singleLoan) {
         final StringBuilder updateSqlBuilder = new StringBuilder(900);
         final String principalOverdueCalculationSql = "SUM(COALESCE(mr.principal_amount, 0) - coalesce(mr.principal_completed_derived, 0) - coalesce(mr.principal_writtenoff_derived, 0))";
         final String interestOverdueCalculationSql = "SUM(COALESCE(mr.interest_amount, 0) - coalesce(mr.interest_writtenoff_derived, 0) - coalesce(mr.interest_waived_derived, 0) - "
@@ -108,8 +139,6 @@ public class LoanArrearsAgingServiceImpl implements LoanArrearsAgingService {
         final String penaltyChargesOverdueCalculationSql = "SUM(COALESCE(mr.penalty_charges_amount, 0) - coalesce(mr.penalty_charges_writtenoff_derived, 0) - "
                 + "coalesce(mr.penalty_charges_waived_derived, 0) - coalesce(mr.penalty_charges_completed_derived, 0))";
 
-        updateSqlBuilder.append(
-                "INSERT INTO m_loan_arrears_aging(loan_id,principal_overdue_derived,interest_overdue_derived,fee_charges_overdue_derived,penalty_charges_overdue_derived,total_overdue_derived,overdue_since_date_derived)");
         updateSqlBuilder.append("select ml.id as loanId,");
         updateSqlBuilder.append(principalOverdueCalculationSql + " as principal_overdue_derived,");
         updateSqlBuilder.append(interestOverdueCalculationSql + " as interest_overdue_derived,");
@@ -127,6 +156,9 @@ public class LoanArrearsAgingServiceImpl implements LoanArrearsAgingService {
                 .append(sqlGenerator.subDate(sqlGenerator.currentBusinessDate(), "COALESCE(ml.grace_on_arrears_ageing, 0)", "day"))
                 .append(" ");
         updateSqlBuilder.append(" and (prd.arrears_based_on_original_schedule = false or prd.arrears_based_on_original_schedule is null) ");
+        if (singleLoan) {
+            updateSqlBuilder.append(" AND ml.id = ?");
+        }
         updateSqlBuilder.append(" GROUP BY ml.id");
         // A later installment's in-advance balance is cash already received. Do not age the loan when that cash
         // covers the overdue installments (false arrears from an allocation that ran ahead of the due installment).
@@ -136,29 +168,24 @@ public class LoanArrearsAgingServiceImpl implements LoanArrearsAgingService {
                 "(SELECT COALESCE(SUM(COALESCE(adv.total_paid_in_advance_derived, 0)), 0) FROM m_loan_repayment_schedule adv ");
         updateSqlBuilder.append(" WHERE adv.loan_id = ml.id AND adv.duedate >= ").append(sqlGenerator.currentBusinessDate()).append(") ");
 
-        // Add ON DUPLICATE KEY UPDATE clause
-        updateSqlBuilder.append(" ON DUPLICATE KEY UPDATE ");
-        updateSqlBuilder.append(" principal_overdue_derived = VALUES(principal_overdue_derived), ");
-        updateSqlBuilder.append(" interest_overdue_derived = VALUES(interest_overdue_derived), ");
-        updateSqlBuilder.append(" fee_charges_overdue_derived = VALUES(fee_charges_overdue_derived), ");
-        updateSqlBuilder.append(" penalty_charges_overdue_derived = VALUES(penalty_charges_overdue_derived), ");
-        updateSqlBuilder.append(" total_overdue_derived = VALUES(total_overdue_derived), ");
-        updateSqlBuilder.append(" overdue_since_date_derived = VALUES(overdue_since_date_derived) ");
+        return updateSqlBuilder.toString();
+    }
 
-        List<String> insertStatements = updateLoanArrearsAgeingDetailsWithOriginalSchedule();
-        insertStatements.add(0, updateSqlBuilder.toString());
-        insertStatements.stream().forEach(statement -> log.info("Insert statement : {}", statement));
-        final int[] results = this.jdbcTemplate.batchUpdate(insertStatements.toArray(new String[0]));
-        int result = 0;
-        for (int i : results) {
-            result += i;
-        }
-
-        log.info("{}: Records affected by updateLoanArrearsAgeingDetails: {}", ThreadLocalContextUtil.getTenant().getName(), result);
+    private String upsertCurrentScheduleArrears(final String arrearsSelect) {
+        return "INSERT INTO m_loan_arrears_aging(loan_id,principal_overdue_derived,interest_overdue_derived,"
+                + "fee_charges_overdue_derived,penalty_charges_overdue_derived,total_overdue_derived,overdue_since_date_derived) "
+                + arrearsSelect + " ON DUPLICATE KEY UPDATE principal_overdue_derived = VALUES(principal_overdue_derived), "
+                + "interest_overdue_derived = VALUES(interest_overdue_derived), fee_charges_overdue_derived = VALUES(fee_charges_overdue_derived), "
+                + "penalty_charges_overdue_derived = VALUES(penalty_charges_overdue_derived), total_overdue_derived = VALUES(total_overdue_derived), "
+                + "overdue_since_date_derived = VALUES(overdue_since_date_derived)";
     }
 
     @Override
     public void updateLoanArrearsAgeingDetailsWithOriginalSchedule(final Loan loan) {
+        refreshOriginalScheduleArrears(loan, false);
+    }
+
+    private void refreshOriginalScheduleArrears(final Loan loan, final boolean clearIfEmpty) {
         int count = this.jdbcTemplate.queryForObject("select count(mla.loan_id) from m_loan_arrears_aging mla where mla.loan_id =?",
                 Integer.class, loan.getId());
         List<String> updateStatement = new ArrayList<>();
@@ -175,6 +202,8 @@ public class LoanArrearsAgingServiceImpl implements LoanArrearsAgingService {
                 String deletestatement = "DELETE FROM m_loan_arrears_aging WHERE  loan_id=?";
                 this.jdbcTemplate.update(deletestatement, loan.getId()); // NOSONAR
             }
+        } else if (clearIfEmpty) {
+            this.jdbcTemplate.update("DELETE FROM m_loan_arrears_aging WHERE loan_id = ?", loan.getId());
         }
     }
 

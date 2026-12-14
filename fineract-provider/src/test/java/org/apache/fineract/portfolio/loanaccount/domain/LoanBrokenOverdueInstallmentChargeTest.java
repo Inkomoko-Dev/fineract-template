@@ -19,7 +19,13 @@
 package org.apache.fineract.portfolio.loanaccount.domain;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -29,7 +35,10 @@ import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
+import org.apache.fineract.organisation.monetary.domain.MonetaryCurrency;
 import org.apache.fineract.organisation.monetary.domain.MoneyHelper;
 import org.apache.fineract.portfolio.charge.domain.ChargeCalculationType;
 import org.junit.jupiter.api.AfterEach;
@@ -97,6 +106,74 @@ class LoanBrokenOverdueInstallmentChargeTest {
         loan.repairOrInactivateBrokenOverdueInstallmentCharges();
 
         verify(charge).updateOverdueInstallmentCharge(org.mockito.ArgumentMatchers.any(LoanOverdueInstallmentCharge.class));
+    }
+
+    @Test
+    void repairRelinksAnOverdueChargeWhenItsOriginalInstallmentWasRemoved() {
+        final Loan loan = new Loan();
+        final LocalDate due = LocalDate.of(2024, 6, 15);
+        final var original = new LoanRepaymentScheduleInstallment(loan, 3, due.minusMonths(1), due, BigDecimal.ZERO, BigDecimal.ZERO,
+                BigDecimal.ZERO, BigDecimal.TEN, false, null);
+        final var replacement = new LoanRepaymentScheduleInstallment(loan, 2, due.minusMonths(1), due, BigDecimal.ZERO, BigDecimal.ZERO,
+                BigDecimal.ZERO, BigDecimal.TEN, false, null);
+        final LoanCharge charge = mock(LoanCharge.class);
+        final var link = new LoanOverdueInstallmentCharge(charge, original, 2);
+        when(charge.isOverdueInstallmentCharge()).thenReturn(true);
+        when(charge.isActive()).thenReturn(true);
+        when(charge.getOverdueInstallmentCharge()).thenReturn(link);
+        when(charge.getDueLocalDate()).thenReturn(due);
+        ReflectionTestUtils.setField(loan, "charges", new HashSet<>(Set.of(charge)));
+        ReflectionTestUtils.setField(loan, "repaymentScheduleInstallments", new ArrayList<>(List.of(replacement)));
+
+        loan.repairOrInactivateBrokenOverdueInstallmentCharges();
+
+        assertThat(link.getInstallment()).isSameAs(replacement);
+    }
+
+    @Test
+    void rescheduleRetainsPostMaturityChargeInstallmentAndDailyLateFeeAllocations() {
+        final Loan loan = spy(new Loan());
+        doReturn(new MonetaryCurrency("SSP", 2, 0)).when(loan).getCurrency();
+        doNothing().when(loan).updateLoanSchedule(anyCollection());
+        final LocalDate maturity = LocalDate.of(2024, 6, 15);
+        final var original = new LoanRepaymentScheduleInstallment(loan, 1, maturity.minusMonths(1), maturity, BigDecimal.TEN,
+                BigDecimal.ONE, BigDecimal.ZERO, BigDecimal.ZERO, false, null);
+        final var generated = new LoanRepaymentScheduleInstallment(loan, 1, maturity.minusMonths(1), maturity, BigDecimal.TEN,
+                new BigDecimal("2"), BigDecimal.ZERO, BigDecimal.ZERO, false, null);
+        final var penaltyOnly = new LoanRepaymentScheduleInstallment(loan, 2, maturity, maturity.plusDays(5), BigDecimal.ZERO,
+                BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.TEN, false, null);
+        final LoanCharge lateFee = mock(LoanCharge.class);
+        when(lateFee.isOverdueInstallmentCharge()).thenReturn(true);
+        when(lateFee.isActive()).thenReturn(true);
+        when(lateFee.installmentCharges()).thenReturn(Set.of(new LoanInstallmentCharge(BigDecimal.TEN, lateFee, penaltyOnly)));
+        ReflectionTestUtils.setField(loan, "charges", new HashSet<>(Set.of(lateFee)));
+        ReflectionTestUtils.setField(loan, "repaymentScheduleInstallments", new ArrayList<>(List.of(original, penaltyOnly)));
+
+        loan.replaceRepaymentScheduleForReschedule(List.of(generated));
+        loan.repairOrInactivateBrokenOverdueInstallmentCharges();
+
+        verify(loan).updateLoanSchedule(List.of(generated, penaltyOnly));
+        verify(lateFee, never()).markAsInactive();
+        assertThat(loan.getExpectedMaturityDate()).isEqualTo(maturity);
+    }
+
+    @Test
+    void rescheduleRequiresManualReviewWhenAnActiveChargeHasNoIdentifiableInstallment() {
+        final Loan loan = spy(new Loan());
+        doReturn(new MonetaryCurrency("SSP", 2, 0)).when(loan).getCurrency();
+        final LocalDate due = LocalDate.of(2024, 6, 15);
+        final var generated = new LoanRepaymentScheduleInstallment(loan, 1, due.minusMonths(1), due, BigDecimal.TEN,
+                BigDecimal.ONE, BigDecimal.ZERO, BigDecimal.ZERO, false, null);
+        final LoanCharge charge = mock(LoanCharge.class);
+        when(charge.isOverdueInstallmentCharge()).thenReturn(true);
+        when(charge.isActive()).thenReturn(true);
+        when(charge.getDueLocalDate()).thenReturn(due.plusDays(7));
+        ReflectionTestUtils.setField(loan, "charges", new HashSet<>(Set.of(charge)));
+
+        assertThatThrownBy(() -> loan.replaceRepaymentScheduleForReschedule(List.of(generated)))
+                .isInstanceOf(GeneralPlatformDomainRuleException.class).hasMessageContaining("Review this loan manually");
+        verify(loan, never()).updateLoanSchedule(anyCollection());
+        verify(charge, never()).markAsInactive();
     }
 
     @Test

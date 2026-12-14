@@ -20,6 +20,7 @@ package org.apache.fineract.portfolio.loanaccount.bulkreschedule.data;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import lombok.Builder;
 import lombok.Data;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
@@ -32,6 +33,7 @@ public class BulkRescheduleExecutionDto {
     private Long id;
     private Long officeId;
     private String officeName;
+    private List<Long> reviewedDueDateOverrideLoanIds;
     private String status;
     private String mode;
     private Long createdById;
@@ -65,7 +67,8 @@ public class BulkRescheduleExecutionDto {
         return value == null ? null : DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(value);
     }
 
-    public static BulkRescheduleExecutionDto toExecutionDto(final BulkRescheduleExecution execution, final String officeName) {
+    public static BulkRescheduleExecutionDto toExecutionDto(final BulkRescheduleExecution execution, final String officeName,
+            final boolean rollbackAvailable) {
 
         return BulkRescheduleExecutionDto.builder()
                 .id(execution.getId())
@@ -99,8 +102,7 @@ public class BulkRescheduleExecutionDto {
                         - value(execution.getTotalFailed()) - value(execution.getTotalSucceeded())))
                 .recoveryAvailableAt(isoDateTime(execution.getLeaseExpiresAt()))
                 .recoveryAvailable(isRecoveryAvailable(execution))
-                // PARTIAL_SUCCESS rollback is refined with live PREVIEW_MATCHED/SKIPPED counts on GET.
-                .rollbackAvailable(isRollbackAvailable(execution))
+                .rollbackAvailable(rollbackAvailable)
                 .createdAt(isoDateTime(execution.getCreatedAt()))
                 .updatedAt(isoDateTime(execution.getUpdatedAt()))
                 .build();
@@ -117,16 +119,6 @@ public class BulkRescheduleExecutionDto {
                 || status == BulkRescheduleExecution.BulkRescheduleExecutionStatus.PREVIEWING)
                 && (execution.getLeaseExpiresAt() == null
                         || !execution.getLeaseExpiresAt().isAfter(DateUtils.getLocalDateTimeOfSystem()));
-    }
-
-    private static boolean isRollbackAvailable(final BulkRescheduleExecution execution) {
-        final var status = execution.getStatus();
-        if (status == BulkRescheduleExecution.BulkRescheduleExecutionStatus.COMPLETED) {
-            return true;
-        }
-        // Stored header counts omit SKIPPED, so PARTIAL_SUCCESS is optimistically true here and
-        // BulkRescheduleApiResource.applyLiveResultCounts clears it when PREVIEW_MATCHED remains.
-        return status == BulkRescheduleExecution.BulkRescheduleExecutionStatus.PARTIAL_SUCCESS;
     }
 
     private static int value(final Integer number) {

@@ -162,6 +162,7 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
     public void withdrawFromRedraw(Long accountId, CommandProcessingResultBuilder builderResult, LocalDate transactionDate,
             BigDecimal transactionAmount, PaymentDetail paymentDetail, String noteText, String txnExternalId) {
         var user = this.context.authenticatedUser();
+        this.loanRepositoryWrapper.assertRedrawOutsideSettlement(this.loanRepositoryWrapper.findOneForUpdate(accountId));
         final var loan = this.loanAccountAssembler.assembleFrom(accountId);
         checkClientOrGroupActive(loan);
         final var withdrawAmount = Money.of(loan.getCurrency(), transactionAmount);
@@ -267,13 +268,6 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
 
         saveLoanTransactionWithDataIntegrityViolationChecks(newRepaymentTransaction);
 
-        // CGLT-658: record any future unaccrued interest cancelled by this settlement as its own audit transaction.
-        final LoanTransaction futureInterestCancellation = loan.reconcileFutureInterestCancellation(newRepaymentTransaction,
-                transactionDate);
-        if (futureInterestCancellation != null) {
-            saveLoanTransactionWithDataIntegrityViolationChecks(futureInterestCancellation);
-        }
-
         /***
          * TODO Vishwas Batch save is giving me a HibernateOptimisticLockingFailureException, looping and saving for the
          * time being, not a major issue for now as this loop is entered only in edge cases (when a payment is made
@@ -290,6 +284,15 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
                 updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
         }
+
+        // CGLT-658: record any future unaccrued interest cancelled by this settlement as its own audit transaction.
+        final LoanTransaction settlingTransaction = settlementOf(loan, newRepaymentTransaction);
+        final LoanTransaction futureInterestCancellation = loan.reconcileFutureInterestCancellation(settlingTransaction,
+                settlingTransaction.getTransactionDate());
+        if (futureInterestCancellation != null) {
+            saveLoanTransactionWithDataIntegrityViolationChecks(futureInterestCancellation);
+        }
+        saveAndFlushLoanWithDataIntegrityViolationChecks(loan);
 
         if (StringUtils.isNotBlank(noteText)) {
             final Note note = Note.loanTransactionNote(loan, newRepaymentTransaction, noteText);
@@ -380,6 +383,35 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
             repaymentEvent = new LoanTransactionMakeRepaymentPostBusinessEvent(transaction);
         }
         return repaymentEvent;
+    }
+
+    private static LoanTransaction settlementOf(final Loan loan, final LoanTransaction enteredTransaction) {
+        LoanTransaction clearedPrincipal = null;
+        LoanTransaction latestPayOff = null;
+        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
+            if (transaction.isReversed() || !(transaction.isRepaymentType() || transaction.isPayoff())) {
+                continue;
+            }
+            final BigDecimal balanceAfter = transaction.getOutstandingLoanBalance();
+            if (balanceAfter != null && balanceAfter.signum() <= 0
+                    && (clearedPrincipal == null || isEarlier(transaction, clearedPrincipal))) {
+                clearedPrincipal = transaction;
+            }
+            if (transaction.isPayoff() && (latestPayOff == null || isEarlier(latestPayOff, transaction))) {
+                latestPayOff = transaction;
+            }
+        }
+        if (clearedPrincipal != null) {
+            return clearedPrincipal;
+        }
+        return latestPayOff != null ? latestPayOff : enteredTransaction;
+    }
+
+    private static boolean isEarlier(final LoanTransaction first, final LoanTransaction second) {
+        if (!first.getTransactionDate().isEqual(second.getTransactionDate())) {
+            return first.getTransactionDate().isBefore(second.getTransactionDate());
+        }
+        return first.getId() != null && second.getId() != null && first.getId() < second.getId();
     }
 
     private void saveLoanTransactionWithDataIntegrityViolationChecks(LoanTransaction newRepaymentTransaction) {
@@ -524,6 +556,7 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
             final LocalDate transactionDate, final BigDecimal transactionAmount, final PaymentDetail paymentDetail, final String noteText,
             final String txnExternalId) {
         boolean isAccountTransfer = true;
+        this.loanRepositoryWrapper.assertRedrawOutsideSettlement(this.loanRepositoryWrapper.findOneForUpdate(accountId));
         final Loan loan = this.loanAccountAssembler.assembleFrom(accountId);
         checkClientOrGroupActive(loan);
         var currentUser = this.context.authenticatedUser();
@@ -724,6 +757,11 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
     @Override
     public CommandProcessingResultBuilder creditBalanceRefund(Long loanId, LocalDate transactionDate, BigDecimal transactionAmount,
             String noteText, String externalId) {
+        final Loan loan = this.loanRepositoryWrapper.findOneForUpdate(loanId);
+        if (loan.hasSettledStatus()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.excess.refund.controlled.workflow.required",
+                    "Use the controlled excess refund workflow for a settled loan.");
+        }
         return creditBalanceRefund(loanId, transactionDate, transactionAmount, noteText, externalId, null);
     }
 

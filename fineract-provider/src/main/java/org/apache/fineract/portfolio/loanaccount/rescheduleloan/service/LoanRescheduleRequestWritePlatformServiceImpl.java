@@ -18,6 +18,8 @@
  */
 package org.apache.fineract.portfolio.loanaccount.rescheduleloan.service;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
@@ -26,13 +28,16 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
+import javax.persistence.EntityManager;
+import javax.persistence.FlushModeType;
+import javax.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
 import org.apache.fineract.accounting.journalentry.service.JournalEntryWritePlatformService;
 import org.apache.fineract.infrastructure.codes.domain.CodeValue;
@@ -51,6 +56,7 @@ import org.apache.fineract.infrastructure.security.service.PlatformSecurityConte
 import org.apache.fineract.organisation.monetary.domain.ApplicationCurrency;
 import org.apache.fineract.organisation.monetary.domain.ApplicationCurrencyRepositoryWrapper;
 import org.apache.fineract.organisation.monetary.domain.MonetaryCurrency;
+import org.apache.fineract.organisation.monetary.domain.Money;
 import org.apache.fineract.organisation.monetary.domain.MoneyHelper;
 import org.apache.fineract.portfolio.account.service.AccountTransfersWritePlatformService;
 import org.apache.fineract.portfolio.charge.domain.Charge;
@@ -61,7 +67,9 @@ import org.apache.fineract.portfolio.loanaccount.domain.ChangedTransactionDetail
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanAccountDomainService;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanCharge;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanChargePaidBy;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanChargeRepository;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanTransaction.ChargePaymentLineSnapshot;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanLifecycleStateMachine;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanRepaymentReminderRepository;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanRepaymentScheduleInstallment;
@@ -91,9 +99,11 @@ import org.apache.fineract.portfolio.loanaccount.rescheduleloan.data.LoanResched
 import org.apache.fineract.portfolio.loanaccount.rescheduleloan.domain.LoanRescheduleRequest;
 import org.apache.fineract.portfolio.loanaccount.rescheduleloan.domain.LoanRescheduleRequestRepository;
 import org.apache.fineract.portfolio.loanaccount.rescheduleloan.exception.LoanRescheduleRequestNotFoundException;
+import org.apache.fineract.portfolio.loanaccount.service.LoanArrearsAgingService;
 import org.apache.fineract.portfolio.loanaccount.service.LoanAssembler;
 import org.apache.fineract.portfolio.loanaccount.service.LoanUtilService;
 import org.apache.fineract.portfolio.loanaccount.service.LoanWritePlatformService;
+import org.apache.fineract.portfolio.loanproduct.domain.InterestMethod;
 import org.apache.fineract.portfolio.note.domain.Note;
 import org.apache.fineract.portfolio.note.domain.NoteRepository;
 import org.apache.fineract.useradministration.domain.AppUser;
@@ -101,11 +111,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.NonTransientDataAccessException;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.orm.jpa.JpaSystemException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
 
 @Service
 @RequiredArgsConstructor
@@ -135,13 +146,16 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
 
     private final NoteRepository noteRepository;
     private final LoanRepaymentReminderRepository loanRepaymentReminderRepository;
-    private final JdbcTemplate jdbcTemplate;
+    private final LoanArrearsAgingService loanArrearsAgingService;
     private final NamedParameterJdbcTemplate namedParameterJdbcTemplate;
     private final LoanChargeRepository loanChargeRepository;
     private final ChargeRepositoryWrapper chargeRepositoryWrapper;
     private final LoanWritePlatformService loanWritePlatformService;
     private final FromJsonHelper fromApiJsonHelper;
     private final AprCalculator aprCalculator;
+
+    @PersistenceContext
+    private EntityManager entityManager;
 
 
     /**
@@ -157,167 +171,13 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             // get the loan id from the JsonCommand object
             final Long loanId = jsonCommand.longValueOfParameterNamed(RescheduleLoansApiConstants.loanIdParamName);
 
+            // Serialize the pending-request check and insert for the same loan.
+            this.loanRepositoryWrapper.findOneForUpdate(loanId);
+
             // use the loan id to get a Loan entity object
             final Loan loan = this.loanAssembler.assembleFrom(loanId);
 
-            // validate the request in the JsonCommand object passed as
-            // parameter
-            this.loanRescheduleRequestDataValidator.validateForCreateAction(jsonCommand, loan);
-
-            // get the reschedule reason code value id from the JsonCommand
-            // object
-            final Long rescheduleReasonId = jsonCommand.longValueOfParameterNamed(RescheduleLoansApiConstants.rescheduleReasonIdParamName);
-
-            // use the reschedule reason code value id to get a CodeValue entity
-            // object
-            final CodeValue rescheduleReasonCodeValue = this.codeValueRepositoryWrapper.findOneWithNotFoundDetection(rescheduleReasonId);
-
-            // get the grace on principal integer value from the JsonCommand
-            // object
-            final Integer graceOnPrincipal = jsonCommand
-                    .integerValueOfParameterNamed(RescheduleLoansApiConstants.graceOnPrincipalParamName);
-
-            // get the grace on interest integer value from the JsonCommand
-            // object
-            final Integer graceOnInterest = jsonCommand.integerValueOfParameterNamed(RescheduleLoansApiConstants.graceOnInterestParamName);
-
-            // get the extra terms to be added at the end of the new schedule
-            // from the JsonCommand object
-            final Integer extraTerms = jsonCommand.integerValueOfParameterNamed(RescheduleLoansApiConstants.extraTermsParamName);
-
-            // get the new interest rate that would be applied to the new loan
-            // schedule
-            final BigDecimal interestRate = jsonCommand
-                    .bigDecimalValueOfParameterNamed(RescheduleLoansApiConstants.newInterestRateParamName);
-
-            // get the reschedule reason comment text from the JsonCommand
-            // object
-            final String rescheduleReasonComment = jsonCommand
-                    .stringValueOfParameterNamed(RescheduleLoansApiConstants.rescheduleReasonCommentParamName);
-
-            // get the recalculate interest option
-            final Boolean recalculateInterest = jsonCommand
-                    .booleanObjectValueOfParameterNamed(RescheduleLoansApiConstants.recalculateInterestParamName);
-
-            final LocalDate endDate = jsonCommand.localDateValueOfParameterNamed(RescheduleLoansApiConstants.endDateParamName);
-            final BigDecimal emi = jsonCommand.bigDecimalValueOfParameterNamed(RescheduleLoansApiConstants.emiParamName);
-
-            // initialize set the value to null
-            LocalDate submittedOnDate = null;
-
-            BigDecimal newPrincipalDueFixedAmount = null;
-
-            if (jsonCommand.hasParameter(RescheduleLoansApiConstants.newPrincipalDueFixedAmount)) {
-
-                newPrincipalDueFixedAmount = jsonCommand
-                        .bigDecimalValueOfParameterNamed(RescheduleLoansApiConstants.newPrincipalDueFixedAmount);
-            } else if (jsonCommand.hasParameter(RescheduleLoansApiConstants.newFixedPrincipalPercentagePerInstallment)) {
-                newPrincipalDueFixedAmount = fixedPrincipalAmountFromPercentage(loan, jsonCommand
-                        .bigDecimalValueOfParameterNamed(RescheduleLoansApiConstants.newFixedPrincipalPercentagePerInstallment));
-            }
-
-            // check if the parameter is in the JsonCommand object
-            if (jsonCommand.hasParameter(RescheduleLoansApiConstants.submittedOnDateParamName)) {
-                // create a LocalDate object from the "submittedOnDate" Date
-                // string
-                submittedOnDate = jsonCommand.localDateValueOfParameterNamed(RescheduleLoansApiConstants.submittedOnDateParamName);
-            }
-
-            // initially set the value to null
-            LocalDate rescheduleFromDate = null;
-
-            // start point of the rescheduling exercise
-            Integer rescheduleFromInstallment = null;
-
-            // initially set the value to null
-            LocalDate adjustedDueDate = null;
-
-            // check if the parameter is in the JsonCommand object
-            if (jsonCommand.hasParameter(RescheduleLoansApiConstants.rescheduleFromDateParamName)) {
-                // create a LocalDate object from the "rescheduleFromDate" Date
-                // string
-                LocalDate localDate = jsonCommand.localDateValueOfParameterNamed(RescheduleLoansApiConstants.rescheduleFromDateParamName);
-
-                if (localDate != null) {
-                    // get installment by due date
-                    LoanRepaymentScheduleInstallment installment = loan.getRepaymentScheduleInstallment(localDate);
-                    rescheduleFromInstallment = installment.getInstallmentNumber();
-
-                    // update the value of the "rescheduleFromDate" variable
-                    rescheduleFromDate = localDate;
-                }
-            }
-
-            if (jsonCommand.hasParameter(RescheduleLoansApiConstants.adjustedDueDateParamName)) {
-                // create a LocalDate object from the "adjustedDueDate" Date
-                // string
-                adjustedDueDate = jsonCommand.localDateValueOfParameterNamed(RescheduleLoansApiConstants.adjustedDueDateParamName);
-            }
-
-            // Get repayment frequency and repayment every parameters
-            final Integer repaymentEvery = jsonCommand.integerValueOfParameterNamed(RescheduleLoansApiConstants.repaymentEveryParamName);
-            final Integer repaymentFrequencyType = jsonCommand.integerValueOfParameterNamed(RescheduleLoansApiConstants.repaymentFrequencyTypeParamName);
-            final Boolean preserveLoanTermDuration = jsonCommand.booleanPrimitiveValueOfParameterNamed(RescheduleLoansApiConstants.preserveLoanTermDurationParamName);
-
-            final Boolean recalculateEvenIfObligationsMet = jsonCommand
-                    .booleanObjectValueOfParameterNamed(RescheduleLoansApiConstants.recalculateEvenIfObligationsMetParamName);
-
-            final LoanRescheduleRequest loanRescheduleRequest = LoanRescheduleRequest.instance(loan,
-                    LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue(), rescheduleFromInstallment, rescheduleFromDate,
-                    recalculateInterest, rescheduleReasonCodeValue, rescheduleReasonComment, submittedOnDate,
-                    this.platformSecurityContext.authenticatedUser(), null, null, null, null);
-            loanRescheduleRequest.setRecalculateEvenIfObligationsMet(Boolean.TRUE.equals(recalculateEvenIfObligationsMet));
-
-            // update reschedule request to term variations mapping
-            List<LoanRescheduleRequestToTermVariationMapping> loanRescheduleRequestToTermVariationMappings = new ArrayList<>();
-            final Boolean isActive = false;
-            final boolean isSpecificToInstallment = false;
-            BigDecimal decimalValue = null;
-            LocalDate dueDate = null;
-            // create term variations for flat and declining balance loans
-            createLoanTermVariationsForRegularLoans(loan, graceOnPrincipal, graceOnInterest, extraTerms, interestRate, rescheduleFromDate,
-                    adjustedDueDate, loanRescheduleRequest, loanRescheduleRequestToTermVariationMappings, isActive, isSpecificToInstallment,
-                    decimalValue, dueDate, endDate, emi, newPrincipalDueFixedAmount, repaymentEvery, repaymentFrequencyType, preserveLoanTermDuration);
-
-            // create a new entry in the m_loan_reschedule_request table
-            // read optional parameter from request
-            final JsonElement chargeHandlingObject = jsonCommand.jsonElement(RescheduleLoansApiConstants.overdueChargeHandlingParamName);
-
-            final JsonObject chargeHandlingjson = chargeHandlingObject.getAsJsonObject();
-
-            String chargeHandlingParam = chargeHandlingjson.get("name").getAsString();
-
-            String chargeHandlingEnum;
-
-            if (RescheduleLoansApiConstants.IGNORE_CHARGES.equalsIgnoreCase(chargeHandlingParam))
-                chargeHandlingEnum = "IGNORE";
-            else if  (RescheduleLoansApiConstants.CARRY_CHARGES_FORWARD.equalsIgnoreCase(chargeHandlingParam))
-                chargeHandlingEnum = "CARRY";
-            else chargeHandlingEnum = "";
-
-
-            ChargeHandlingOption chargeHandling = ChargeHandlingOption.fromString(chargeHandlingEnum);
-
-            Long carryForwardChargeId = jsonCommand.longValueOfParameterNamed(
-                    RescheduleLoansApiConstants.carryForwardChargeIdParamName);
-            LocalDate carryForwardChargeDueDate = jsonCommand.localDateValueOfParameterNamed(
-                    RescheduleLoansApiConstants.carryForwardChargeDueDateParamName);
-
-            loanRescheduleRequest.setChargeHandling(chargeHandling);
-            loanRescheduleRequest.setCarryForwardChargeId(carryForwardChargeId);
-            loanRescheduleRequest.setCarryForwardChargeDueDate(carryForwardChargeDueDate);
-
-            // Set the repayment frequency and every fields
-            if (repaymentEvery != null) {
-                loanRescheduleRequest.setRepaymentEvery(repaymentEvery);
-            }
-            if (repaymentFrequencyType != null) {
-                loanRescheduleRequest.setRepaymentFrequencyType(repaymentFrequencyType);
-            }
-            if (preserveLoanTermDuration != null) {
-                loanRescheduleRequest.setPreserveLoanTermDuration(preserveLoanTermDuration);
-            }
-
+            final LoanRescheduleRequest loanRescheduleRequest = buildRequest(jsonCommand, loan, true);
             this.loanRescheduleRequestRepository.saveAndFlush(loanRescheduleRequest);
 
             return new CommandProcessingResultBuilder().withCommandId(jsonCommand.commandId()).withEntityId(loanRescheduleRequest.getId())
@@ -334,13 +194,204 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         }
     }
 
+    @Override
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public BigDecimal projectTotalOutstanding(final JsonCommand jsonCommand, final boolean preserveApprovedDueDates) {
+        TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+        this.entityManager.setFlushMode(FlushModeType.COMMIT);
+
+        final Long loanId = jsonCommand.longValueOfParameterNamed(RescheduleLoansApiConstants.loanIdParamName);
+        this.loanRepositoryWrapper.findOneForUpdate(loanId);
+        final Loan loan = this.loanAssembler.assembleFrom(loanId);
+        final LoanRescheduleRequest request = buildRequest(jsonCommand, loan, false);
+        final JsonObject approvalParameters = new JsonObject();
+        final DateTimeFormatter dateFormatter = DateTimeFormatter.ofPattern(jsonCommand.dateFormat()).withLocale(jsonCommand.extractLocale());
+        approvalParameters.addProperty(RescheduleLoansApiConstants.approvedOnDateParam,
+                DateUtils.getLocalDateOfTenant().format(dateFormatter));
+        approvalParameters.addProperty(RescheduleLoansApiConstants.localeParamName, jsonCommand.locale());
+        approvalParameters.addProperty(RescheduleLoansApiConstants.dateFormatParamName, jsonCommand.dateFormat());
+        final JsonCommand approvalCommand = JsonCommand.fromExistingCommand(jsonCommand, approvalParameters);
+        this.loanRescheduleRequestDataValidator.validateForApproveAction(approvalCommand, request);
+        calculateReschedule(request, jsonCommand, null, preserveApprovedDueDates);
+        return loan.getSummary().getTotalOutstanding();
+    }
+
+    private LoanRescheduleRequest buildRequest(final JsonCommand jsonCommand, final Loan loan, final boolean authenticateSubmitter) {
+        // validate the request in the JsonCommand object passed as
+        // parameter
+        this.loanRescheduleRequestDataValidator.validateForCreateAction(jsonCommand, loan);
+
+        // get the reschedule reason code value id from the JsonCommand
+        // object
+        final Long rescheduleReasonId = jsonCommand.longValueOfParameterNamed(RescheduleLoansApiConstants.rescheduleReasonIdParamName);
+
+        // use the reschedule reason code value id to get a CodeValue entity
+        // object
+        final CodeValue rescheduleReasonCodeValue = this.codeValueRepositoryWrapper.findOneWithNotFoundDetection(rescheduleReasonId);
+
+        // get the grace on principal integer value from the JsonCommand
+        // object
+        final Integer graceOnPrincipal = jsonCommand
+                .integerValueOfParameterNamed(RescheduleLoansApiConstants.graceOnPrincipalParamName);
+
+        // get the grace on interest integer value from the JsonCommand
+        // object
+        final Integer graceOnInterest = jsonCommand.integerValueOfParameterNamed(RescheduleLoansApiConstants.graceOnInterestParamName);
+
+        // get the extra terms to be added at the end of the new schedule
+        // from the JsonCommand object
+        final Integer extraTerms = jsonCommand.integerValueOfParameterNamed(RescheduleLoansApiConstants.extraTermsParamName);
+
+        // get the new interest rate that would be applied to the new loan
+        // schedule
+        final BigDecimal interestRate = jsonCommand
+                .bigDecimalValueOfParameterNamed(RescheduleLoansApiConstants.newInterestRateParamName);
+
+        // get the reschedule reason comment text from the JsonCommand
+        // object
+        final String rescheduleReasonComment = jsonCommand
+                .stringValueOfParameterNamed(RescheduleLoansApiConstants.rescheduleReasonCommentParamName);
+
+        // get the recalculate interest option
+        final Boolean recalculateInterest = jsonCommand
+                .booleanObjectValueOfParameterNamed(RescheduleLoansApiConstants.recalculateInterestParamName);
+
+        final LocalDate endDate = jsonCommand.localDateValueOfParameterNamed(RescheduleLoansApiConstants.endDateParamName);
+        final BigDecimal emi = jsonCommand.bigDecimalValueOfParameterNamed(RescheduleLoansApiConstants.emiParamName);
+
+        // initialize set the value to null
+        LocalDate submittedOnDate = null;
+
+        BigDecimal newPrincipalDueFixedAmount = null;
+
+        if (jsonCommand.hasParameter(RescheduleLoansApiConstants.newPrincipalDueFixedAmount)) {
+
+            newPrincipalDueFixedAmount = jsonCommand
+                    .bigDecimalValueOfParameterNamed(RescheduleLoansApiConstants.newPrincipalDueFixedAmount);
+        } else if (jsonCommand.hasParameter(RescheduleLoansApiConstants.newFixedPrincipalPercentagePerInstallment)) {
+            newPrincipalDueFixedAmount = fixedPrincipalAmountFromPercentage(loan, jsonCommand
+                    .bigDecimalValueOfParameterNamed(RescheduleLoansApiConstants.newFixedPrincipalPercentagePerInstallment));
+        }
+
+        // check if the parameter is in the JsonCommand object
+        if (jsonCommand.hasParameter(RescheduleLoansApiConstants.submittedOnDateParamName)) {
+            // create a LocalDate object from the "submittedOnDate" Date
+            // string
+            submittedOnDate = jsonCommand.localDateValueOfParameterNamed(RescheduleLoansApiConstants.submittedOnDateParamName);
+        }
+
+        // initially set the value to null
+        LocalDate rescheduleFromDate = null;
+
+        // start point of the rescheduling exercise
+        Integer rescheduleFromInstallment = null;
+
+        // initially set the value to null
+        LocalDate adjustedDueDate = null;
+
+        // check if the parameter is in the JsonCommand object
+        if (jsonCommand.hasParameter(RescheduleLoansApiConstants.rescheduleFromDateParamName)) {
+            // create a LocalDate object from the "rescheduleFromDate" Date
+            // string
+            LocalDate localDate = jsonCommand.localDateValueOfParameterNamed(RescheduleLoansApiConstants.rescheduleFromDateParamName);
+
+            if (localDate != null) {
+                // get installment by due date
+                LoanRepaymentScheduleInstallment installment = loan.getRepaymentScheduleInstallment(localDate);
+
+                if (installment != null) {
+                    rescheduleFromInstallment = installment.getInstallmentNumber();
+                } else {
+                    // CGLT-857: DB column reschedule_from_installment is NOT NULL — derive next installment.
+                    rescheduleFromInstallment = RescheduleFromInstallmentResolver
+                            .resolveInstallmentNumber(loan.getRepaymentScheduleInstallments(), localDate)
+                            .orElseThrow(LoanRescheduleRequestWritePlatformServiceImpl::installmentDoesNotExistValidationException);
+                }
+
+                // update the value of the "rescheduleFromDate" variable
+                rescheduleFromDate = localDate;
+            }
+        }
+
+        if (jsonCommand.hasParameter(RescheduleLoansApiConstants.adjustedDueDateParamName)) {
+            // create a LocalDate object from the "adjustedDueDate" Date
+            // string
+            adjustedDueDate = jsonCommand.localDateValueOfParameterNamed(RescheduleLoansApiConstants.adjustedDueDateParamName);
+        }
+
+        // Get repayment frequency and repayment every parameters
+        final Integer repaymentEvery = jsonCommand.integerValueOfParameterNamed(RescheduleLoansApiConstants.repaymentEveryParamName);
+        final Integer repaymentFrequencyType = jsonCommand.integerValueOfParameterNamed(RescheduleLoansApiConstants.repaymentFrequencyTypeParamName);
+        final Boolean preserveLoanTermDuration = jsonCommand.booleanPrimitiveValueOfParameterNamed(RescheduleLoansApiConstants.preserveLoanTermDurationParamName);
+
+        final Boolean recalculateEvenIfObligationsMet = jsonCommand
+                .booleanObjectValueOfParameterNamed(RescheduleLoansApiConstants.recalculateEvenIfObligationsMetParamName);
+
+        final LoanRescheduleRequest loanRescheduleRequest = LoanRescheduleRequest.instance(loan,
+                LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue(), rescheduleFromInstallment, rescheduleFromDate,
+                recalculateInterest, rescheduleReasonCodeValue, rescheduleReasonComment, submittedOnDate,
+                authenticateSubmitter ? this.platformSecurityContext.authenticatedUser() : null, null, null, null, null);
+        loanRescheduleRequest.setRecalculateEvenIfObligationsMet(Boolean.TRUE.equals(recalculateEvenIfObligationsMet));
+
+        // update reschedule request to term variations mapping
+        List<LoanRescheduleRequestToTermVariationMapping> loanRescheduleRequestToTermVariationMappings = new ArrayList<>();
+        final Boolean isActive = false;
+        final boolean isSpecificToInstallment = false;
+        BigDecimal decimalValue = null;
+        LocalDate dueDate = null;
+        // create term variations for flat and declining balance loans
+        createLoanTermVariationsForRegularLoans(loan, graceOnPrincipal, graceOnInterest, extraTerms, interestRate, rescheduleFromDate,
+                adjustedDueDate, loanRescheduleRequest, loanRescheduleRequestToTermVariationMappings, isActive, isSpecificToInstallment,
+                decimalValue, dueDate, endDate, emi, newPrincipalDueFixedAmount, repaymentEvery, repaymentFrequencyType);
+
+        // read optional parameter from request
+        final JsonElement chargeHandlingObject = jsonCommand.jsonElement(RescheduleLoansApiConstants.overdueChargeHandlingParamName);
+        if (chargeHandlingObject != null && !chargeHandlingObject.isJsonNull()) {
+            final JsonObject chargeHandlingjson = chargeHandlingObject.getAsJsonObject();
+
+            String chargeHandlingParam = chargeHandlingjson.get("name").getAsString();
+
+            String chargeHandlingEnum;
+
+            if (RescheduleLoansApiConstants.IGNORE_CHARGES.equalsIgnoreCase(chargeHandlingParam)) {
+                chargeHandlingEnum = "IGNORE";
+            } else if (RescheduleLoansApiConstants.CARRY_CHARGES_FORWARD.equalsIgnoreCase(chargeHandlingParam)) {
+                chargeHandlingEnum = "CARRY";
+            } else {
+                chargeHandlingEnum = "";
+            }
+
+            ChargeHandlingOption chargeHandling = ChargeHandlingOption.fromString(chargeHandlingEnum);
+
+            Long carryForwardChargeId = jsonCommand.longValueOfParameterNamed(
+                    RescheduleLoansApiConstants.carryForwardChargeIdParamName);
+            LocalDate carryForwardChargeDueDate = jsonCommand.localDateValueOfParameterNamed(
+                    RescheduleLoansApiConstants.carryForwardChargeDueDateParamName);
+
+            loanRescheduleRequest.setChargeHandling(chargeHandling);
+            loanRescheduleRequest.setCarryForwardChargeId(carryForwardChargeId);
+            loanRescheduleRequest.setCarryForwardChargeDueDate(carryForwardChargeDueDate);
+        }
+
+        // Set the repayment frequency and every fields
+        if (repaymentEvery != null) {
+            loanRescheduleRequest.setRepaymentEvery(repaymentEvery);
+        }
+        if (repaymentFrequencyType != null) {
+            loanRescheduleRequest.setRepaymentFrequencyType(repaymentFrequencyType);
+        }
+        if (preserveLoanTermDuration != null) {
+            loanRescheduleRequest.setPreserveLoanTermDuration(preserveLoanTermDuration);
+        }
+        return loanRescheduleRequest;
+    }
+
     private void createLoanTermVariationsForRegularLoans(final Loan loan, final Integer graceOnPrincipal, final Integer graceOnInterest,
             final Integer extraTerms, final BigDecimal interestRate, LocalDate rescheduleFromDate, LocalDate adjustedDueDate,
             final LoanRescheduleRequest loanRescheduleRequest,
             List<LoanRescheduleRequestToTermVariationMapping> loanRescheduleRequestToTermVariationMappings, final Boolean isActive,
             final boolean isSpecificToInstallment, BigDecimal decimalValue, LocalDate dueDate, LocalDate endDate, final BigDecimal emi,
-            final BigDecimal newPrincipalDueFixedAmount, final Integer repaymentEvery, final Integer repaymentFrequencyType,
-            final Boolean preserveLoanTermDuration) {
+            final BigDecimal newPrincipalDueFixedAmount, final Integer repaymentEvery, final Integer repaymentFrequencyType) {
 
         if (rescheduleFromDate != null && endDate != null && emi != null) {
             createEMIVariation(loan, rescheduleFromDate, loanRescheduleRequest, loanRescheduleRequestToTermVariationMappings, isActive,
@@ -355,7 +406,11 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         if (rescheduleFromDate != null && adjustedDueDate != null) {
             LoanTermVariations parent = null;
             final Integer termType = LoanTermVariationType.DUE_DATE.getValue();
-            createLoanTermVariations(loanRescheduleRequest, termType, loan, rescheduleFromDate, adjustedDueDate,
+            LocalDate originalDueDate = loan.fetchRepaymentScheduleInstallment(
+                    RescheduleFromInstallmentResolver.resolveInstallmentNumber(loan.getRepaymentScheduleInstallments(), rescheduleFromDate)
+                            .orElseThrow(LoanRescheduleRequestWritePlatformServiceImpl::installmentDoesNotExistValidationException))
+                    .getDueDate();
+            createLoanTermVariations(loanRescheduleRequest, termType, loan, originalDueDate, adjustedDueDate,
                     loanRescheduleRequestToTermVariationMappings, isActive, isSpecificToInstallment, decimalValue, parent);
         }
 
@@ -388,7 +443,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
                     parent);
         }
 
-        if (rescheduleFromDate != null && extraTerms != null) {
+        if (rescheduleFromDate != null && extraTerms != null && extraTerms != 0) {
             LoanTermVariations parent = null;
             final Integer termType = LoanTermVariationType.EXTEND_REPAYMENT_PERIOD.getValue();
             createLoanTermVariations(loanRescheduleRequest, termType, loan, rescheduleFromDate, dueDate,
@@ -396,11 +451,13 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
                     parent);
         }
 
+        // The new cadence applies as soon as the adjusted installment is generated.
+        final LocalDate frequencyEffectiveDate = adjustedDueDate == null ? rescheduleFromDate : adjustedDueDate;
         // Create term variations for repayment every and repayment frequency type
         if (rescheduleFromDate != null && repaymentEvery != null) {
             LoanTermVariations parent = null;
             final Integer termType = LoanTermVariationType.REPAYMENT_EVERY.getValue();
-            createLoanTermVariations(loanRescheduleRequest, termType, loan, rescheduleFromDate, dueDate,
+            createLoanTermVariations(loanRescheduleRequest, termType, loan, frequencyEffectiveDate, dueDate,
                     loanRescheduleRequestToTermVariationMappings, isActive, isSpecificToInstallment, BigDecimal.valueOf(repaymentEvery),
                     parent);
         }
@@ -408,46 +465,40 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         if (rescheduleFromDate != null && repaymentFrequencyType != null) {
             LoanTermVariations parent = null;
             final Integer termType = LoanTermVariationType.REPAYMENT_FREQUENCY.getValue();
-            createLoanTermVariations(loanRescheduleRequest, termType, loan, rescheduleFromDate, dueDate,
+            createLoanTermVariations(loanRescheduleRequest, termType, loan, frequencyEffectiveDate, dueDate,
                     loanRescheduleRequestToTermVariationMappings, isActive, isSpecificToInstallment, BigDecimal.valueOf(repaymentFrequencyType),
                     parent);
         }
 
-        // If preserveLoanTermDuration is true and frequency is changing, calculate and apply new number of repayments
-        if (preserveLoanTermDuration != null && preserveLoanTermDuration && repaymentEvery != null && repaymentFrequencyType != null) {
-            final Integer originalRepaymentEvery = loan.repaymentScheduleDetail().getRepayEvery();
-            final Integer originalRepaymentFrequencyType = loan.repaymentScheduleDetail().getRepaymentPeriodFrequencyType() != null
-                    ? loan.repaymentScheduleDetail().getRepaymentPeriodFrequencyType().getValue() : null;
-            final Integer originalNumberOfRepayments = loan.getNumberOfRepayments();
-
-            if (originalRepaymentEvery != null && originalRepaymentFrequencyType != null && originalNumberOfRepayments != null) {
-                final Integer newNumberOfRepayments = LoanApplicationTerms.calculateNumberOfRepaymentsForFrequencyChange(
-                        originalRepaymentEvery,
-                        loan.repaymentScheduleDetail().getRepaymentPeriodFrequencyType(),
-                        repaymentEvery,
-                        org.apache.fineract.portfolio.common.domain.PeriodFrequencyType.fromInt(repaymentFrequencyType),
-                        originalNumberOfRepayments);
-
-                if (newNumberOfRepayments != null && !newNumberOfRepayments.equals(originalNumberOfRepayments)) {
-                    // Calculate the difference and create an EXTEND_REPAYMENT_PERIOD variation only when
-                    // the new number of repayments is GREATER than the original (i.e. loan is being extended).
-                    // When the frequency increases (e.g. monthly → weekly) the difference is negative;
-                    // passing a negative value to EXTEND_REPAYMENT_PERIOD produces undefined schedule behaviour,
-                    // so we skip it — the reduced repayment count is already captured by the REPAYMENT_EVERY /
-                    // REPAYMENT_FREQUENCY term variations applied above.
-                    final Integer termsDifference = newNumberOfRepayments - originalNumberOfRepayments;
-                    if (termsDifference > 0) {
-                        LoanTermVariations parent = null;
-                        final Integer termType = LoanTermVariationType.EXTEND_REPAYMENT_PERIOD.getValue();
-                        createLoanTermVariations(loanRescheduleRequest, termType, loan, rescheduleFromDate, dueDate,
-                                loanRescheduleRequestToTermVariationMappings, isActive, isSpecificToInstallment,
-                                BigDecimal.valueOf(termsDifference), parent);
-                    }
-                }
-            }
-        }
-
         loanRescheduleRequest.updateLoanRescheduleRequestToTermVariationMappings(loanRescheduleRequestToTermVariationMappings);
+    }
+
+    /**
+     * Persist repayment cadence on {@code m_loan} so Account Detail matches the approved schedule (not stale product
+     * fields after a frequency reschedule).
+     */
+    void syncLoanRepaymentCadenceFromRescheduleRequest(final Loan loan, final LoanRescheduleRequest loanRescheduleRequest) {
+        if (loan == null || loanRescheduleRequest == null || loan.repaymentScheduleDetail() == null) {
+            return;
+        }
+        if (loanRescheduleRequest.getRepaymentEvery() != null) {
+            loan.repaymentScheduleDetail().setRepayEvery(loanRescheduleRequest.getRepaymentEvery());
+        }
+        if (loanRescheduleRequest.getRepaymentFrequencyType() != null) {
+            loan.repaymentScheduleDetail().setRepaymentPeriodFrequencyType(
+                    org.apache.fineract.portfolio.common.domain.PeriodFrequencyType.fromInt(loanRescheduleRequest.getRepaymentFrequencyType()));
+        }
+        syncLoanRepaymentCount(loan);
+    }
+
+    private void syncLoanRepaymentCount(final Loan loan) {
+        final List<LoanRepaymentScheduleInstallment> installments = loan.getRepaymentScheduleInstallments();
+        if (installments != null && !installments.isEmpty()) {
+            loan.updateNumberOfRepayments((int) installments.stream()
+                    .filter(installment -> loan.getExpectedMaturityDate() == null
+                            || !installment.getDueDate().isAfter(loan.getExpectedMaturityDate()))
+                    .count());
+        }
     }
 
     private void createEMIVariation(Loan loan, LocalDate rescheduleFromDate, LoanRescheduleRequest loanRescheduleRequest,
@@ -501,15 +552,28 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         return loanTermVariation;
     }
 
+    private LoanRescheduleRequest lockRequestForDecision(final Long requestId) {
+        final Long loanId = this.loanRescheduleRequestRepository.findLoanIdByRequestId(requestId)
+                .orElseThrow(() -> new LoanRescheduleRequestNotFoundException(requestId));
+        // Create, approve and reject acquire the same loan lock before locking requests.
+        this.loanRepositoryWrapper.findOneForUpdate(loanId);
+        return this.loanRescheduleRequestRepository.findRequestForUpdate(requestId)
+                .orElseThrow(() -> new LoanRescheduleRequestNotFoundException(requestId));
+    }
+
     @Override
     @Transactional
-    public CommandProcessingResult approve(JsonCommand jsonCommand) {
+    public CommandProcessingResult approve(final JsonCommand jsonCommand) {
+        return approve(jsonCommand, false);
+    }
 
+    @Override
+    @Transactional
+    public CommandProcessingResult approve(final JsonCommand jsonCommand, final boolean preserveApprovedDueDates) {
         try {
             final Long loanRescheduleRequestId = jsonCommand.entityId();
 
-            final LoanRescheduleRequest loanRescheduleRequest = this.loanRescheduleRequestRepository.findById(loanRescheduleRequestId)
-                    .orElseThrow(() -> new LoanRescheduleRequestNotFoundException(loanRescheduleRequestId));
+            final LoanRescheduleRequest loanRescheduleRequest = lockRequestForDecision(loanRescheduleRequestId);
 
             // validate the request in the JsonCommand object passed as
             // parameter
@@ -528,93 +592,15 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             changes.put("approvedByUserId", appUser.getId());
 
             Loan loan = loanRescheduleRequest.getLoan();
+            changes.put("previousRepaymentSchedule", repaymentScheduleAuditSnapshot(loan));
             final List<Long> existingTransactionIds = new ArrayList<>(loan.findExistingTransactionIds());
             final List<Long> existingReversedTransactionIds = new ArrayList<>(loan.findExistingReversedTransactionIds());
 
-            final ChargeHandlingOption chargeHandling = loanRescheduleRequest.getChargeHandling();
-            final BigDecimal totalChargesOutstanding = sumOutstandingOverdueCharges(loan, loanRescheduleRequest.getRescheduleFromDate());
-
-            ScheduleGeneratorDTO scheduleGeneratorDTO = this.loanUtilService.buildScheduleGeneratorDTO(loan,
-                    loanRescheduleRequest.getRescheduleFromDate());
-
-            Collection<LoanRepaymentScheduleHistory> loanRepaymentScheduleHistoryList = this.loanScheduleHistoryWritePlatformService
+            final Collection<LoanRepaymentScheduleHistory> loanRepaymentScheduleHistoryList = this.loanScheduleHistoryWritePlatformService
                     .createLoanScheduleArchive(loan.getRepaymentScheduleInstallments(), loan, loanRescheduleRequest);
 
-            final LoanApplicationTerms loanApplicationTerms = loan.constructLoanApplicationTerms(scheduleGeneratorDTO);
-
-            LocalDate rescheduleFromDate = null;
-            Set<LoanTermVariations> activeLoanTermVariations = loan.getActiveLoanTermVariations();
-            LoanTermVariations dueDateVariationInCurrentRequest = loanRescheduleRequest.getDueDateTermVariationIfExists();
-            if (dueDateVariationInCurrentRequest != null && activeLoanTermVariations != null) {
-                LocalDate fromScheduleDate = dueDateVariationInCurrentRequest.fetchTermApplicaDate();
-                LocalDate currentScheduleDate = fromScheduleDate;
-                LocalDate modifiedScheduleDate = dueDateVariationInCurrentRequest.fetchDateValue();
-                Map<LocalDate, LocalDate> changeMap = new HashMap<>();
-                changeMap.put(currentScheduleDate, modifiedScheduleDate);
-                for (LoanTermVariations activeLoanTermVariation : activeLoanTermVariations) {
-                    if (activeLoanTermVariation.getTermType().isDueDateVariation()
-                            && activeLoanTermVariation.fetchDateValue().equals(dueDateVariationInCurrentRequest.fetchTermApplicaDate())) {
-                        activeLoanTermVariation.markAsInactive();
-                        rescheduleFromDate = activeLoanTermVariation.fetchTermApplicaDate();
-                        dueDateVariationInCurrentRequest.setTermApplicableFrom(rescheduleFromDate);
-                    } else if (!activeLoanTermVariation.fetchTermApplicaDate().isBefore(fromScheduleDate)) {
-                        while (currentScheduleDate.isBefore(activeLoanTermVariation.fetchTermApplicaDate())) {
-                            currentScheduleDate = this.scheduledDateGenerator.generateNextRepaymentDate(currentScheduleDate,
-                                    loanApplicationTerms, false);
-                            modifiedScheduleDate = this.scheduledDateGenerator.generateNextRepaymentDate(modifiedScheduleDate,
-                                    loanApplicationTerms, false);
-                            changeMap.put(currentScheduleDate, modifiedScheduleDate);
-                        }
-                        if (changeMap.containsKey(activeLoanTermVariation.fetchTermApplicaDate())) {
-                            activeLoanTermVariation.setTermApplicableFrom(changeMap.get(activeLoanTermVariation.fetchTermApplicaDate()));
-                        }
-                    }
-                }
-            }
-            if (rescheduleFromDate == null) {
-                rescheduleFromDate = loanRescheduleRequest.getRescheduleFromDate();
-            }
-            for (LoanRescheduleRequestToTermVariationMapping mapping : loanRescheduleRequest
-                    .getLoanRescheduleRequestToTermVariationMappings()) {
-                mapping.getLoanTermVariations().updateIsActive(true);
-            }
-            applyInterestRateChangeToLoan(loan, loanRescheduleRequest, loanApplicationTerms);
-            BigDecimal annualNominalInterestRate = null;
-            List<LoanTermVariationsData> loanTermVariations = new ArrayList<>();
-            loan.constructLoanTermVariations(scheduleGeneratorDTO.getFloatingRateDTO(), annualNominalInterestRate, loanTermVariations);
-            loanApplicationTerms.getLoanTermVariations().setExceptionData(loanTermVariations);
-
-            /*
-             * for (LoanTermVariationsData loanTermVariation :
-             * loanApplicationTerms.getLoanTermVariations().getDueDateVariation( )) { if
-             * (rescheduleFromDate.isBefore(loanTermVariation. getTermApplicableFrom())) { LocalDate applicableDate =
-             * this.scheduledDateGenerator.generateNextRepaymentDate( rescheduleFromDate, loanApplicationTerms, false,
-             * loanApplicationTerms.getHolidayDetailDTO()); if
-             * (loanTermVariation.getTermApplicableFrom().equals(applicableDate) ) { LocalDate adjustedDate =
-             * this.scheduledDateGenerator.generateNextRepaymentDate( adjustedApplicableDate, loanApplicationTerms,
-             * false, loanApplicationTerms.getHolidayDetailDTO());
-             * loanTermVariation.setApplicableFromDate(adjustedDate); } } }
-             */
-
-            final RoundingMode roundingMode = MoneyHelper.getRoundingMode();
-            final MathContext mathContext = new MathContext(8, roundingMode);
-            final LoanRepaymentScheduleTransactionProcessor loanRepaymentScheduleTransactionProcessor = this.loanRepaymentScheduleTransactionProcessorFactory
-                    .determineProcessor(loan.transactionProcessingStrategy());
-            final LoanScheduleGenerator loanScheduleGenerator = this.loanScheduleFactory.create(loanApplicationTerms.getInterestMethod());
-            final LoanLifecycleStateMachine loanLifecycleStateMachine = null;
-            loan.setHelpers(loanLifecycleStateMachine, this.loanSummaryWrapper, this.loanRepaymentScheduleTransactionProcessorFactory);
-            final LoanScheduleDTO loanScheduleDTO = loanScheduleGenerator.rescheduleNextInstallments(mathContext, loanApplicationTerms, loan,
-                    loanApplicationTerms.getHolidayDetailDTO(), loanRepaymentScheduleTransactionProcessor, rescheduleFromDate);
-
-            // Either the installments got recalculated or the model
-            if (loanScheduleDTO.getInstallments() != null) {
-                loan.updateLoanSchedule(loanScheduleDTO.getInstallments());
-            } else {
-                loan.updateLoanSchedule(loanScheduleDTO.getLoanScheduleModel());
-            }
-            loan.repairOrInactivateBrokenOverdueInstallmentCharges();
-            loan.recalculateAllCharges();
-            ChangedTransactionDetail changedTransactionDetail = loan.processTransactions();
+            final RescheduleCalculation calculation = calculateReschedule(loanRescheduleRequest, jsonCommand, changes, preserveApprovedDueDates);
+            final ChangedTransactionDetail changedTransactionDetail = calculation.changedTransactions();
 
             this.loanRepaymentScheduleHistoryRepository.saveAll(loanRepaymentScheduleHistoryList);
 
@@ -624,15 +610,10 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             // update the status of the request
             loanRescheduleRequest.approve(appUser, approvedOnDate);
 
-            if (chargeHandling == ChargeHandlingOption.CARRY) {
-                inactivateOutstandingOverdueCharges(loan, loanRescheduleRequest.getRescheduleFromDate());
-                Long carryForwardChargeDefId = loanRescheduleRequest.getCarryForwardChargeId();
-                createCarryForwardCharge(loan, carryForwardChargeDefId, loanRescheduleRequest.getCarryForwardChargeDueDate(), jsonCommand,
-                        totalChargesOutstanding);
+            if (calculation.carryForwardCharge() != null) {
+                this.loanChargeRepository.saveAndFlush(calculation.carryForwardCharge());
+                loanRescheduleRequest.setCreatedCarryForwardChargeId(calculation.carryForwardCharge().getId());
             }
-
-            // clear arrears if any, the job will rerun to update the loan arrears state
-            this.jdbcTemplate.update("DELETE FROM m_loan_arrears_aging WHERE loan_id = ?", loan.getId());
 
             // update the loan object
             loan = saveAndFlushLoanWithDataIntegrityViolationChecks(loan);
@@ -646,10 +627,13 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
                     this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
                 }
             }
-            rebuildTransactionChargePaymentLinesForJournal(loan);
+            prepareTransactionChargePaymentLinesForJournal(loan, existingTransactionIds, existingReversedTransactionIds,
+                    calculation.chargePaymentSnapshots());
             postJournalEntries(loan, existingTransactionIds, existingReversedTransactionIds);
 
             this.loanAccountDomainService.recalculateAccruals(loan, true);
+            this.loanRescheduleRequestRepository.flush();
+            this.loanArrearsAgingService.refreshLoanArrearsAgeingDetails(loan);
 
             return new CommandProcessingResultBuilder().withCommandId(jsonCommand.commandId()).withEntityId(loanRescheduleRequestId)
                     .withLoanId(loanRescheduleRequest.getLoan().getId()).with(changes).withClientId(loan.getClientId())
@@ -664,6 +648,183 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             return CommandProcessingResult.empty();
         }
     }
+
+    private record RescheduleCalculation(ChangedTransactionDetail changedTransactions,
+            Map<Long, List<ChargePaymentLineSnapshot>> chargePaymentSnapshots, LoanCharge carryForwardCharge) {}
+
+    private RescheduleCalculation calculateReschedule(final LoanRescheduleRequest loanRescheduleRequest, final JsonCommand jsonCommand,
+            final Map<String, Object> changes, final boolean preserveApprovedDueDates) {
+        final Loan loan = loanRescheduleRequest.getLoan();
+        final List<LocalDate> approvedDueDates = preserveApprovedDueDates ? loan.getContractualRepaymentDueDates() : List.of();
+        final ChargeHandlingOption chargeHandling = loanRescheduleRequest.getChargeHandling();
+        final BigDecimal totalChargesOutstanding = sumOutstandingOverdueCharges(loan, loanRescheduleRequest.getRescheduleFromDate());
+
+        final ScheduleGeneratorDTO scheduleGeneratorDTO = this.loanUtilService.buildScheduleGeneratorDTO(loan,
+                loanRescheduleRequest.getRescheduleFromDate());
+
+        final LoanApplicationTerms loanApplicationTerms = loan.constructLoanApplicationTerms(scheduleGeneratorDTO);
+
+        LocalDate rescheduleFromDate = null;
+        Set<LoanTermVariations> activeLoanTermVariations = loan.getActiveLoanTermVariations();
+        LoanTermVariations dueDateVariationInCurrentRequest = loanRescheduleRequest.getDueDateTermVariationIfExists();
+        if (dueDateVariationInCurrentRequest != null && activeLoanTermVariations != null) {
+            LocalDate fromScheduleDate = dueDateVariationInCurrentRequest.fetchTermApplicaDate();
+            LocalDate currentScheduleDate = fromScheduleDate;
+            LocalDate modifiedScheduleDate = dueDateVariationInCurrentRequest.fetchDateValue();
+            Map<LocalDate, LocalDate> changeMap = new HashMap<>();
+            changeMap.put(currentScheduleDate, modifiedScheduleDate);
+            for (LoanTermVariations activeLoanTermVariation : activeLoanTermVariations) {
+                if (activeLoanTermVariation.getTermType().isDueDateVariation()
+                        && activeLoanTermVariation.fetchDateValue().equals(dueDateVariationInCurrentRequest.fetchTermApplicaDate())) {
+                    activeLoanTermVariation.markAsInactive();
+                    rescheduleFromDate = activeLoanTermVariation.fetchTermApplicaDate();
+                    dueDateVariationInCurrentRequest.setTermApplicableFrom(rescheduleFromDate);
+                } else if (!activeLoanTermVariation.fetchTermApplicaDate().isBefore(fromScheduleDate)) {
+                    while (currentScheduleDate.isBefore(activeLoanTermVariation.fetchTermApplicaDate())) {
+                        currentScheduleDate = this.scheduledDateGenerator.generateNextRepaymentDate(currentScheduleDate,
+                                loanApplicationTerms, false);
+                        modifiedScheduleDate = this.scheduledDateGenerator.generateNextRepaymentDate(modifiedScheduleDate,
+                                loanApplicationTerms, false);
+                        changeMap.put(currentScheduleDate, modifiedScheduleDate);
+                    }
+                    if (changeMap.containsKey(activeLoanTermVariation.fetchTermApplicaDate())) {
+                        activeLoanTermVariation.setTermApplicableFrom(changeMap.get(activeLoanTermVariation.fetchTermApplicaDate()));
+                    }
+                }
+            }
+        }
+        if (rescheduleFromDate == null) {
+            rescheduleFromDate = loanRescheduleRequest.getRescheduleFromDate();
+        }
+        for (LoanRescheduleRequestToTermVariationMapping mapping : loanRescheduleRequest
+                .getLoanRescheduleRequestToTermVariationMappings()) {
+            mapping.getLoanTermVariations().updateIsActive(!loanRescheduleRequest.isLegacyPreserveTermExtension(
+                    mapping.getLoanTermVariations()));
+        }
+        applyInterestRateChangeToLoan(loan, loanRescheduleRequest, loanApplicationTerms);
+        final List<LoanTermVariationsData> loanTermVariations = new ArrayList<>();
+        loan.constructLoanTermVariations(scheduleGeneratorDTO.getFloatingRateDTO(), null, loanTermVariations);
+        final Set<Long> requestVariationIds = new HashSet<>();
+        for (LoanRescheduleRequestToTermVariationMapping mapping : loanRescheduleRequest
+                .getLoanRescheduleRequestToTermVariationMappings()) {
+            requestVariationIds.add(mapping.getLoanTermVariations().getId());
+        }
+        if (loanTermVariations.removeIf(variation -> variation.getTermVariationType() == LoanTermVariationType.EXTEND_REPAYMENT_PERIOD
+                && !requestVariationIds.contains(variation.getId()))) {
+            loanApplicationTerms.updateNumberOfRepayments(loan.getRepaymentScheduleInstallments().size());
+        }
+        loanApplicationTerms.getLoanTermVariations().setExceptionData(loanTermVariations);
+
+        final RoundingMode roundingMode = MoneyHelper.getRoundingMode();
+        final MathContext mathContext = new MathContext(8, roundingMode);
+        final LoanRepaymentScheduleTransactionProcessor loanRepaymentScheduleTransactionProcessor = this.loanRepaymentScheduleTransactionProcessorFactory
+                .determineProcessor(loan.transactionProcessingStrategy());
+        final LoanScheduleGenerator loanScheduleGenerator = this.loanScheduleFactory.create(loanApplicationTerms.getInterestMethod());
+        final LoanLifecycleStateMachine loanLifecycleStateMachine = null;
+        loan.setHelpers(loanLifecycleStateMachine, this.loanSummaryWrapper, this.loanRepaymentScheduleTransactionProcessorFactory);
+        loanRescheduleRequest.configurePreservedTerm(loanApplicationTerms);
+        if (preserveApprovedDueDates) {
+            loanApplicationTerms.preserveRepaymentDueDates(approvedDueDates);
+        }
+        final LoanScheduleDTO loanScheduleDTO = loanScheduleGenerator.rescheduleNextInstallments(mathContext, loanApplicationTerms, loan,
+                loanApplicationTerms.getHolidayDetailDTO(), loanRepaymentScheduleTransactionProcessor, rescheduleFromDate);
+
+        final Map<Long, List<ChargePaymentLineSnapshot>> chargePaymentSnapshots = changes == null ? Map.of()
+                : snapshotChargePaymentLines(loan);
+        if (preserveApprovedDueDates && chargeHandling == ChargeHandlingOption.IGNORE
+                && loanApplicationTerms.getInterestMethod() == InterestMethod.FLAT
+                && !loanApplicationTerms.isInterestRecalculationEnabled()) {
+            updateInterestKeepingPaymentAllocations(loan, loanScheduleDTO, approvedDueDates, rescheduleFromDate);
+            loanRescheduleRequest.setPreservedPaymentAllocations(true);
+            if (changes != null) {
+                changes.put("approvedRepaymentSchedule", repaymentScheduleAuditSnapshot(loan));
+            }
+            return new RescheduleCalculation(null, chargePaymentSnapshots, null);
+        }
+        loan.replaceRepaymentScheduleForReschedule(loanScheduleDTO);
+        if (preserveApprovedDueDates && !approvedDueDates.equals(loan.getContractualRepaymentDueDates())) {
+            throw approvedDueDatesChanged();
+        }
+        syncLoanRepaymentCadenceFromRescheduleRequest(loan, loanRescheduleRequest);
+        loan.recalculateAllCharges(chargeHandling == ChargeHandlingOption.IGNORE);
+        if (changes != null) {
+            changes.put("previousLoanTerm", Map.of("frequency", loan.getTermFrequency(), "unit", loan.getTermPeriodFrequencyType()));
+        }
+        if (!Boolean.TRUE.equals(loanRescheduleRequest.getPreserveLoanTermDuration())
+                && (loanRescheduleRequest.getRepaymentEvery() != null || loanRescheduleRequest.getRepaymentFrequencyType() != null)) {
+            loan.updateTermFromRescheduledCadence(loanApplicationTerms.getNumberOfRepayments(),
+                    loanApplicationTerms.getRepaymentEvery(), loanApplicationTerms.getRepaymentPeriodFrequencyType());
+        }
+        if (changes != null) {
+            changes.put("approvedLoanTerm", Map.of("frequency", loan.getTermFrequency(), "unit", loan.getTermPeriodFrequencyType()));
+            changes.put("approvedRepaymentSchedule", repaymentScheduleAuditSnapshot(loan));
+        }
+        final ChangedTransactionDetail changedTransactionDetail = loan.processTransactions();
+
+        LoanCharge carryForwardCharge = null;
+        if (chargeHandling == ChargeHandlingOption.CARRY) {
+            final List<String> carriedChargeIds = inactivateOutstandingOverdueCharges(loan, loanRescheduleRequest.getRescheduleFromDate());
+            loanRescheduleRequest.setCarriedOverdueChargeIds(String.join(",", carriedChargeIds));
+            carryForwardCharge = addCarryForwardCharge(loan, loanRescheduleRequest.getCarryForwardChargeId(),
+                    loanRescheduleRequest.getCarryForwardChargeDueDate(), jsonCommand, totalChargesOutstanding);
+        }
+        return new RescheduleCalculation(changedTransactionDetail, chargePaymentSnapshots, carryForwardCharge);
+    }
+
+    private static void updateInterestKeepingPaymentAllocations(final Loan loan, final LoanScheduleDTO schedule,
+            final List<LocalDate> approvedDueDates, final LocalDate rescheduleFrom) {
+        final Map<LocalDate, LoanRepaymentScheduleInstallment> generatedByDueDate = new HashMap<>();
+        for (final LoanRepaymentScheduleInstallment installment : schedule.getInstallments()) {
+            final LocalDate dueDate = installment.getDueDate();
+            if (approvedDueDates.contains(dueDate) && !dueDate.isBefore(rescheduleFrom)
+                    && generatedByDueDate.put(dueDate, installment) != null) {
+                throw approvedDueDatesChanged();
+            }
+        }
+        final Map<Integer, BigDecimal> interestByInstallment = new HashMap<>();
+        final MonetaryCurrency currency = loan.getCurrency();
+        for (final LoanRepaymentScheduleInstallment installment : loan.getRepaymentScheduleInstallments()) {
+            final LocalDate dueDate = installment.getDueDate();
+            if (dueDate.isBefore(rescheduleFrom) || !approvedDueDates.contains(dueDate)
+                    || installment.isRecalculatedInterestComponent()) {
+                continue;
+            }
+            final LoanRepaymentScheduleInstallment generated = generatedByDueDate.get(dueDate);
+            if (generated == null) {
+                throw approvedDueDatesChanged();
+            }
+            final Money accounted = installment.getInterestCharged(currency).minus(installment.getInterestOutstanding(currency));
+            final Money scheduledInterest = generated.getInterestCharged(currency);
+            final Money interest = scheduledInterest.isLessThan(accounted) ? accounted : scheduledInterest;
+            if (!interest.isEqualTo(installment.getInterestCharged(currency))) {
+                interestByInstallment.put(installment.getInstallmentNumber(), interest.getAmount());
+            }
+        }
+        loan.updateInterestForPreservedSchedule(interestByInstallment);
+    }
+
+    private static GeneralPlatformDomainRuleException approvedDueDatesChanged() {
+        return new GeneralPlatformDomainRuleException("error.msg.loan.reschedule.approved.due.dates.changed",
+                "The rate change could not preserve all approved repayment due dates. Review this loan manually.");
+    }
+
+    private static List<Map<String, Object>> repaymentScheduleAuditSnapshot(final Loan loan) {
+        final var currency = loan.getCurrency();
+        return loan.getRepaymentScheduleInstallments().stream().map(installment -> Map.<String, Object>of(
+                "installment", installment.getInstallmentNumber(), "dueDate", installment.getDueDate().toString(),
+                "principal", installment.getPrincipal(currency).getAmount(),
+                "interest", installment.getInterestCharged(currency).getAmount())).toList();
+    }
+
+    private static PlatformApiDataValidationException installmentDoesNotExistValidationException() {
+        final List<ApiParameterError> dataValidationErrors = new ArrayList<>();
+        final DataValidatorBuilder dataValidatorBuilder = new DataValidatorBuilder(dataValidationErrors).resource(
+                RescheduleLoansApiConstants.ENTITY_NAME.toLowerCase(Locale.ROOT));
+        dataValidatorBuilder.reset().parameter(RescheduleLoansApiConstants.rescheduleFromDateParamName)
+                .failWithCode("repayment.schedule.installment.does.not.exist", "Repayment schedule installment does not exist");
+        return new PlatformApiDataValidationException(dataValidationErrors);
+    }
+
     private Loan saveAndFlushLoanWithDataIntegrityViolationChecks(final Loan loan) {
         try {
             List<LoanRepaymentScheduleInstallment> installments = loan.getRepaymentScheduleInstallments();
@@ -709,8 +870,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         try {
             final Long loanRescheduleRequestId = jsonCommand.entityId();
 
-            final LoanRescheduleRequest loanRescheduleRequest = loanRescheduleRequestRepository.findById(loanRescheduleRequestId)
-                    .orElseThrow(() -> new LoanRescheduleRequestNotFoundException(loanRescheduleRequestId));
+            final LoanRescheduleRequest loanRescheduleRequest = lockRequestForDecision(loanRescheduleRequestId);
 
             // validate the request in the JsonCommand object passed as
             // parameter
@@ -753,13 +913,14 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
     }
 
     @Override
+    @Transactional
     public CommandProcessingResult undo(JsonCommand jsonCommand) {
         try {
             this.platformSecurityContext.authenticatedUser();
             this.loanRescheduleRequestDataValidator.validateForUndoAction(jsonCommand);
             final var loanId = jsonCommand.entityId();
-            final var loan = loanRepositoryWrapper.findOneWithNotFoundDetection(loanId);
-            final var loanRescheduleRequests = loanRescheduleRequestRepository.findByLoanIdAndStatusEnum(loanId,
+            final var loan = loanRepositoryWrapper.findOneForUpdate(loanId);
+            final var loanRescheduleRequests = loanRescheduleRequestRepository.findPendingForUpdate(loanId,
                     LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue());
 
             if (loanRescheduleRequests.isEmpty()) {
@@ -817,19 +978,27 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             throw new GeneralPlatformDomainRuleException("error.msg.loan.reschedule.undo.archive.missing",
                     "The original repayment schedule could not be found for reschedule request " + rescheduleRequestId);
         }
-        final List<LoanRepaymentScheduleInstallment> restored = new ArrayList<>();
-        for (final LoanRepaymentScheduleHistory history : archive) {
-            restored.add(new LoanRepaymentScheduleInstallment(loan, history.getInstallmentNumber(), history.getFromDate(),
-                    history.getDueDate(), history.getPrincipal(), history.getInterestCharged(), history.getFeeChargesCharged(),
-                    history.getPenaltyCharges(), false, null));
-        }
-        restoreChargesAfterRescheduleUndo(loan, loanRescheduleRequest);
-        loan.updateLoanSchedule(restored);
+        final Map<Long, List<ChargePaymentLineSnapshot>> chargePaymentSnapshots = snapshotChargePaymentLines(loan);
         if (originalInterestRatePerPeriod != null) {
             loan.repaymentScheduleDetail().updateNominalInterestRate(originalInterestRatePerPeriod, this.aprCalculator);
         }
-        loan.recalculateAllCharges();
-        final ChangedTransactionDetail changedTransactionDetail = loan.processTransactions();
+        final ChangedTransactionDetail changedTransactionDetail;
+        if (Boolean.TRUE.equals(loanRescheduleRequest.getPreservedPaymentAllocations())) {
+            restoreInterestKeepingPaymentAllocations(loan, archive);
+            changedTransactionDetail = null;
+        } else {
+            final List<LoanRepaymentScheduleInstallment> restored = new ArrayList<>();
+            for (final LoanRepaymentScheduleHistory history : archive) {
+                restored.add(new LoanRepaymentScheduleInstallment(loan, history.getInstallmentNumber(), history.getFromDate(),
+                        history.getDueDate(), history.getPrincipal(), history.getInterestCharged(), history.getFeeChargesCharged(),
+                        history.getPenaltyCharges(), false, null));
+            }
+            restoreChargesAfterRescheduleUndo(loan, loanRescheduleRequest);
+            loan.replaceRepaymentScheduleForReschedule(restored);
+            syncLoanRepaymentCount(loan);
+            loan.recalculateAllCharges(loanRescheduleRequest.getChargeHandling() == ChargeHandlingOption.IGNORE);
+            changedTransactionDetail = loan.processTransactions();
+        }
         loanRescheduleRequest.undo();
         loan.updateRescheduledOnDate(null);
         loan.updateRescheduledByUser(null);
@@ -842,9 +1011,12 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
                 this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
         }
-        rebuildTransactionChargePaymentLinesForJournal(loan);
+        prepareTransactionChargePaymentLinesForJournal(loan, existingTransactionIds, existingReversedTransactionIds,
+                chargePaymentSnapshots);
         postJournalEntries(loan, existingTransactionIds, existingReversedTransactionIds);
         this.loanAccountDomainService.recalculateAccruals(loan, true);
+        this.loanRescheduleRequestRepository.flush();
+        this.loanArrearsAgingService.refreshLoanArrearsAgeingDetails(loan);
         if (noteText != null && !noteText.isBlank()) {
             this.noteRepository.save(Note.loanNote(loan, noteText));
         }
@@ -865,7 +1037,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         final String causeMessage = mostSpecificCause != null && mostSpecificCause.getMessage() != null
                 ? mostSpecificCause.getMessage() : dve.getMessage();
         throw new PlatformDataIntegrityException("error.msg.loan.reschedule.unknown.data.integrity.issue",
-                "Unable to persist loan reschedule request: " + causeMessage);
+                "Unable to persist loan reschedule request: " + causeMessage, dve);
     }
 
     /**
@@ -874,46 +1046,46 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
      * charges and journal reversal fails with an advanced-accounting charge-sum mismatch.
      */
     private void restoreChargesAfterRescheduleUndo(final Loan loan, final LoanRescheduleRequest request) {
-        if (request.getChargeHandling() == ChargeHandlingOption.CARRY) {
-            inactivateCarryForwardChargeCreatedByReschedule(loan, request);
-        }
-        reactivateOverdueChargesInactivatedByReschedule(loan, request.getRescheduleFromDate());
-    }
-
-    private void inactivateCarryForwardChargeCreatedByReschedule(final Loan loan, final LoanRescheduleRequest request) {
-        if (request.getCarryForwardChargeId() == null || loan.getLoanCharges() == null) {
+        if (request.getChargeHandling() != ChargeHandlingOption.CARRY) {
             return;
         }
-        for (final LoanCharge charge : loan.getLoanCharges()) {
-            if (charge == null || !charge.isActive() || charge.isOverdueInstallmentCharge() || charge.getCharge() == null) {
-                continue;
-            }
-            if (!request.getCarryForwardChargeId().equals(charge.getCharge().getId())) {
-                continue;
-            }
-            if (request.getCarryForwardChargeDueDate() != null && charge.getDueLocalDate() != null
-                    && !request.getCarryForwardChargeDueDate().equals(charge.getDueLocalDate())) {
-                continue;
-            }
-            charge.markAsInactive();
-            this.loanChargeRepository.save(charge);
+        final String snapshot = request.getCarriedOverdueChargeIds();
+        if (snapshot == null) {
+            throw carryForwardRollbackReviewRequired();
         }
-    }
-
-    private void reactivateOverdueChargesInactivatedByReschedule(final Loan loan, final LocalDate rescheduleFromDate) {
-        if (rescheduleFromDate == null || loan.getLoanCharges() == null) {
-            return;
+        final Set<Long> carriedChargeIds = new HashSet<>();
+        if (!snapshot.isEmpty()) {
+            for (final String id : snapshot.split(",", -1)) {
+                carriedChargeIds.add(Long.valueOf(id));
+            }
         }
+        final Long createdChargeId = request.getCreatedCarryForwardChargeId();
+        LoanCharge createdCharge = null;
+        final List<LoanCharge> originalCharges = new ArrayList<>();
         for (final LoanCharge charge : loan.getLoanCharges()) {
-            if (charge == null || charge.isActive() || !charge.isOverdueInstallmentCharge()) {
-                continue;
+            if (createdChargeId != null && createdChargeId.equals(charge.getId())) {
+                createdCharge = charge;
+            } else if (carriedChargeIds.contains(charge.getId())) {
+                originalCharges.add(charge);
             }
-            if (charge.getDueLocalDate() == null || !charge.getDueLocalDate().isAfter(rescheduleFromDate)) {
-                continue;
+        }
+        if (originalCharges.size() != carriedChargeIds.size() || (createdChargeId != null && createdCharge == null)) {
+            throw carryForwardRollbackReviewRequired();
+        }
+        if (createdCharge != null) {
+            if (!createdCharge.isActive() || createdCharge.isPaidOrPartiallyPaid(loan.getCurrency()) || createdCharge.isWaived()) {
+                throw carryForwardRollbackReviewRequired();
             }
+            createdCharge.markAsInactive();
+        }
+        for (final LoanCharge charge : originalCharges) {
             charge.setActive(true);
-            this.loanChargeRepository.save(charge);
         }
+    }
+
+    private static GeneralPlatformDomainRuleException carryForwardRollbackReviewRequired() {
+        return new GeneralPlatformDomainRuleException("error.msg.loan.reschedule.carry.forward.rollback.manual.review",
+                "The carry-forward charges cannot be safely restored. Review this loan manually before rollback.");
     }
 
     private BigDecimal sumOutstandingOverdueCharges(final Loan loan, final LocalDate rescheduleDate) {
@@ -922,7 +1094,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             return totalChargesOutstanding;
         }
         for (final LoanCharge charge : loan.getLoanCharges()) {
-            if (charge.isOverdueInstallmentCharge() && charge.isChargePending() && charge.getDueLocalDate() != null
+            if (charge.isActive() && charge.isOverdueInstallmentCharge() && charge.isChargePending() && charge.getDueLocalDate() != null
                     && charge.getDueLocalDate().isAfter(rescheduleDate)) {
                 totalChargesOutstanding = totalChargesOutstanding.add(charge.amountOutstanding());
             }
@@ -930,26 +1102,124 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         return totalChargesOutstanding;
     }
 
-    private void inactivateOutstandingOverdueCharges(final Loan loan, final LocalDate rescheduleDate) {
+    private static void restoreInterestKeepingPaymentAllocations(final Loan loan, final List<LoanRepaymentScheduleHistory> archive) {
+        final Map<Integer, LoanRepaymentScheduleHistory> before = new HashMap<>();
+        for (final LoanRepaymentScheduleHistory entry : archive) {
+            before.put(entry.getInstallmentNumber(), entry);
+        }
+        if (before.size() != loan.getRepaymentScheduleInstallments().size()) {
+            throw approvedDueDatesChanged();
+        }
+        final Map<Integer, BigDecimal> interestByInstallment = new HashMap<>();
+        final MonetaryCurrency currency = loan.getCurrency();
+        for (final LoanRepaymentScheduleInstallment installment : loan.getRepaymentScheduleInstallments()) {
+            final LoanRepaymentScheduleHistory entry = before.get(installment.getInstallmentNumber());
+            if (entry == null || !entry.getDueDate().equals(installment.getDueDate())
+                    || !Objects.equals(entry.getFromDate(), installment.getFromDate())) {
+                throw approvedDueDatesChanged();
+            }
+            if (Money.of(currency, entry.getInterestCharged()).isNotEqualTo(installment.getInterestCharged(currency))) {
+                interestByInstallment.put(entry.getInstallmentNumber(), entry.getInterestCharged());
+            }
+        }
+        loan.updateInterestForPreservedSchedule(interestByInstallment);
+    }
+
+    private List<String> inactivateOutstandingOverdueCharges(final Loan loan, final LocalDate rescheduleDate) {
+        final List<String> carriedChargeIds = new ArrayList<>();
         if (loan.getLoanCharges() == null || rescheduleDate == null) {
-            return;
+            return carriedChargeIds;
         }
         for (final LoanCharge charge : loan.getLoanCharges()) {
-            if (charge.isOverdueInstallmentCharge() && charge.isChargePending() && charge.getDueLocalDate() != null
+            if (charge.isActive() && charge.isOverdueInstallmentCharge() && charge.isChargePending() && charge.getDueLocalDate() != null
                     && charge.getDueLocalDate().isAfter(rescheduleDate)) {
+                carriedChargeIds.add(charge.getId().toString());
                 charge.markAsInactive();
             }
         }
+        return carriedChargeIds;
+    }
+
+    private Map<Long, List<ChargePaymentLineSnapshot>> snapshotChargePaymentLines(final Loan loan) {
+        final Map<Long, List<ChargePaymentLineSnapshot>> snapshots = new HashMap<>();
+        if (loan.getLoanTransactions() == null) {
+            return snapshots;
+        }
+        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
+            if (transaction == null || transaction.getId() == null || transaction.isReversed()) {
+                continue;
+            }
+            final List<ChargePaymentLineSnapshot> lines = new ArrayList<>();
+            if (transaction.getLoanChargesPaid() != null) {
+                for (final LoanChargePaidBy paidBy : transaction.getLoanChargesPaid()) {
+                    if (paidBy == null || paidBy.getLoanCharge() == null || paidBy.getLoanCharge().getId() == null
+                            || paidBy.getAmount() == null) {
+                        continue;
+                    }
+                    lines.add(new ChargePaymentLineSnapshot(paidBy.getLoanCharge().getId(), paidBy.getAmount(),
+                            paidBy.getInstallmentNumber(), paidBy.getLoanCharge().isPenaltyCharge()));
+                }
+            }
+            snapshots.put(transaction.getId(), lines);
+        }
+        return snapshots;
     }
 
     /**
-     * Before journal posting, rebuild missing {@code LoanChargePaidBy} rows so they match posted fee/penalty portions.
-     * Never reclassifies fees into overpayment.
+     * Before journal posting: restore charge-payment lines on newly reversed transactions from the pre-replay
+     * snapshot, then rebuild missing lines on non-reversed transactions. Never reclassifies fees into overpayment.
      */
-    private void rebuildTransactionChargePaymentLinesForJournal(final Loan loan) {
+    private void prepareTransactionChargePaymentLinesForJournal(final Loan loan, final List<Long> existingTransactionIds,
+            final List<Long> existingReversedTransactionIds, final Map<Long, List<ChargePaymentLineSnapshot>> chargePaymentSnapshots) {
+        final MonetaryCurrency currency = loan.getCurrency();
+        final Set<Long> existingIds = existingTransactionIds == null ? Set.of() : new HashSet<>(existingTransactionIds);
+        final Set<Long> alreadyReversed = existingReversedTransactionIds == null ? Set.of()
+                : new HashSet<>(existingReversedTransactionIds);
+
+        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
+            if (transaction == null || transaction.getId() == null || !transaction.isReversed()) {
+                continue;
+            }
+            if (!existingIds.contains(transaction.getId()) || alreadyReversed.contains(transaction.getId())) {
+                continue;
+            }
+            final Money fee = transaction.getFeeChargesPortion(currency);
+            final Money penalty = transaction.getPenaltyChargesPortion(currency);
+            if (!fee.isGreaterThanZero() && !penalty.isGreaterThanZero()) {
+                continue;
+            }
+            final List<ChargePaymentLineSnapshot> snapshot = chargePaymentSnapshots == null ? null
+                    : chargePaymentSnapshots.get(transaction.getId());
+            boolean restored = transaction.restoreChargePaymentLinesFromSnapshot(loan.getLoanCharges(), snapshot);
+            try {
+                restored |= transaction.rebuildMissingChargePaymentLines(currency, loan.getLoanCharges());
+            } catch (final IllegalStateException ex) {
+                throw new PlatformDataIntegrityException("error.msg.loan.reschedule.charge.payment.rebuild.failed",
+                        "Unable to restore charge payment lines for newly reversed transaction before journaling. Loan: "
+                                + loan.getId() + ", transaction: " + transaction.getId() + ". " + ex.getMessage(),
+                        loan.getId(), transaction.getId());
+            }
+            if (!restored && (transaction.getLoanChargesPaid() == null || transaction.getLoanChargesPaid().isEmpty())) {
+                throw new PlatformDataIntegrityException("error.msg.loan.reschedule.charge.payment.rebuild.failed",
+                        "Newly reversed transaction has fee/penalty portions but no charge payment lines. Loan: " + loan.getId()
+                                + ", transaction: " + transaction.getId(),
+                        loan.getId(), transaction.getId());
+            }
+            LOG.warn("Restored charge payment lines for newly reversed loan {} transaction {} (fee {}, penalty {})", loan.getId(),
+                    transaction.getId(), fee.getAmount(), penalty.getAmount());
+        }
+
+        rebuildTransactionChargePaymentLinesForJournal(loan, existingIds);
+    }
+
+    /**
+     * Before journal posting, rebuild missing {@code LoanChargePaidBy} rows on non-reversed transactions so they match
+     * posted fee/penalty portions. Never reclassifies fees into overpayment.
+     */
+    private void rebuildTransactionChargePaymentLinesForJournal(final Loan loan, final Set<Long> existingIds) {
         final MonetaryCurrency currency = loan.getCurrency();
         for (final LoanTransaction transaction : loan.getLoanTransactions()) {
-            if (transaction == null || transaction.isReversed()) {
+            if (transaction == null || transaction.isReversed() || (transaction.getId() != null && existingIds.contains(transaction.getId()))) {
                 continue;
             }
             final int before = transaction.getLoanChargesPaid() == null ? 0 : transaction.getLoanChargesPaid().size();
@@ -970,23 +1240,22 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         }
     }
 
-    private void createCarryForwardCharge(Loan loan, Long carryForwardChargeDefinitionId, LocalDate dueDate, JsonCommand command, BigDecimal totalOutstanding) {
-
-        if (totalOutstanding.compareTo(BigDecimal.ZERO) > 0) {
-            Charge carryForwardDef = chargeRepositoryWrapper.findOneWithNotFoundDetection(carryForwardChargeDefinitionId);
-
-            JsonObject fakeJson = new JsonObject();
-            fakeJson.addProperty("amount", totalOutstanding);
-            fakeJson.addProperty("dueDate", dueDate.toString());
-            fakeJson.addProperty("locale", command.locale());
-            fakeJson.addProperty("dateFormat", "yyyy-MM-dd");
-
-            JsonCommand fakeCommand = JsonCommand.fromExistingCommand(command, fakeJson);
-
-            LoanCharge carryForwardCharge = LoanCharge.createNewFromJson(loan, carryForwardDef, fakeCommand, dueDate);
-            loan.addLoanCharge(carryForwardCharge);
-            loanChargeRepository.saveAndFlush(carryForwardCharge);
+    private LoanCharge addCarryForwardCharge(final Loan loan, final Long chargeDefinitionId, final LocalDate dueDate,
+            final JsonCommand command, final BigDecimal totalOutstanding) {
+        if (totalOutstanding.signum() <= 0) {
+            return null;
         }
+        final Charge chargeDefinition = this.chargeRepositoryWrapper.findOneWithNotFoundDetection(chargeDefinitionId);
+        final JsonObject chargeParameters = new JsonObject();
+        chargeParameters.addProperty("amount", totalOutstanding);
+        chargeParameters.addProperty("dueDate", dueDate.toString());
+        chargeParameters.addProperty("locale", command.locale());
+        chargeParameters.addProperty("dateFormat", command.dateFormat());
+
+        final JsonCommand chargeCommand = JsonCommand.fromExistingCommand(command, chargeParameters);
+        final LoanCharge charge = LoanCharge.createNewFromJson(loan, chargeDefinition, chargeCommand, dueDate);
+        loan.addLoanCharge(charge);
+        return charge;
     }
 
     private void applyInterestRateChangeToLoan(final Loan loan, final LoanRescheduleRequest loanRescheduleRequest,

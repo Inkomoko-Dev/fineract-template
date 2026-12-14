@@ -83,9 +83,6 @@ import org.apache.fineract.portfolio.client.domain.ClientRepositoryWrapper;
 import org.apache.fineract.portfolio.client.domain.FailedClientCreationOnDataMigration;
 import org.apache.fineract.portfolio.client.domain.FailedClientCreationOnDataMigrationRepository;
 import org.apache.fineract.portfolio.client.domain.LegalForm;
-import org.apache.fineract.portfolio.businessevent.BusinessEventListener;
-import org.apache.fineract.portfolio.businessevent.domain.loan.transaction.LoanJournalEntryCreatedBusinessEvent;
-import org.apache.fineract.portfolio.businessevent.service.BusinessEventNotifierService;
 import org.apache.fineract.portfolio.loanaccount.data.LoanTransactionNotPostedToOdooInstanceData;
 import org.apache.fineract.portfolio.loanaccount.domain.FailedLoanCreationOnDataMigration;
 import org.apache.fineract.portfolio.loanaccount.domain.FailedLoanCreationOnDataMigrationRepository;
@@ -161,6 +158,8 @@ public class OdooServiceImpl implements OdooService {
     private ObjectProvider<ClientEventPublisher> clientEventPublisher;
     @Autowired
     private LogReporter logReporter;
+    @Autowired
+    private OdooJournalDispatchClaim dispatchClaim;
     private ClientRepositoryWrapper clientRepository;
     private ConfigurationDomainService configurationDomainService;
 
@@ -171,7 +170,6 @@ public class OdooServiceImpl implements OdooService {
     private final EntityDisbursementDefaultsService entityDisbursementDefaultsService;
     private final LoanHistoricalPenaltyWaiverRepository loanHistoricalPenaltyWaiverRepository;
     private final AfterCommitExecutor afterCommitExecutor;
-    private final BusinessEventNotifierService businessEventNotifierService;
     private ExecutorService genericExecutorService;
     private FailedClientCreationOnDataMigrationRepository failedClientCreationOnDataMigrationRepository;
     private FailedLoanCreationOnDataMigrationRepository failedLoanCreationOnDataMigrationRepository;
@@ -190,7 +188,6 @@ public class OdooServiceImpl implements OdooService {
             LoanTransactionRepository loanTransactionRepository, LoanRepositoryWrapper loanRepositoryWrapper,
             EntityDisbursementDefaultsService entityDisbursementDefaultsService,
             LoanHistoricalPenaltyWaiverRepository loanHistoricalPenaltyWaiverRepository, AfterCommitExecutor afterCommitExecutor,
-            BusinessEventNotifierService businessEventNotifierService,
             FailedClientCreationOnDataMigrationRepository failedClientCreationOnDataMigrationRepository,
             FailedLoanCreationOnDataMigrationRepository failedLoanCreationOnDataMigrationRepository,
             FailedLoanRepaymentOnDataMigrationRepository failedLoanRepaymentOnDataMigrationRepository,
@@ -204,7 +201,6 @@ public class OdooServiceImpl implements OdooService {
         this.entityDisbursementDefaultsService = entityDisbursementDefaultsService;
         this.loanHistoricalPenaltyWaiverRepository = loanHistoricalPenaltyWaiverRepository;
         this.afterCommitExecutor = afterCommitExecutor;
-        this.businessEventNotifierService = businessEventNotifierService;
         this.failedClientCreationOnDataMigrationRepository = failedClientCreationOnDataMigrationRepository;
         this.failedLoanCreationOnDataMigrationRepository = failedLoanCreationOnDataMigrationRepository;
         this.failedLoanRepaymentOnDataMigrationRepository = failedLoanRepaymentOnDataMigrationRepository;
@@ -218,14 +214,6 @@ public class OdooServiceImpl implements OdooService {
         this.celeryHttpClient = new OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build();
         this.integrationLayerHttpClient = new OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).connectTimeout(10, TimeUnit.SECONDS)
                 .build();
-    }
-
-    // listens on the central createJournalEntriesForLoan choke point instead of a per-transaction-type event,
-    // so every transaction type it journals gets real-time posting, not just disbursement
-    @PostConstruct
-    public void registerBusinessEventListeners() {
-        businessEventNotifierService.addPostBusinessEventListener(LoanJournalEntryCreatedBusinessEvent.class,
-                new OnLoanJournalEntryCreatedListener());
     }
 
     @Override
@@ -638,14 +626,25 @@ public class OdooServiceImpl implements OdooService {
         LOG.debug("Journal Entry to Odoo {}", journalEntryToOdooData);
         String jsonPayload = convertRequestPayloadToJson(journalEntryToOdooData);
         LOG.debug("Journal Entry to Odoo JSON Payload {}", jsonPayload);
-        if (integrationLayerEnabled) {
-            // ASYNC: entries stay unposted until the outcome listener applies Odoo's response
-            if ("ASYNC".equalsIgnoreCase(integrationLayerDeliveryMode)) {
-                return publishJournalEntryEvent(loanTransactionId, jsonPayload);
+        try {
+            if (integrationLayerEnabled) {
+                // ASYNC: entries stay unposted until the outcome listener applies Odoo's response
+                if ("ASYNC".equalsIgnoreCase(integrationLayerDeliveryMode)) {
+                    return publishJournalEntryEvent(loanTransactionId, jsonPayload);
+                }
+                return sendRequestViaIntegrationLayer(jsonPayload);
             }
-            return sendRequestViaIntegrationLayer(jsonPayload);
+            return sendRequest(jsonPayload);
+        } catch (IOException | RuntimeException e) {
+            throw new OdooDispatchAttemptedException(e);
         }
-        return sendRequest(jsonPayload);
+    }
+
+    static final class OdooDispatchAttemptedException extends RuntimeException {
+
+        OdooDispatchAttemptedException(final Exception cause) {
+            super(cause.getMessage(), cause);
+        }
     }
 
     /**
@@ -858,6 +857,9 @@ public class OdooServiceImpl implements OdooService {
             }
         } else {
             LOG.debug("Loan Transaction Not Posted to Odoo - Code:{} - Message: {}", responseCode, responseMessage);
+            if (transactionId.matches("\\d+")) {
+                dispatchClaim.release(Long.valueOf(transactionId));
+            }
             for (JournalEntry je : journalEntries) {
                 je.setOdooResponse(responseCode + ": " + responseMessage);
                 toSave.add(je);
@@ -1155,6 +1157,11 @@ public class OdooServiceImpl implements OdooService {
 
         LOG.debug("Number of Transactions to post: {}", loanTransactionNotPostedToOdooInstanceData.size());
         for (LoanTransactionNotPostedToOdooInstanceData transaction : loanTransactionNotPostedToOdooInstanceData) {
+            if (!dispatchClaim.claim(transaction.getLoanTransactionId())) {
+                LOG.info("Odoo idempotency match: loan transaction {} is already on its way to Odoo, not sent again",
+                        transaction.getLoanTransactionId());
+                continue;
+            }
             List<JournalEntry> JE = this.journalEntryRepository.findJournalEntriesByIsOddoPosted(false,
                     transaction.getLoanTransactionId());
             postJournalEntries(errors, JE, transaction.getLoanTransactionId(), transaction.getTransactionType(),
@@ -1245,6 +1252,7 @@ public class OdooServiceImpl implements OdooService {
             try {
 
                 if (journalEntryDebitCredit.size() < 2) {
+                    dispatchClaim.release(loanTransactionId);
                     logReporter.odooSyncFailed("JOURNALENTRY", loanTransactionId,
                             "Transaction has a single unposted journal line, not sent to Odoo");
                 } else {
@@ -1267,6 +1275,7 @@ public class OdooServiceImpl implements OdooService {
                         }
                     }
                     else {
+                        dispatchClaim.release(loanTransactionId);
                         Throwable throwable = new Throwable("Posting to odoo failed: "+ message);
                         LOG.error("Error occurred while Posting Journals to Odoo with Loan Transaction Id  " + loanTransactionId + " and Type "
                                 + transactionType + message);
@@ -1274,7 +1283,12 @@ public class OdooServiceImpl implements OdooService {
                         logReporter.odooSyncFailed("JOURNALENTRY", loanTransactionId, "Posting to odoo failed: " + message);
                     }
                 }
-            } catch (Exception e) {
+            } catch (Exception caught) {
+                final boolean sent = caught instanceof OdooDispatchAttemptedException;
+                if (!sent) {
+                    dispatchClaim.release(loanTransactionId);
+                }
+                final Throwable e = sent ? caught.getCause() : caught;
                 Throwable realCause = e;
                 if (e.getCause() != null) {
                     realCause = e.getCause();
@@ -1357,15 +1371,6 @@ public class OdooServiceImpl implements OdooService {
         public void onApplicationEvent(ContextClosedEvent event) {
             genericExecutorService.shutdown();
             LOG.info("Shutting down the ExecutorService");
-        }
-    }
-
-    // fires pre-commit — postJournalEntryToOddoTask still owns the after-commit deferral
-    private class OnLoanJournalEntryCreatedListener implements BusinessEventListener<LoanJournalEntryCreatedBusinessEvent> {
-
-        @Override
-        public void onBusinessEvent(LoanJournalEntryCreatedBusinessEvent event) {
-            postJournalEntryToOddoTask(event.get());
         }
     }
 

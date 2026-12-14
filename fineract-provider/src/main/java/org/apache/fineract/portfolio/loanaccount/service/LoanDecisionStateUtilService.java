@@ -717,15 +717,49 @@ public class LoanDecisionStateUtilService {
             return BigDecimal.ZERO;
         }
 
-        if (isLoanFirstCycle && isLoanUnsecure) {
-            return previousLevel.getUnsecuredFirstCycleMaxAmount();
-        } else if (!isLoanFirstCycle && isLoanUnsecure) {
-            return previousLevel.getUnsecuredSecondCycleMaxAmount();
-        } else if (isLoanFirstCycle && !isLoanUnsecure) {
-            return previousLevel.getSecuredFirstCycleMaxAmount();
-        } else {
-            return previousLevel.getSecuredSecondCycleMaxAmount();
+        return maxAmountForBucket(previousLevel, isLoanFirstCycle, isLoanUnsecure);
+    }
+
+    /**
+     * CGLT-876: lowest active IC level whose currency-matrix max covers {@code recommendedAmount} for this loan's
+     * cycle/security bucket. That level is the last applicable IC for a GO outcome; earlier levels may be bypassed. When
+     * the matrix is missing or no level covers the amount, falls back to the global last active level.
+     */
+    public IcReviewLevelConfig resolveLastApplicableIcLevel(final LoanApprovalMatrix approvalMatrix, final Boolean isLoanFirstCycle,
+            final Boolean isLoanUnsecure, final BigDecimal recommendedAmount) {
+        final List<IcReviewLevelConfig> levels = icReviewLevelConfigRepository.findAllActiveOrderByDisplayOrder();
+        if (levels.isEmpty()) {
+            return null;
         }
+        if (approvalMatrix == null || recommendedAmount == null) {
+            return levels.get(levels.size() - 1);
+        }
+        for (final IcReviewLevelConfig level : levels) {
+            final LoanApprovalMatrixLevel matrixLevel = loanApprovalMatrixLevelRepository
+                    .findByApprovalMatrixIdAndLevelNumber(approvalMatrix.getId(), level.getLevelNumber());
+            if (matrixLevel == null) {
+                continue;
+            }
+            final BigDecimal max = maxAmountForBucket(matrixLevel, isLoanFirstCycle, isLoanUnsecure);
+            if (max != null && recommendedAmount.compareTo(max) <= 0) {
+                return level;
+            }
+        }
+        return levels.get(levels.size() - 1);
+    }
+
+    private static BigDecimal maxAmountForBucket(final LoanApprovalMatrixLevel level, final Boolean isLoanFirstCycle,
+            final Boolean isLoanUnsecure) {
+        if (Boolean.TRUE.equals(isLoanFirstCycle) && Boolean.TRUE.equals(isLoanUnsecure)) {
+            return level.getUnsecuredFirstCycleMaxAmount();
+        }
+        if (!Boolean.TRUE.equals(isLoanFirstCycle) && Boolean.TRUE.equals(isLoanUnsecure)) {
+            return level.getUnsecuredSecondCycleMaxAmount();
+        }
+        if (Boolean.TRUE.equals(isLoanFirstCycle) && !Boolean.TRUE.equals(isLoanUnsecure)) {
+            return level.getSecuredFirstCycleMaxAmount();
+        }
+        return level.getSecuredSecondCycleMaxAmount();
     }
 
     /**
@@ -1200,10 +1234,55 @@ public class LoanDecisionStateUtilService {
                     "Loan Account current status is invalid. Expected" + loan.status().getCode() + " but found " + loan.status().getCode());
         }
 
+        reconcilePrepareAndSignLoanState(loan, loanDecision);
         if (!loan.getLoanDecisionState().equals(loanDecision.getLoanDecisionState())) {
             throw new GeneralPlatformDomainRuleException("error.msg.loan.decision.state.does.not.reconcile",
                     "Loan Account Decision state Does not reconcile . Operation is terminated");
         }
+    }
+
+    /**
+     * Prepare and Sign is offered from the decision record. After undo approval the copy on the loan can still say
+     * Prepare and Sign while the decision record has moved back, or the other way around. Use the decision record,
+     * which is the stage the screen is acting on, when one of the two copies is already that stage.
+     */
+    private void reconcilePrepareAndSignLoanState(Loan loan, LoanDecision loanDecision) {
+        final Integer loanState = loan.getLoanDecisionState();
+        final Integer decisionState = loanDecision.getLoanDecisionState();
+        if (loanState == null || decisionState == null || loanState.equals(decisionState)) {
+            return;
+        }
+        final Integer prepareAndSign = LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue();
+        if (!prepareAndSign.equals(loanDecision.getNextLoanIcReviewDecisionState())) {
+            return;
+        }
+        if (!prepareAndSign.equals(loanState) && !prepareAndSign.equals(decisionState)) {
+            return;
+        }
+        loan.setLoanDecisionState(decisionState);
+    }
+
+    /**
+     * Undo approval returns a signed contract to Submitted and pending approval. Both stage copies have to stay on
+     * Prepare and Sign, otherwise the loan is offered for contract signing again and that submit is rejected.
+     */
+    public void restoreSignedContractStageAfterUndoApproval(Loan loan) {
+        if (loan == null || loan.getId() == null || !isExtendLoanLifeCycleConfig()) {
+            return;
+        }
+        final LoanDecision loanDecision = this.loanDecisionRepository.findLoanDecisionByLoanId(loan.getId());
+        if (loanDecision == null || !Boolean.TRUE.equals(loanDecision.getPrepareAndSignContractSigned())) {
+            return;
+        }
+        final Integer prepareAndSign = LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue();
+        if (prepareAndSign.equals(loan.getLoanDecisionState()) && prepareAndSign.equals(loanDecision.getLoanDecisionState())
+                && prepareAndSign.equals(loanDecision.getNextLoanIcReviewDecisionState())) {
+            return;
+        }
+        loan.setLoanDecisionState(prepareAndSign);
+        loanDecision.setLoanDecisionState(prepareAndSign);
+        loanDecision.setNextLoanIcReviewDecisionState(prepareAndSign);
+        this.loanDecisionRepository.save(loanDecision);
     }
 
     private void generateTheNextIcReviewStageFive(BigDecimal dueDiligenceRecommendedAmount, BigDecimal nextStageMatrixMaxAmount,
@@ -1664,13 +1743,20 @@ public class LoanDecisionStateUtilService {
 
     public BigDecimal getMaxLoanAmountFromCashFlow(Loan loan) {
         final LoanCashFlowReport loanCashFlowReport = this.loanReadPlatformService.retrieveCashFlowReport(loan.getId());
+        if (loanCashFlowReport == null || loanCashFlowReport.getNetCashFlowData() == null) {
+            return BigDecimal.ZERO;
+        }
         final LoanNetCashFlowData loanNetCashFlowData = loanCashFlowReport.getNetCashFlowData();
         final List<LoanCashFlowProjectionData> loanCashFlowProjectionData = loanCashFlowReport.getCashFlowProjectionDataList();
-        final Integer projectionSize = loanCashFlowProjectionData.size();
+        final int projectionSize = loanCashFlowProjectionData == null ? 0 : loanCashFlowProjectionData.size();
         final BigDecimal month0 = loanNetCashFlowData.getMonth0();
+        if (month0 == null || projectionSize <= 0) {
+            return BigDecimal.ZERO;
+        }
         final LoanProduct loanProduct = loan.getLoanProduct();
-        final BigDecimal allowableDSCR = loanProduct.getAllowableDSCR();
-        final BigDecimal maxLoanAmount = allowableDSCR.multiply(month0).multiply(BigDecimal.valueOf(projectionSize / 2));
-        return maxLoanAmount;
+        final BigDecimal allowableDSCR = loanProduct == null || loanProduct.getAllowableDSCR() == null ? BigDecimal.ZERO
+                : loanProduct.getAllowableDSCR();
+        // Use half the projection horizon (decimal division — integer /2 made size 1 always return 0).
+        return allowableDSCR.multiply(month0).multiply(BigDecimal.valueOf(projectionSize).divide(BigDecimal.valueOf(2), 8, java.math.RoundingMode.HALF_UP));
     }
 }

@@ -28,12 +28,18 @@ import javax.persistence.FetchType;
 import javax.persistence.Index;
 import javax.persistence.JoinColumn;
 import javax.persistence.ManyToOne;
+import javax.persistence.PrePersist;
+import javax.persistence.PreUpdate;
 import javax.persistence.Table;
 
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.apache.fineract.infrastructure.core.domain.AbstractPersistableCustom;
+import org.apache.fineract.infrastructure.core.service.DateUtils;
+import org.apache.fineract.useradministration.domain.AppUser;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 @Entity
 @Table(name = "m_bulk_reschedule_result", indexes = {
@@ -126,6 +132,57 @@ public class BulkRescheduleResult  extends AbstractPersistableCustom {
 
     @Column(name = "created_at", nullable = false)
     private LocalDateTime createdAt;
+
+    @Column(name = "actor_username", length = 100)
+    private String actorUsername;
+
+    @Column(name = "action_timestamp")
+    private LocalDateTime actionTimestamp;
+
+    @Column(name = "retryable_failure", nullable = false)
+    private boolean retryableFailure;
+
+    @Column(name = "execution_actor_username", length = 100)
+    private String executionActorUsername;
+
+    @Column(name = "execution_timestamp")
+    private LocalDateTime executionTimestamp;
+
+    @Column(name = "rollback_actor_username", length = 100)
+    private String rollbackActorUsername;
+
+    @Column(name = "rollback_timestamp")
+    private LocalDateTime rollbackTimestamp;
+
+    @Column(name = "rollback_reason", columnDefinition = "LONGTEXT")
+    private String rollbackReason;
+
+    public void recordExecution() {
+        this.executionActorUsername = authenticatedUsername();
+        this.executionTimestamp = DateUtils.getLocalDateTimeOfSystem();
+    }
+
+    public void recordRollback(final String reason) {
+        this.rollbackActorUsername = authenticatedUsername();
+        this.rollbackTimestamp = DateUtils.getLocalDateTimeOfSystem();
+        this.rollbackReason = reason;
+    }
+
+    @PrePersist
+    @PreUpdate
+    void recordResultWrite() {
+        final String username = authenticatedUsername();
+        if (username != null) {
+            this.actorUsername = username;
+            this.actionTimestamp = DateUtils.getLocalDateTimeOfSystem();
+        }
+    }
+
+    private static String authenticatedUsername() {
+        final Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        return authentication != null && authentication.isAuthenticated() && authentication.getPrincipal() instanceof AppUser actor
+                ? actor.getUsername() : null;
+    }
 
     public enum BulkRescheduleResultStatus {
         PREVIEW_MATCHED,

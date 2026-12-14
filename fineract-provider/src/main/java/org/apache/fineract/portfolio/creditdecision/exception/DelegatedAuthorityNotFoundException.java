@@ -16,14 +16,14 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-package org.apache.fineract.portfolio.businessevent.domain.loan.transaction;
+package org.apache.fineract.portfolio.creditdecision.exception;
 
-import org.apache.fineract.portfolio.businessevent.domain.AbstractBusinessEvent;
+import org.apache.fineract.infrastructure.core.exception.AbstractPlatformResourceNotFoundException;
 
-// fired from createJournalEntriesForLoan for every transaction type it journals, not just disbursement
-public class LoanJournalEntryCreatedBusinessEvent extends AbstractBusinessEvent<Long> {
+public class DelegatedAuthorityNotFoundException extends AbstractPlatformResourceNotFoundException {
 
-    public LoanJournalEntryCreatedBusinessEvent(Long loanTransactionId) {
-        super(loanTransactionId);
+    public DelegatedAuthorityNotFoundException(final Long id) {
+        super("error.msg.creditdecision.delegatedauthority.id.invalid", "Delegated authority rule with identifier " + id + " does not exist",
+                id);
     }
 }

@@ -146,6 +146,61 @@ class LoanTransactionChargePortionAlignTest {
                 .hasMessageContaining("Unable to rebuild charge payment lines");
     }
 
+    @Test
+    void restoresChargeLinesOnReversedTxnFromPreReplaySnapshot() {
+        final LoanTransaction transaction = bareRepayment();
+        ReflectionTestUtils.setField(transaction, "id", 2792190L);
+        ReflectionTestUtils.setField(transaction, "reversed", true);
+        ReflectionTestUtils.setField(transaction, "feeChargesPortion", new BigDecimal("1333.330000"));
+        ReflectionTestUtils.setField(transaction, "loanChargesPaid", new HashSet<>());
+
+        final LoanCharge feeCharge = mock(LoanCharge.class);
+        when(feeCharge.getId()).thenReturn(55L);
+        when(feeCharge.isPenaltyCharge()).thenReturn(false);
+
+        final boolean restored = transaction.restoreChargePaymentLinesFromSnapshot(List.of(feeCharge),
+                List.of(new LoanTransaction.ChargePaymentLineSnapshot(55L, new BigDecimal("1333.330000"), 1, false)));
+
+        assertThat(restored).isTrue();
+        assertThat(transaction.getFeeChargesPortion(SSP).getAmount()).isEqualByComparingTo(new BigDecimal("1333.330000"));
+        assertThat(transaction.getLoanChargesPaid()).hasSize(1);
+        assertThat(transaction.getLoanChargesPaid().iterator().next().getAmount()).isEqualByComparingTo(new BigDecimal("1333.330000"));
+    }
+
+    @Test
+    void reconcilesPostedFeePrecisionAfterRestoringRoundedReversalLines() {
+        final LoanCharge fee = mock(LoanCharge.class);
+        when(fee.getId()).thenReturn(55L);
+        for (final String value : List.of("17550.989255", "17550.991577")) {
+            final LoanTransaction reversal = bareRepayment();
+            final BigDecimal postedPortion = new BigDecimal(value);
+            ReflectionTestUtils.setField(reversal, "feeChargesPortion", postedPortion);
+            ReflectionTestUtils.setField(reversal, "reversed", true);
+            reversal.restoreChargePaymentLinesFromSnapshot(List.of(fee),
+                    List.of(new LoanTransaction.ChargePaymentLineSnapshot(55L, new BigDecimal("17550.99"), 1, false)));
+
+            assertThat(reversal.rebuildMissingChargePaymentLines(SSP, List.of(fee))).isTrue();
+
+            assertThat(reversal.getLoanChargesPaid()).singleElement().satisfies(line -> {
+                assertThat(line.getLoanCharge()).isSameAs(fee);
+                assertThat(line.getAmount()).isEqualByComparingTo(postedPortion);
+            });
+            assertThat(ReflectionTestUtils.getField(reversal, "feeChargesPortion")).isEqualTo(postedPortion);
+        }
+    }
+
+    @Test
+    void reduceExcessDoesNotDrivePenaltyPortionNegative() {
+        final LoanTransaction transaction = bareRepayment();
+        ReflectionTestUtils.setField(transaction, "penaltyChargesPortion", new BigDecimal("100"));
+        ReflectionTestUtils.setField(transaction, "overPaymentPortion", null);
+
+        transaction.reduceExcessChargePortionToOverpayment(SSP, Money.of(SSP, new BigDecimal("500")), true);
+
+        assertThat(transaction.getPenaltyChargesPortion(SSP).isZero()).isTrue();
+        assertThat(transaction.getOverPaymentPortion(SSP).getAmount()).isEqualByComparingTo(new BigDecimal("100"));
+    }
+
     private static LoanTransaction bareRepayment() {
         return LoanTransaction.repayment(mock(Office.class), Money.of(SSP, new BigDecimal("1333.33")), null, BUSINESS_DATE, null);
     }

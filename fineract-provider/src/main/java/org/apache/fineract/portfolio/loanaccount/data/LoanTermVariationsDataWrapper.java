@@ -87,6 +87,11 @@ public class LoanTermVariationsDataWrapper {
         return this.dueDateVariation;
     }
 
+    public void clearDueDateVariations() {
+        this.dueDateVariation.clear();
+        this.dueDateIterator = this.dueDateVariation.listIterator();
+    }
+
     public List<LoanTermVariationsData> getExceptionData() {
         return this.exceptionData;
     }

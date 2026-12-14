@@ -28,9 +28,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
 import javax.persistence.PersistenceException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionAutoStart;
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLoanService;
 import org.apache.fineract.portfolio.loanaccount.domain.DefaultLoanLifecycleStateMachine;
@@ -49,6 +51,7 @@ import org.apache.fineract.infrastructure.core.data.DataValidatorBuilder;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
 import org.apache.fineract.infrastructure.core.exception.PlatformDataIntegrityException;
+import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
 import org.apache.fineract.infrastructure.documentmanagement.data.DocumentData;
 import org.apache.fineract.infrastructure.documentmanagement.service.DocumentReadPlatformService;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
@@ -130,6 +133,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
     private final LoanDecisionLevelRepository loanDecisionLevelRepository;
     private final LoanApprovalMatrixLevelRepository loanApprovalMatrixLevelRepository;
     private final PermissionRepository permissionRepository;
+    private final FromJsonHelper fromJsonHelper;
 
     @Override
     public CommandProcessingResult createLoanApprovalMatrix(JsonCommand command) {
@@ -857,6 +861,50 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
     }
 
     @Override
+    public CommandProcessingResult completeDueDiligenceFromCreditDecision(final Long loanId) {
+        final Loan loan = this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId, true);
+        if (!loan.status().isSubmittedAndPendingApproval()) {
+            return new CommandProcessingResultBuilder().withLoanId(loanId).build();
+        }
+        if (loan.getLoanDecisionState() == null
+                || !LoanDecisionState.fromInt(loan.getLoanDecisionState()).isReviewApplication()) {
+            // Already past Review Application (idempotent for duplicate scoring replies).
+            return new CommandProcessingResultBuilder().withLoanId(loanId).build();
+        }
+        final LoanDecision loanDecision = this.loanDecisionRepository.findLoanDecisionByLoanId(loan.getId());
+        if (loanDecision == null) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.account.should.not.found.in.decision.engine",
+                    "Loan Account not found in decision engine. Operation [Due Diligence] is not allowed");
+        }
+        // CGLT-876 D-10: use the loan term (term_frequency × term period), not the repayment count — wrong for
+        // non-monthly / repayEvery ≠ 1 schedules.
+        final Integer termFrequency = loan.getTermFrequency() != null ? loan.getTermFrequency() : loan.getNumberOfRepayments();
+        final Integer termPeriodFrequencyEnum = loan.getTermPeriodFrequencyType() != null ? loan.getTermPeriodFrequencyType()
+                : (loan.repaymentScheduleDetail().getRepaymentPeriodFrequencyType() == null ? PeriodFrequencyType.MONTHS.getValue()
+                        : loan.repaymentScheduleDetail().getRepaymentPeriodFrequencyType().getValue());
+        BigDecimal recommendedAmount = loan.getProposedPrincipal();
+        if (recommendedAmount == null && loan.getPrincpal() != null) {
+            recommendedAmount = loan.getPrincpal().getAmount();
+        }
+        final boolean ideaClient = Boolean.TRUE.equals(loanDecision.getIdeaClient());
+        final com.google.gson.JsonObject body = new com.google.gson.JsonObject();
+        body.addProperty(LoanApiConstants.dueDiligenceOnDateParameterName, DateUtils.getBusinessLocalDate().toString());
+        body.addProperty(LoanApiConstants.dueDiligenceRecommendedAmountParameterName, recommendedAmount);
+        body.addProperty(LoanApiConstants.recommendedLoanTermFrequencyParameterName, termFrequency);
+        body.addProperty(LoanApiConstants.recommendedLoanTermFrequencyTypeParameterName, termPeriodFrequencyEnum);
+        body.addProperty(LoanApiConstants.isIdeaClientParamName, ideaClient);
+        body.addProperty(LoanApiConstants.isCrbVerificationRequiredParamName, false);
+        body.addProperty("note", "Due Diligence completed automatically from the credit decision outcome (CGLT-876)");
+        body.addProperty("autoFromCreditDecision", true);
+        body.addProperty("locale", "en");
+        body.addProperty("dateFormat", "yyyy-MM-dd");
+        final String json = body.toString();
+        final JsonCommand command = JsonCommand.from(json, this.fromJsonHelper.parse(json), this.fromJsonHelper, "LOAN", loanId, null,
+                null, null, loanId, null, null, null, null, null, null);
+        return applyDueDiligence(loanId, command);
+    }
+
+    @Override
     public CommandProcessingResult applyDueDiligence(Long loanId, JsonCommand command) {
 
         this.creditDecisionLoanService.assertOutcomeReceived(loanId, "moved to Due Diligence");
@@ -865,6 +913,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         final AppUser currentUser = getAppUserIfPresent();
 
         this.loanDecisionTransitionApiJsonValidator.validateDueDiligence(command.json());
+        final boolean autoFromCreditDecision = Boolean.TRUE
+                .equals(command.booleanObjectValueOfParameterNamed("autoFromCreditDecision"));
         final Loan loan = this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId, true);
         Boolean isIdeaClient = command.booleanObjectValueOfParameterNamed(LoanApiConstants.isIdeaClientParamName);
         if (isIdeaClient == null) {
@@ -875,29 +925,31 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
             isCrbVerificationRequired = Boolean.FALSE;
         }
 
-        // CRB Verification is required for Strata other than Refugee
-        final GlobalConfigurationPropertyData otherInfoConfig = this.configurationReadPlatformService
-                .retrieveGlobalConfiguration("Enable-other-client-info");
-        final Boolean isClientOtherInfoEnable = otherInfoConfig.isEnabled();
-        if (isClientOtherInfoEnable) {
-            final Long clientId = loan.getClientId();
-            final ClientOtherInfoData clientOtherInfoData = this.clientOtherInfoReadPlatformService.retrieveByClientId(clientId);
-            if (clientOtherInfoData == null) {
-                throw new ClientOtherInfoNotFoundException(loan.getId(), clientId);
-            }
-            final CodeValueData strata = clientOtherInfoData.getStrata();
-            if (!strata.getName().equalsIgnoreCase("Refugee") && !isCrbVerificationRequired) {
-                throw new LoanDueDiligenceException("error.msg.required.crb.verification.if.strata.is.not.refugee",
-                        "CRB Verification required because client is not Refugee. " + " Please change client's Strata to Refugee. "
-                                + " If you want to ignore CRB Verification");
+        if (!autoFromCreditDecision) {
+            // CRB Verification is required for Strata other than Refugee
+            final GlobalConfigurationPropertyData otherInfoConfig = this.configurationReadPlatformService
+                    .retrieveGlobalConfiguration("Enable-other-client-info");
+            final Boolean isClientOtherInfoEnable = otherInfoConfig.isEnabled();
+            if (isClientOtherInfoEnable) {
+                final Long clientId = loan.getClientId();
+                final ClientOtherInfoData clientOtherInfoData = this.clientOtherInfoReadPlatformService.retrieveByClientId(clientId);
+                if (clientOtherInfoData == null) {
+                    throw new ClientOtherInfoNotFoundException(loan.getId(), clientId);
+                }
+                final CodeValueData strata = clientOtherInfoData.getStrata();
+                if (!strata.getName().equalsIgnoreCase("Refugee") && !isCrbVerificationRequired) {
+                    throw new LoanDueDiligenceException("error.msg.required.crb.verification.if.strata.is.not.refugee",
+                            "CRB Verification required because client is not Refugee. " + " Please change client's Strata to Refugee. "
+                                    + " If you want to ignore CRB Verification");
 
+                }
             }
-        }
 
-        // Do validation for kiva loans
-        Fund fund = loan.getFund();
-        if (fund != null && fund.getName().equalsIgnoreCase("kiva")) {
-            kivaLoanService.validateLoanKivaDetails(loan);
+            // Do validation for kiva loans
+            Fund fund = loan.getFund();
+            if (fund != null && fund.getName().equalsIgnoreCase("kiva")) {
+                kivaLoanService.validateLoanKivaDetails(loan);
+            }
         }
 
         final LoanDecision loanDecision = this.loanDecisionRepository.findLoanDecisionByLoanId(loan.getId());
@@ -935,22 +987,24 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
 
         if (!isIdeaClient) {
             loanDecision.setIdeaClient(false);
-            // check for cashflow and financial ratio. Idea Client does not have a cashflow/ balancesheet
+            if (!autoFromCreditDecision) {
+                // check for cashflow and financial ratio. Idea Client does not have a cashflow/ balancesheet
 
-            LoanCashFlowReport cashFlowReport = this.loanReadPlatformService.retrieveCashFlowReport(loanId);
-            if (CollectionUtils.isEmpty(cashFlowReport.getCashFlowProjectionDataList())) {
-                throw new LoanDueDiligenceException("error.msg.loan.required.cashflow.data", "CashFlow data not available.");
-            }
-            LoanFinancialRatioData financialRatioData = this.loanReadPlatformService.findLoanFinancialRatioDataByLoanId(loanId);
-            if (financialRatioData == null) {
-                throw new LoanDueDiligenceException("error.msg.loan.required.financialRatio.data", "Financial Ratio data not available.");
-            }
+                LoanCashFlowReport cashFlowReport = this.loanReadPlatformService.retrieveCashFlowReport(loanId);
+                if (CollectionUtils.isEmpty(cashFlowReport.getCashFlowProjectionDataList())) {
+                    throw new LoanDueDiligenceException("error.msg.loan.required.cashflow.data", "CashFlow data not available.");
+                }
+                LoanFinancialRatioData financialRatioData = this.loanReadPlatformService.findLoanFinancialRatioDataByLoanId(loanId);
+                if (financialRatioData == null) {
+                    throw new LoanDueDiligenceException("error.msg.loan.required.financialRatio.data", "Financial Ratio data not available.");
+                }
 
-            // Get calculated amount from CashFlow Projection Report
-            BigDecimal calculatedAmount = this.loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(calculatedAmount) > 0) {
-                throw new PlatformDataIntegrityException("error.msg.loan.recommended.amount.cannot.be.greater.than.calculated.amount",
-                        "Recommended amount cannot be greater than the calculated amount", calculatedAmount);
+                // Get calculated amount from CashFlow Projection Report
+                BigDecimal calculatedAmount = this.loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
+                if (recommendedAmount.compareTo(calculatedAmount) > 0) {
+                    throw new PlatformDataIntegrityException("error.msg.loan.recommended.amount.cannot.be.greater.than.calculated.amount",
+                            "Recommended amount cannot be greater than the calculated amount", calculatedAmount);
+                }
             }
             validateRecommendedAmountShouldNotBeGreaterThanProposedAmount(loan.getProposedPrincipal(), recommendedAmount);
         } else {
@@ -961,20 +1015,112 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
 
         validateDueDiligenceBusinessRule(command, loan, loanDecision);
 
+        // FR-03 / CGLT-876 D-11: revalidate before assembling/routing. A failed recheck withdraws AUTO_APPROVE onto
+        // the exception queue and must stop Due Diligence / IC routing (do not ignore the boolean).
+        if (!this.creditDecisionLoanService.revalidateAutomation(loanId)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.revalidation.held",
+                    "Pre-approval revalidation failed for this application, so Due Diligence and IC routing cannot continue. "
+                            + "The automated decision was withdrawn onto the exception queue.");
+        }
+
         LoanDecision loanDecisionObj = loanDecisionAssembler.assembleDueDiligenceFrom(command, currentUser, loanDecision);
 
-        // An application the decision engine approved skips IC review. One that needs it, or has no automated decision, goes to IC
-        final boolean skipsIcReview = this.creditDecisionLoanService.bypassesIcReview(loanId);
-        loanDecisionObj.setNextLoanIcReviewDecisionState(
-                (skipsIcReview ? LoanDecisionState.PREPARE_AND_SIGN_CONTRACT : LoanDecisionState.IC_REVIEW_LEVEL_ONE).getValue());
+        // CGLT-876: after Due Diligence, GO → last applicable IC (currency matrix); REVIEW → IC Level 1.
+        List<IcReviewLevelConfig> bypassedLevels = List.of();
+        AppUser designatedApprover = null;
+        String routedTo = null;
+        String routingDecision = null;
+        final Integer previousState = LoanDecisionState.REVIEW_APPLICATION.getValue();
+        final boolean goToLastIc = this.creditDecisionLoanService.routesToLastIcReview(loanId);
+        final boolean reviewToFirstIc = this.creditDecisionLoanService.requiresIcReview(loanId);
+        final boolean forceIcLevelOne = this.creditDecisionLoanService.forcesIcLevelOne(loanId);
+        if (goToLastIc) {
+            final List<IcReviewLevelConfig> levels = this.icReviewLevelConfigRepository.findAllActiveOrderByDisplayOrder();
+            if (levels.isEmpty()) {
+                final String unresolved = "The decision engine returned GO, but no active IC review level is configured, so the loan cannot be routed.";
+                this.creditDecisionLoanService.holdForUnresolvedIcLevel(loanId, unresolved);
+                throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.level.unresolved", unresolved);
+            }
+            final LoanApprovalMatrix approvalMatrix = this.loanApprovalMatrixRepository
+                    .findLoanApprovalMatrixByCurrency(loan.getCurrencyCode());
+            final List<Loan> loanIndividualCounter = this.loanDecisionStateUtilService.getLoanCounter(loan);
+            final Boolean isLoanFirstCycle = this.loanDecisionStateUtilService.isLoanFirstCycle(loanIndividualCounter);
+            final Boolean isLoanUnsecure = this.loanDecisionStateUtilService.isLoanUnSecure(loan);
+            final IcReviewLevelConfig destination = this.loanDecisionStateUtilService.resolveLastApplicableIcLevel(approvalMatrix,
+                    isLoanFirstCycle, isLoanUnsecure, recommendedAmount);
+            if (destination == null) {
+                // CGLT-876 D-08: park on the exception queue instead of leaving the loan half-routed with no IC path.
+                final String unresolved = "The decision engine returned GO, but no applicable IC review level fits the "
+                        + loan.getCurrencyCode() + " approval matrix for the recommended amount, so the loan cannot be routed.";
+                this.creditDecisionLoanService.holdForUnresolvedIcLevel(loanId, unresolved);
+                throw new GeneralPlatformDomainRuleException("error.msg.creditdecision.loan.ic.level.unresolved", unresolved);
+            }
+            loanDecisionObj.setNextLoanIcReviewDecisionState(destination.getDecisionStateValue());
+            final int destinationIndex = levels.indexOf(destination);
+            if (destinationIndex > 0) {
+                bypassedLevels = new ArrayList<>(levels.subList(0, destinationIndex));
+            }
+            routedTo = "GO outcome: Due Diligence complete; previous=" + previousState + " destination="
+                    + destination.getDecisionStateValue() + " (" + destination.getLevelName()
+                    + ", last applicable IC for " + loan.getCurrencyCode() + " matrix)"
+                    + (bypassedLevels.isEmpty() ? ""
+                            : "; skipping " + bypassedLevels.stream().map(IcReviewLevelConfig::getLevelName)
+                                    .collect(Collectors.joining(", ")));
+            routingDecision = org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome.AUTO_APPROVE;
+        } else if (reviewToFirstIc || forceIcLevelOne) {
+            // REVIEW (and kill-switch / MANUAL_IC) always enter at the first active IC level — not via delegated authority
+            final Integer firstState = this.dynamicIcReviewLevelHelper.getFirstIcReviewDecisionState();
+            final Integer destinationState = firstState != null ? firstState : LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue();
+            loanDecisionObj.setNextLoanIcReviewDecisionState(destinationState);
+            routingDecision = org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome.IC_REVIEW_REQUIRED;
+            if (forceIcLevelOne) {
+                routedTo = "Forced to IC Level 1 by kill switch or exception MANUAL_IC override; previous=" + previousState
+                        + " destination=" + destinationState;
+            } else if (reviewToFirstIc) {
+                routedTo = "REVIEW outcome: Due Diligence complete; previous=" + previousState + " destination=" + destinationState
+                        + " (IC Level 1)";
+            } else {
+                loanDecisionObj.setNextLoanIcReviewDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
+            }
+        } else {
+            loanDecisionObj.setNextLoanIcReviewDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
+        }
         Integer nextStage = loanDecisionObj.getNextLoanIcReviewDecisionState();
-        final AppUser nextApprover = getNextApprover(command, nextStage);
-        setNextApprover(loanDecisionObj,nextStage,nextApprover);
+        final AppUser nextApprover;
+        if (designatedApprover != null) {
+            nextApprover = designatedApprover;
+        } else if (autoFromCreditDecision) {
+            nextApprover = null;
+        } else {
+            nextApprover = getNextApprover(command, nextStage);
+        }
+        if (nextApprover != null) {
+            setNextApprover(loanDecisionObj, nextStage, nextApprover);
+        }
+
+        applyPreDisbursementTermAndRegenerateSchedule(loan, termFrequency, termPeriodFrequencyEnum);
 
         LoanDecision savedObj = loanDecisionRepository.saveAndFlush(loanDecisionObj);
 
         Loan loanObj = loan;
         loanObj.setLoanDecisionState(LoanDecisionState.DUE_DILIGENCE.getValue());
+        if (!bypassedLevels.isEmpty()) {
+            // The skipped levels are recorded as bypassed, so the history shows why they never signed, and the loan sits
+            // just below the level it enters, which is where that level expects it to be.
+            final LocalDate bypassedOn = DateUtils.getBusinessLocalDate();
+            for (final IcReviewLevelConfig level : bypassedLevels) {
+                markLevelBypassed(savedObj, level, bypassedOn, savedObj.getDueDiligenceRecommendedAmount(),
+                        savedObj.getDueDiligenceTermFrequency(), savedObj.getDueDiligenceTermFrequencyType(),
+                        "Bypassed: earlier IC level not required for GO — routed to last applicable IC (CGLT-876)");
+            }
+            final Integer lastBypassed = bypassedLevels.get(bypassedLevels.size() - 1).getDecisionStateValue();
+            savedObj.setLoanDecisionState(lastBypassed);
+            savedObj = loanDecisionRepository.saveAndFlush(savedObj);
+            loanObj.setLoanDecisionState(lastBypassed);
+        }
+        if (routedTo != null && routingDecision != null) {
+            this.creditDecisionLoanService.recordRouting(loanId, routedTo, routingDecision);
+        }
         this.loanRepositoryWrapper.saveAndFlush(loanObj);
 
         Note note = null;
@@ -1148,14 +1294,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                             loan.getCurrencyCode()));
         }
 
-        if (!loanDecision.getIdeaClient()) {
-            final BigDecimal maxLoanAmountFromCashFlow = loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(maxLoanAmountFromCashFlow) > 0) {
-                throw new GeneralPlatformDomainRuleException(
-                        "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
-                        "Recommended amount can not be greater than auto-computed recommended amount", maxLoanAmountFromCashFlow);
-            }
-        }
+        assertIcRecommendedAmountWithinCashflowCeiling(loan, loanDecision, recommendedAmount);
 
         // Get Loan Matrix
         // Determine which cycle of this Loan Account
@@ -1174,14 +1313,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                 LoanDecisionState.IC_REVIEW_LEVEL_ONE, dueDiligenceRecommendedAmount);
 
         final Integer nextDecisionStage = loanDecision.getNextLoanIcReviewDecisionState();
-        if (nextDecisionStage.equals(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue())) {
-            final Map<String, Object> changes = loan.loanApplicationICReview(currentUser, command);
-            if (!changes.isEmpty()) {
-                LocalDate recalculateFrom = null;
-                ScheduleGeneratorDTO scheduleGeneratorDTO = this.loanUtilService.buildScheduleGeneratorDTO(loan, recalculateFrom);
-                loan.regenerateRepaymentSchedule(scheduleGeneratorDTO);
-            }
-        }
+        applyAcceptedIcTerms(loan, currentUser, command, nextDecisionStage, termFrequency, termPeriodFrequencyEnum);
 
         LoanDecision loanDecisionObj = loanDecisionAssembler.assembleIcReviewDecisionLevelOneFrom(command, currentUser, loanDecision, false,
                 icReviewOn, recommendedAmount, termFrequency, termPeriodFrequencyEnum);
@@ -1287,14 +1419,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                             loan.getCurrencyCode()));
         }
 
-        if (!loanDecision.getIdeaClient()) {
-            final BigDecimal maxLoanAmountFromCashFlow = loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(maxLoanAmountFromCashFlow) > 0) {
-                throw new GeneralPlatformDomainRuleException(
-                        "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
-                        "Recommended amount can not be greater than auto-computed recommended amount", maxLoanAmountFromCashFlow);
-            }
-        }
+        assertIcRecommendedAmountWithinCashflowCeiling(loan, loanDecision, recommendedAmount);
 
         // Get Loan Matrix
         // Determine which cycle of this Loan Account
@@ -1313,14 +1438,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                 LoanDecisionState.IC_REVIEW_LEVEL_TWO, dueDiligenceRecommendedAmount);
 
         final Integer nextDecisionStage = loanDecision.getNextLoanIcReviewDecisionState();
-        if (nextDecisionStage.equals(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue())) {
-            final Map<String, Object> changes = loan.loanApplicationICReview(currentUser, command);
-            if (!changes.isEmpty()) {
-                LocalDate recalculateFrom = null;
-                ScheduleGeneratorDTO scheduleGeneratorDTO = this.loanUtilService.buildScheduleGeneratorDTO(loan, recalculateFrom);
-                loan.regenerateRepaymentSchedule(scheduleGeneratorDTO);
-            }
-        }
+        applyAcceptedIcTerms(loan, currentUser, command, nextDecisionStage, termFrequency, termPeriodFrequencyEnum);
 
         LoanDecision loanDecisionObj = loanDecisionAssembler.assembleIcReviewDecisionLevelTwoFrom(command, currentUser, loanDecision,
                 Boolean.FALSE, icReviewOn, recommendedAmount, termFrequency, termPeriodFrequencyEnum);
@@ -1426,14 +1544,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                             loan.getCurrencyCode()));
         }
 
-        if (!loanDecision.getIdeaClient()) {
-            final BigDecimal maxLoanAmountFromCashFlow = loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(maxLoanAmountFromCashFlow) > 0) {
-                throw new GeneralPlatformDomainRuleException(
-                        "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
-                        "Recommended amount can not be greater than auto-computed recommended amount", maxLoanAmountFromCashFlow);
-            }
-        }
+        assertIcRecommendedAmountWithinCashflowCeiling(loan, loanDecision, recommendedAmount);
 
         // Get Loan Matrix
         // Determine which cycle of this Loan Account
@@ -1452,14 +1563,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                 LoanDecisionState.IC_REVIEW_LEVEL_THREE, dueDiligenceRecommendedAmount);
 
         final Integer nextDecisionStage = loanDecision.getNextLoanIcReviewDecisionState();
-        if (nextDecisionStage.equals(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue())) {
-            final Map<String, Object> changes = loan.loanApplicationICReview(currentUser, command);
-            if (!changes.isEmpty()) {
-                LocalDate recalculateFrom = null;
-                ScheduleGeneratorDTO scheduleGeneratorDTO = this.loanUtilService.buildScheduleGeneratorDTO(loan, recalculateFrom);
-                loan.regenerateRepaymentSchedule(scheduleGeneratorDTO);
-            }
-        }
+        applyAcceptedIcTerms(loan, currentUser, command, nextDecisionStage, termFrequency, termPeriodFrequencyEnum);
 
         LoanDecision loanDecisionObj = loanDecisionAssembler.assembleIcReviewDecisionLevelThreeFrom(command, currentUser, loanDecision,
                 Boolean.FALSE, icReviewOn, recommendedAmount, termFrequency, termPeriodFrequencyEnum);
@@ -1565,14 +1669,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                             loan.getCurrencyCode()));
         }
 
-        if (!loanDecision.getIdeaClient()) {
-            final BigDecimal maxLoanAmountFromCashFlow = loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(maxLoanAmountFromCashFlow) > 0) {
-                throw new GeneralPlatformDomainRuleException(
-                        "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
-                        "Recommended amount can not be greater than auto-computed recommended amount", maxLoanAmountFromCashFlow);
-            }
-        }
+        assertIcRecommendedAmountWithinCashflowCeiling(loan, loanDecision, recommendedAmount);
 
         // Get Loan Matrix
         // Determine which cycle of this Loan Account
@@ -1591,14 +1688,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                 LoanDecisionState.IC_REVIEW_LEVEL_FOUR, dueDiligenceRecommendedAmount);
 
         final Integer nextDecisionStage = loanDecision.getNextLoanIcReviewDecisionState();
-        if (nextDecisionStage.equals(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue())) {
-            final Map<String, Object> changes = loan.loanApplicationICReview(currentUser, command);
-            if (!changes.isEmpty()) {
-                LocalDate recalculateFrom = null;
-                ScheduleGeneratorDTO scheduleGeneratorDTO = this.loanUtilService.buildScheduleGeneratorDTO(loan, recalculateFrom);
-                loan.regenerateRepaymentSchedule(scheduleGeneratorDTO);
-            }
-        }
+        applyAcceptedIcTerms(loan, currentUser, command, nextDecisionStage, termFrequency, termPeriodFrequencyEnum);
 
         LoanDecision loanDecisionObj = loanDecisionAssembler.assembleIcReviewDecisionLevelFourFrom(command, currentUser, loanDecision,
                 Boolean.FALSE, icReviewOn, recommendedAmount, termFrequency, termPeriodFrequencyEnum);
@@ -1704,14 +1794,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                             loan.getCurrencyCode()));
         }
 
-        if (!loanDecision.getIdeaClient()) {
-            final BigDecimal maxLoanAmountFromCashFlow = loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(maxLoanAmountFromCashFlow) > 0) {
-                throw new GeneralPlatformDomainRuleException(
-                        "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
-                        "Recommended amount can not be greater than auto-computed recommended amount", maxLoanAmountFromCashFlow);
-            }
-        }
+        assertIcRecommendedAmountWithinCashflowCeiling(loan, loanDecision, recommendedAmount);
 
         // Get Loan Matrix
         // Determine which cycle of this Loan Account
@@ -1731,14 +1814,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                 LoanDecisionState.IC_REVIEW_LEVEL_FIVE, dueDiligenceRecommendedAmount);
 
         final Integer nextDecisionStage = loanDecision.getNextLoanIcReviewDecisionState();
-        if (nextDecisionStage.equals(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue())) {
-            final Map<String, Object> changes = loan.loanApplicationICReview(currentUser, command);
-            if (!changes.isEmpty()) {
-                LocalDate recalculateFrom = null;
-                ScheduleGeneratorDTO scheduleGeneratorDTO = this.loanUtilService.buildScheduleGeneratorDTO(loan, recalculateFrom);
-                loan.regenerateRepaymentSchedule(scheduleGeneratorDTO);
-            }
-        }
+        applyAcceptedIcTerms(loan, currentUser, command, nextDecisionStage, termFrequency, termPeriodFrequencyEnum);
 
         LoanDecision loanDecisionObj = loanDecisionAssembler.assembleIcReviewDecisionLevelFiveFrom(command, currentUser, loanDecision,
                 Boolean.FALSE, icReviewOn, recommendedAmount, termFrequency, termPeriodFrequencyEnum);
@@ -2015,8 +2091,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         loanDecisionStateUtilService.validateLoanDisbursementDataWithMeetingDate(loan);
         loanDecisionStateUtilService.validateLoanTopUp(loan);
         LocalDate dueDiligenceOn = command.localDateValueOfParameterNamed(LoanApiConstants.dueDiligenceOnDateParameterName);
-        // Review Loan Application should not be before Due Diligence date
-        if (dueDiligenceOn.isBefore(loanDecision.getReviewApplicationOn())) {
+        // Review Loan Application should not be before Due Diligence date (skip when review date was never stored)
+        if (loanDecision.getReviewApplicationOn() != null && dueDiligenceOn.isBefore(loanDecision.getReviewApplicationOn())) {
             throw new GeneralPlatformDomainRuleException("error.msg.loan.due.diligence.date.should.be.after.review.application.date",
                     "Approve Due Diligence date" + dueDiligenceOn + " should be after Loan Review Application date "
                             + loanDecision.getReviewApplicationOn());
@@ -2076,6 +2152,35 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         if (recommendedAmount.compareTo(proposedAmount) > 0) {
             throw new PlatformDataIntegrityException("error.msg.loan.recommended.amount.cannot.be.greater.than.applied.amount",
                     "Recommended amount cannot be greater than the Applied amount", proposedAmount);
+        }
+    }
+
+    /**
+     * CGLT-876: IC review cashflow ceiling. Idea clients skip it. Kill switch / LIVE auto-DD often lands loans on IC
+     * Level 1 without usable cashflow; when capacity is missing or ≤ 0, use the Due Diligence recommended amount as the
+     * ceiling so Submit is not blocked by a hard 0 cap. UI still shows the raw cashflow figure.
+     */
+    private void assertIcRecommendedAmountWithinCashflowCeiling(final Loan loan, final LoanDecision loanDecision,
+            final BigDecimal recommendedAmount) {
+        if (Boolean.TRUE.equals(loanDecision.getIdeaClient()) || recommendedAmount == null) {
+            return;
+        }
+        BigDecimal ceiling = null;
+        try {
+            ceiling = this.loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
+        } catch (final RuntimeException ignored) {
+            // no usable cashflow report — fall back to Due Diligence amount below
+        }
+        if (ceiling == null || ceiling.compareTo(BigDecimal.ZERO) <= 0) {
+            ceiling = loanDecision.getDueDiligenceRecommendedAmount();
+        }
+        if (ceiling == null || ceiling.compareTo(BigDecimal.ZERO) <= 0) {
+            return;
+        }
+        if (recommendedAmount.compareTo(ceiling) > 0) {
+            throw new GeneralPlatformDomainRuleException(
+                    "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
+                    "Recommended amount can not be greater than auto-computed recommended amount", ceiling);
         }
     }
 
@@ -2228,14 +2333,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                             loan.getCurrencyCode()));
         }
 
-        if (!Boolean.TRUE.equals(loanDecision.getIdeaClient())) {
-            final BigDecimal maxLoanAmountFromCashFlow = loanDecisionStateUtilService.getMaxLoanAmountFromCashFlow(loan);
-            if (recommendedAmount.compareTo(maxLoanAmountFromCashFlow) > 0) {
-                throw new GeneralPlatformDomainRuleException(
-                        "error.msg.loan.ic.review.recommended.amount.can.not.greater.than.auto.computed.amount",
-                        "Recommended amount can not be greater than auto-computed recommended amount", maxLoanAmountFromCashFlow);
-            }
-        }
+        assertIcRecommendedAmountWithinCashflowCeiling(loan, loanDecision, recommendedAmount);
 
         // Get Loan Matrix and determine cycle
         List<Loan> loanIndividualCounter = loanDecisionStateUtilService.getLoanCounter(loan);
@@ -2257,14 +2355,7 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                 levelNumber, dueDiligenceRecommendedAmount);
 
         final Integer nextDecisionStage = loanDecision.getNextLoanIcReviewDecisionState();
-        if (LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue().equals(nextDecisionStage)) {
-            final Map<String, Object> changes = loan.loanApplicationICReview(currentUser, command);
-            if (!changes.isEmpty()) {
-                LocalDate recalculateFrom = null;
-                ScheduleGeneratorDTO scheduleGeneratorDTO = this.loanUtilService.buildScheduleGeneratorDTO(loan, recalculateFrom);
-                loan.regenerateRepaymentSchedule(scheduleGeneratorDTO);
-            }
-        }
+        applyAcceptedIcTerms(loan, currentUser, command, nextDecisionStage, termFrequency, termPeriodFrequencyEnum);
 
         // Save decision data in the dynamic table - check for existing record first
         LoanDecisionLevel decisionLevel = loanDecisionLevelRepository
@@ -2552,8 +2643,39 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
     private void updateLegacyIcReviewFields(LoanDecision loanDecision, Integer levelNumber, JsonCommand command,
             AppUser currentUser, LocalDate icReviewOn, BigDecimal recommendedAmount,
             Integer termFrequency, Integer termPeriodFrequencyEnum, boolean isReject) {
+        updateLegacyIcReviewFields(loanDecision, levelNumber, command.stringValueOfParameterNamed("note"), currentUser, icReviewOn,
+                recommendedAmount, termFrequency, termPeriodFrequencyEnum, isReject);
+    }
 
-        String note = command.stringValueOfParameterNamed("note");
+    /** Records a level as bypassed under the delegated authority rules, in the legacy fields and in the level table. */
+    private void markLevelBypassed(LoanDecision loanDecision, IcReviewLevelConfig level, LocalDate on, BigDecimal recommendedAmount,
+            Integer termFrequency, Integer termPeriodFrequencyEnum, String note) {
+        LoanDecisionLevel decisionLevel = loanDecisionLevelRepository.findByLoanDecisionIdAndLevelNumber(loanDecision.getId(),
+                level.getLevelNumber());
+        if (decisionLevel == null) {
+            decisionLevel = new LoanDecisionLevel();
+            decisionLevel.setLoanDecision(loanDecision);
+            decisionLevel.setIcReviewLevel(level);
+            decisionLevel.setLevelNumber(level.getLevelNumber());
+        }
+        decisionLevel.setNote(note);
+        decisionLevel.setIsSigned(true);
+        decisionLevel.setIsRejected(false);
+        decisionLevel.setDecisionOn(on);
+        decisionLevel.setDecisionBy(null);
+        decisionLevel.setRecommendedAmount(recommendedAmount);
+        decisionLevel.setTermFrequency(termFrequency);
+        decisionLevel.setTermPeriodFrequencyEnum(termPeriodFrequencyEnum);
+        loanDecisionLevelRepository.save(decisionLevel);
+        if (level.getLevelNumber() <= 5) {
+            updateLegacyIcReviewFields(loanDecision, level.getLevelNumber(), note, null, on, recommendedAmount, termFrequency,
+                    termPeriodFrequencyEnum, false);
+        }
+    }
+
+    private void updateLegacyIcReviewFields(LoanDecision loanDecision, Integer levelNumber, String note,
+            AppUser currentUser, LocalDate icReviewOn, BigDecimal recommendedAmount,
+            Integer termFrequency, Integer termPeriodFrequencyEnum, boolean isReject) {
 
         switch (levelNumber) {
             case 1:
@@ -2654,4 +2776,30 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
             }
         }
     }
+    private void applyAcceptedIcTerms(final Loan loan, final AppUser currentUser, final JsonCommand command,
+            final Integer nextDecisionStage, final Integer termFrequency, final Integer termPeriodFrequencyEnum) {
+        if (loan.isDisbursed()) {
+            return;
+        }
+        if (LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue().equals(nextDecisionStage)) {
+            if (!loan.loanApplicationICReview(currentUser, command).isEmpty()) {
+                regenerateDecisionSchedule(loan);
+            }
+        } else {
+            applyPreDisbursementTermAndRegenerateSchedule(loan, termFrequency, termPeriodFrequencyEnum);
+        }
+    }
+
+    private void applyPreDisbursementTermAndRegenerateSchedule(final Loan loan, final Integer termFrequency,
+            final Integer termPeriodFrequencyEnum) {
+        if (loan.applyRecommendedRepaymentTerm(termFrequency, termPeriodFrequencyEnum)) {
+            regenerateDecisionSchedule(loan);
+        }
+    }
+
+    private void regenerateDecisionSchedule(final Loan loan) {
+        final ScheduleGeneratorDTO scheduleGenerator = this.loanUtilService.buildScheduleGeneratorDTO(loan, null);
+        loan.regenerateRepaymentSchedule(scheduleGenerator);
+    }
+
 }

@@ -25,7 +25,6 @@ import org.apache.fineract.portfolio.loanaccount.domain.LoanTermVariationType;
 
 public class LoanTermVariationsData implements Comparable<LoanTermVariationsData> {
 
-    @SuppressWarnings("unused")
     private final Long id;
     private final EnumOptionData termType;
     private LocalDate termVariationApplicableFrom;
@@ -52,6 +51,10 @@ public class LoanTermVariationsData implements Comparable<LoanTermVariationsData
         this.decimalValue = decimalValue;
         this.dateValue = dateValue;
         this.isSpecificToInstallment = isSpecificToInstallment;
+    }
+
+    public Long getId() {
+        return this.id;
     }
 
     public EnumOptionData getTermType() {

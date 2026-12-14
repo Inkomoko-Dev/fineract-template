@@ -43,6 +43,8 @@ import org.glassfish.jersey.internal.util.collection.MultivaluedStringMap;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -112,13 +114,14 @@ class RunreportsApiResourceTest {
         verify(this.processService, never()).processRequest(any(), any());
     }
 
-    @Test
-    void unauthorisedRunIsAuditedAsDeniedAndNotExecuted() {
+    @ParameterizedTest
+    @ValueSource(strings = { REPORT, "Loan Payment Details Report" })
+    void unauthorisedRunIsAuditedAsDeniedAndNotExecuted(String reportName) {
         when(this.context.authenticatedUser()).thenReturn(this.user);
-        when(this.user.hasNotPermissionForReport(REPORT)).thenReturn(true);
+        when(this.user.hasNotPermissionForReport(reportName)).thenReturn(true);
 
-        assertThatThrownBy(() -> this.resource.runReport(REPORT, this.uriInfo, false)).isInstanceOf(NoAuthorizationException.class);
-        verify(this.auditService).recordDeniedReportRun(eq(REPORT), any());
+        assertThatThrownBy(() -> this.resource.runReport(reportName, this.uriInfo, false)).isInstanceOf(NoAuthorizationException.class);
+        verify(this.auditService).recordDeniedReportRun(eq(reportName), any());
         verify(this.auditService, never()).recordReportRun(any(), any());
         verifyNoInteractions(this.processService);
     }

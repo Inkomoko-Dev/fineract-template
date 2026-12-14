@@ -22,6 +22,7 @@ import com.google.gson.JsonObject;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.core.api.JsonCommand;
+import org.apache.fineract.infrastructure.core.persistence.AfterCommitExecutor;
 import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionOutcome;
@@ -34,7 +35,12 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Carries out the INELIGIBLE directive of the credit decision process flow: when the decision engine finds an application
- * ineligible and the profile is Live, the application is rejected. Shadow mode only records the outcome.
+ * ineligible and the profile is Live, the application is rejected. Shadow mode only records the outcome. Held NO-GO
+ * replies (missing/contradictory recommended action) stay INELIGIBLE for a manual reject and are never promoted to IC
+ * (CGLT-876 D-07).
+ *
+ * <p>Uses {@link AfterCommitExecutor} and restores the publisher's tenant/security context (CGLT-876 D-01 — same as
+ * {@link CreditDecisionRoutingListener}).
  */
 @Slf4j
 @Component
@@ -53,11 +59,22 @@ public class CreditDecisionRejectionListener {
         if (!event.isLive() || !CreditDecisionOutcome.INELIGIBLE.equals(event.getDecision())) {
             return;
         }
+        AfterCommitExecutor.execute(() -> CreditDecisionRoutingListener.withPublisherContext(event, () -> rejectAfterCommit(event)));
+    }
+
+    private void rejectAfterCommit(final CreditDecisionOutcomeRecorded event) {
         final Long loanId = event.getLoanId();
+        if (event.isHeld()) {
+            // NO-GO kept off IC, but not auto-rejected when the recommended action was missing/contradictory.
+            creditDecisionLoanService.recordRejection(loanId, false,
+                    "INELIGIBLE was held for manual rejection (recommended action missing or contradictory); reject it by hand");
+            return;
+        }
+        final String reasonSuffix = event.getReasonCodes() == null || event.getReasonCodes().isBlank() ? ""
+                : " (" + event.getReasonCodes() + ")";
         final JsonObject body = new JsonObject();
         body.addProperty("rejectedOnDate", DateUtils.getBusinessLocalDate().toString());
-        body.addProperty("note", "Rejected automatically: the decision engine found the application INELIGIBLE"
-                + (event.getReasonCodes() == null || event.getReasonCodes().isBlank() ? "" : " (" + event.getReasonCodes() + ")"));
+        body.addProperty("note", "Rejected automatically: the decision engine found the application INELIGIBLE" + reasonSuffix);
         body.addProperty("locale", "en");
         body.addProperty("dateFormat", DATE_FORMAT);
         try {
@@ -65,9 +82,8 @@ public class CreditDecisionRejectionListener {
             final JsonCommand command = JsonCommand.from(json, fromJsonHelper.parse(json), fromJsonHelper, "LOAN", loanId, null, null,
                     null, loanId, null, null, null, null, null, null);
             new TransactionTemplate(transactionManager).executeWithoutResult(status -> loans.rejectApplication(loanId, command));
-            creditDecisionLoanService.recordRejection(loanId, true, "The application was rejected automatically");
+            creditDecisionLoanService.recordRejection(loanId, true, "The application was rejected automatically" + reasonSuffix);
         } catch (final RuntimeException e) {
-            // the application stays where it is, and the person is told why it could not be rejected
             log.warn("Could not reject loan {} after an INELIGIBLE outcome: {}", loanId, e.getMessage());
             creditDecisionLoanService.recordRejection(loanId, false,
                     "The application could not be rejected automatically, reject it by hand: " + e.getMessage());

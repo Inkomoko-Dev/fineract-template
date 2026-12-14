@@ -60,6 +60,11 @@ public final class LoanRescheduleRequestEnumerations {
                         LoanStatus.REJECTED.getCode(), "Rejected");
             break;
 
+            case UNDO_LOAN_RESCHEDULE:
+                enumData = new LoanRescheduleRequestStatusEnumData(LoanStatus.UNDO_LOAN_RESCHEDULE.getValue().longValue(),
+                        LoanStatus.UNDO_LOAN_RESCHEDULE.getCode(), "Rolled Back");
+            break;
+
             default:
             break;
         }

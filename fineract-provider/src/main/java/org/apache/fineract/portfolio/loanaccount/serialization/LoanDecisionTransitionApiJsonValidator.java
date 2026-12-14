@@ -104,7 +104,7 @@ public final class LoanDecisionTransitionApiJsonValidator {
                 LoanApiConstants.dateFormatParameterName, LoanApiConstants.dueDiligenceOnDateParameterName,
                 LoanApiConstants.dueDiligenceRecommendedAmountParameterName, LoanApiConstants.recommendedLoanTermFrequencyParameterName,
                 LoanApiConstants.recommendedLoanTermFrequencyTypeParameterName, LoanApiConstants.isIdeaClientParamName,
-                LoanApiConstants.isCrbVerificationRequiredParamName,LoanApiConstants.nextApproverUserId));
+                LoanApiConstants.isCrbVerificationRequiredParamName, LoanApiConstants.nextApproverUserId, "autoFromCreditDecision"));
 
         final Type typeOfMap = new TypeToken<Map<String, Object>>() {}.getType();
         this.fromApiJsonHelper.checkForUnsupportedParameters(typeOfMap, json, disbursementParameters);

@@ -19,12 +19,28 @@
 package org.apache.fineract.portfolio.loanaccount.rescheduleloan.domain;
 
 import java.util.List;
+import java.util.Optional;
+import javax.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 public interface LoanRescheduleRequestRepository
         extends JpaRepository<LoanRescheduleRequest, Long>, JpaSpecificationExecutor<LoanRescheduleRequest> {
 
     List<LoanRescheduleRequest> findByLoanIdAndStatusEnum(final Long loanId, final Integer statusEnum);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select request from LoanRescheduleRequest request where request.loan.id = :loanId and request.statusEnum = :status")
+    List<LoanRescheduleRequest> findPendingForUpdate(@Param("loanId") Long loanId, @Param("status") Integer status);
+
+    @Query("select request.loan.id from LoanRescheduleRequest request where request.id = :requestId")
+    Optional<Long> findLoanIdByRequestId(@Param("requestId") Long requestId);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select request from LoanRescheduleRequest request where request.id = :requestId")
+    Optional<LoanRescheduleRequest> findRequestForUpdate(@Param("requestId") Long requestId);
 
 }

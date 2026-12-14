@@ -24,16 +24,24 @@ import org.apache.fineract.infrastructure.jobs.annotation.CronTarget;
 import org.apache.fineract.infrastructure.jobs.service.JobName;
 import org.springframework.stereotype.Service;
 
-/** The scheduled job that sends failed credit decision requests again once their retry time has come. */
+/**
+ * The scheduled job that (1) drains durable automatic-start outbox rows left PENDING after a restart (CGLT-877) and
+ * (2) sends failed credit decision requests again once their retry time has come.
+ */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class CreditDecisionRetryJobService {
 
     private final CreditDecisionLoanService service;
+    private final CreditDecisionAutoStart autoStart;
 
     @CronTarget(jobName = JobName.RETRY_FAILED_CREDIT_DECISIONS)
     public void retryFailedCreditDecisions() {
+        final int started = autoStart.drainPending();
+        if (started > 0) {
+            log.info("Processed {} pending automatic credit decision start(s) from the outbox", started);
+        }
         final int sent = service.retryDue();
         if (sent > 0) {
             log.info("Sent {} failed credit decision request(s) again", sent);
