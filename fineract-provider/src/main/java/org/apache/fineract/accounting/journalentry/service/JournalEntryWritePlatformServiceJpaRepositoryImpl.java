@@ -72,6 +72,8 @@ import org.apache.fineract.infrastructure.core.exception.PlatformDataIntegrityEx
 import org.apache.fineract.infrastructure.core.persistence.AfterCommitExecutor;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
+import org.apache.fineract.infrastructure.Odoo.OdooJournalDispatchClaim;
+import org.apache.fineract.infrastructure.hooks.domain.HookRepository;
 import org.apache.fineract.infrastructure.hooks.event.HookEvent;
 import org.apache.fineract.infrastructure.hooks.event.HookEventSource;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
@@ -140,8 +142,9 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
     private final LoanTransactionRepository loanTransactionRepository;
     private final EntityDisbursementDefaultsService entityDisbursementDefaultsService;
     private final ClientAddressLocationValidator clientAddressLocationValidator;
+    private final HookRepository hookRepository;
+    private final OdooJournalDispatchClaim odooJournalDispatchClaim;
 
-    // transaction types createJournalEntriesForLoan actually posts to Odoo, shared with the real-time notifier below
     private static final List<Long> ODOO_POSTABLE_TRANSACTION_TYPES = Arrays.asList(1L, 2L, 4L, 5L, 6L, 8L, 9L, 10L, 19L, 26L, 27L, 31L, 33L);
 
     @Value("${app.local-ip}")
@@ -531,6 +534,7 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
 
     public void postHookForLoanJournalEntries(LoanDTO loanDTO){
 
+        final boolean journalHookActive = !hookRepository.findAllHooksListeningToEvent("JOURNALENTRY", "CREATE").isEmpty();
         for (final LoanTransactionDTO loanTransactionDTO : loanDTO.getNewLoanTransactions()) {
             final LocalDate transactionDate = loanTransactionDTO.getTransactionDate();
             final String transactionId = loanTransactionDTO.getTransactionId();
@@ -615,6 +619,11 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
             JsonObject payload = convertJournalDataToJson(journalData, currentUser);
 
             payload.addProperty("localIp", localIpAddress);
+
+            if (journalHookActive && !odooJournalDispatchClaim.claim(Long.valueOf(transactionId))) {
+                log.info("Odoo idempotency match: loan transaction {} is already on its way to Odoo, webhook not sent", transactionId);
+                continue;
+            }
 
             postWebHook(payload,currentUser);
 
