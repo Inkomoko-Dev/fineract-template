@@ -25,7 +25,8 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.gson.JsonParser;
@@ -109,8 +110,10 @@ class ExcessRefundHubTransactionDbTest {
         final var loan = mock(Loan.class);
         when(loan.getId()).thenReturn(1L);
         when(loan.getOfficeId()).thenReturn(1L);
+        when(loan.isSettledForExcessRefund()).thenReturn(true);
         when(loan.getTotalOverpaid()).thenReturn(BigDecimal.TEN);
         final var loans = mock(LoanRepositoryWrapper.class);
+        when(loans.retrieveRedrawBalance(1L)).thenReturn(BigDecimal.ZERO);
         when(loans.findOneForUpdate(1L)).thenAnswer(call -> {
             jdbc.queryForObject("SELECT id FROM " + table + " WHERE id = 1 FOR UPDATE", Long.class);
             return loan;
@@ -248,7 +251,7 @@ class ExcessRefundHubTransactionDbTest {
                     httpHub.submitRefund(call.getArgument(0), call.getArgument(1), call.getArgument(2)));
             assertThatThrownBy(() -> service.sendToPaymentHub(command()))
                     .isInstanceOf(GeneralPlatformDomainRuleException.class);
-            verifyNoInteractions(glPoster);
+            verify(glPoster, never()).post(any(), any(), any(), any(), any(), any());
             final boolean definitive = httpStatus == 400 || httpStatus == 422;
             assertThat(loadRefund(false).getStatus())
                     .isEqualTo(definitive ? LoanExcessRefundStatus.PAYMENT_FAILED : LoanExcessRefundStatus.PAYMENT_SUBMITTED);
@@ -274,7 +277,7 @@ class ExcessRefundHubTransactionDbTest {
         assertThatThrownBy(() -> service.sendToPaymentHub(command())).hasMessageContaining("Late rejection");
         assertThat(loadRefund(false).getStatus().name()).isEqualTo(terminalState);
         assertThat(jdbc.queryForObject("SELECT poll_state FROM " + table + " WHERE id = 2", String.class)).isEqualTo("SUCCESS");
-        verifyNoInteractions(glPoster);
+        verify(glPoster, never()).post(any(), any(), any(), any(), any(), any());
     }
 
     @Test

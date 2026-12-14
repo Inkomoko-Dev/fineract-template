@@ -476,6 +476,23 @@ public class LoanTest {
         assertEquals(null, ReflectionTestUtils.getField(loan, "totalOverpaid"));
     }
 
+    @Test
+    public void excessRefundRequiresSettledStatusAndNoPayableInstallment() {
+        final Loan loan = redrawGateLoan(BigDecimal.ZERO, new BigDecimal("25.00"));
+        ReflectionTestUtils.setField(loan, "loanStatus", LoanStatus.ACTIVE.getValue());
+        assertFalse(loan.isSettledForExcessRefund());
+
+        ReflectionTestUtils.setField(loan, "loanStatus", LoanStatus.OVERPAID.getValue());
+        assertTrue(loan.isSettledForExcessRefund());
+
+        final LoanRepaymentScheduleInstallment payable = new LoanRepaymentScheduleInstallment(loan, 1,
+                LocalDate.of(2026, 10, 1), LocalDate.of(2026, 11, 1), BigDecimal.TEN, BigDecimal.ZERO,
+                BigDecimal.ZERO, BigDecimal.ZERO, false, null);
+        ReflectionTestUtils.setField(loan, "loanRepaymentScheduleDetail", mutableScheduleDetail(BigDecimal.TEN));
+        ReflectionTestUtils.setField(loan, "repaymentScheduleInstallments", Collections.singletonList(payable));
+        assertFalse(loan.isSettledForExcessRefund());
+    }
+
     // CGLT-592: the "closed with arrears" defect. A payment that leaves a balance outstanding must not be swept
     // into a deposit redraw, so an active loan can never be flipped to OVERPAID and closed while it still owes.
 
