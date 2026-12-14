@@ -22,6 +22,7 @@ import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
 import org.apache.fineract.infrastructure.core.domain.JdbcSupport;
@@ -30,6 +31,7 @@ import org.apache.fineract.portfolio.loanaccount.data.TransUnionRwandaCorporateV
 import org.apache.fineract.portfolio.loanaccount.data.TransUnionRwandaCrbAccountReportData;
 import org.apache.fineract.portfolio.loanaccount.data.TransUnionRwandaCrbReportData;
 import org.apache.fineract.portfolio.loanaccount.data.TransUnionRwandaCrbSummaryReportData;
+import org.springframework.dao.support.DataAccessUtils;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Service;
@@ -55,17 +57,25 @@ public class TransUnionCrbConsumerVerificationReadPlatformServiceImpl implements
     }
 
     @Override
-    public TransUnionRwandaCrbReportData fetchCrbReportForTransUnion(Integer loanId) {
-        final ClientCrbReportMapper mapper = new ClientCrbReportMapper();
-        final String sql = "SELECT " + mapper.schema() + " order by h.id DESC LIMIT 1 ";
-        return this.jdbcTemplate.queryForObject(sql, mapper, new Object[] { loanId });
+    public TransUnionRwandaCrbReportData fetchSavedReport(long loanId, long clientId, long officeId) {
+        final var mapper = new ClientCrbReportMapper();
+        final String sql = "SELECT " + mapper.schema() + """
+                 WHERE h.client_id = ? AND l.currency_code = 'RWF' AND COALESCE(l.office_id, c.office_id) = ?
+                     AND (h.loan_id = ? OR EXISTS (
+                         SELECT 1 FROM m_crb_verification_attempt a
+                         WHERE a.loan_id = ? AND a.client_id = h.client_id AND a.office_id = ?
+                             AND a.request_type = 'TRANSUNION_RWANDA' AND a.status = 'SUCCEEDED' AND a.report_id = h.id
+                     ))
+                 ORDER BY h.created_on_utc DESC, h.id DESC LIMIT 1
+                """;
+        return DataAccessUtils.singleResult(this.jdbcTemplate.query(sql, mapper, clientId, officeId, loanId, loanId, officeId));
     }
 
     @Override
     public TransUnionRwandaCrbSummaryReportData fetchCrbReportSummaryTransUnion(Integer headerId) {
-        final SummaryCrbReportMapper mapper = new SummaryCrbReportMapper();
-        final String sql = "SELECT " + mapper.schema() + " order by summary.id DESC LIMIT 1 ";
-        return this.jdbcTemplate.queryForObject(sql, mapper, new Object[] { headerId });
+        final var mapper = new SummaryCrbReportMapper();
+        final String sql = "SELECT " + mapper.schema() + " ORDER BY summary.id DESC LIMIT 1";
+        return DataAccessUtils.singleResult(this.jdbcTemplate.query(sql, mapper, headerId));
     }
 
     @Override
@@ -150,10 +160,10 @@ public class TransUnionCrbConsumerVerificationReadPlatformServiceImpl implements
                     + "       mtcso.reason_code_aarc2   AS reasonCodeAarc2, " + "       mtcso.reason_code_aarc3   AS reasonCodeAarc3, "
                     + "       mtccp.company_reg_date   AS companyRegDate, " + "       mtcso.reason_code_aarc4   AS reasonCodeAarc4, "
                     + "       c.legal_form_enum         AS clientType " + " FROM m_transunion_crb_header h "
-                    + "         INNER JOIN m_loan l on h.loan_id = l.id " + "         INNER JOIN m_client c on h.client_id = c.id "
+                    + "         INNER JOIN m_loan l on h.loan_id = l.id " + "         INNER JOIN m_client c on h.client_id = c.id and c.id = l.client_id "
                     + "         LEFT JOIN m_transunion_crb_corporate_profile mtccp on h.id = mtccp.header_id "
                     + "         LEFT JOIN m_transunion_crb_personal_profile mtcpp on h.id = mtcpp.header_id "
-                    + "         LEFT JOIN m_transunion_crb_score_output mtcso on h.id = mtcso.header_id " + " WHERE h.loan_id = ? ");
+                    + "         LEFT JOIN m_transunion_crb_score_output mtcso on h.id = mtcso.header_id ");
             return sql.toString();
         }
 
@@ -191,10 +201,13 @@ public class TransUnionCrbConsumerVerificationReadPlatformServiceImpl implements
             final Integer clientType = rs.getInt("clientType");
             final String companyRegDate = rs.getString("companyRegDate");
 
-            return new TransUnionRwandaCrbReportData(id, crbName, pdfId, productDisplayName, reportDate, reportType, requestNo, requester,
+            var report = new TransUnionRwandaCrbReportData(id, crbName, pdfId, productDisplayName, reportDate, reportType, requestNo, requester,
                     createdOnDate, personalCrn, dateOfBirth, fullName, gender, healthInsuranceNo, maritalStatus, nationalId, otherNames,
                     salutation, surname, corporateCrn, companyRegNo, companyName, grade, positiveScore, possibility, reasonCodeAarc1,
                     reasonCodeAarc2, reasonCodeAarc3, reasonCodeAarc4, clientType, companyRegDate);
+            var recorded = JdbcSupport.getLocalDateTime(rs, "createdOnUtc");
+            report.setCreatedOnUtc(recorded == null ? null : recorded.atOffset(ZoneOffset.UTC).toString());
+            return report;
 
         }
     }
