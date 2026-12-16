@@ -132,6 +132,10 @@ public class PortfolioCommandSourceWritePlatformServiceImpl implements Portfolio
                 if (numberOfRetries >= maxNumberOfRetries) {
                     log.warn("The following command {} has been retried for the max allowed attempts of {} and will be rolled back",
                             command.json(), numberOfRetries);
+                    if ("DISBURSALUNDO".equals(wrapper.actionName())) {
+                        throw new GeneralPlatformDomainRuleException("error.msg.loan.undo.disbursal.concurrent",
+                                "Undo disbursal could not be completed because another undo is already in progress or has just completed. Refresh the loan and try again.");
+                    }
                     throw exception;
                 }
                 /***

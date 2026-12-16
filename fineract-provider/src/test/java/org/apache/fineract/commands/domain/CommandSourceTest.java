@@ -68,6 +68,14 @@ class CommandSourceTest {
     }
 
     @Test
+    @DisplayName("a loan action note is captured on the audit entry")
+    void noteParameterIsPersistedOnTheCommandSource() {
+        final CommandSource commandSource = commandSourceFor("{\"note\": \"Correct disbursement date\"}");
+
+        assertEquals("Correct disbursement date", commandSource.getNotes());
+    }
+
+    @Test
     @DisplayName("commands without a notes parameter record no notes")
     void payloadWithoutNotesRecordsNothing() {
         assertNull(commandSourceFor("{\"username\": \"testuser\"}").getNotes());
