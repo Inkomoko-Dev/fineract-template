@@ -20,8 +20,10 @@ package org.apache.fineract.accounting.journalentry.domain;
 
 import java.math.BigDecimal;
 import java.util.List;
+import javax.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -75,4 +77,8 @@ public interface JournalEntryRepository
 
     @Query("select journalEntry from JournalEntry journalEntry where journalEntry.loanTransaction.id = :loanTransactionId")
     List<JournalEntry> findAllByLoanTransactionId(@Param("loanTransactionId") Long loanTransactionId);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select journalEntry from JournalEntry journalEntry where journalEntry.loanTransaction.id = :loanTransactionId")
+    List<JournalEntry> findAllByLoanTransactionIdForUpdate(@Param("loanTransactionId") Long loanTransactionId);
 }

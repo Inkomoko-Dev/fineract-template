@@ -1738,6 +1738,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
         this.loanEventApiJsonValidator.validateAccrualReversal(command.json());
 
+        this.loanRepositoryWrapper.findOneForUpdate(loanId);
         final Loan loan = this.loanAssembler.assembleFrom(loanId);
         checkClientOrGroupActive(loan);
 
@@ -1795,7 +1796,8 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         }
 
         // Do not call recalculateAccruals — that can re-post accrual through accrued_till.
-        postJournalEntries(loan, existingTransactionIds, existingReversedTransactionIds);
+        this.journalEntryWritePlatformService.reverseLoanAccrualJournalEntries(
+                loanAccountingBridgeData(loan, existingTransactionIds, existingReversedTransactionIds));
 
         final LoanAdjustTransactionBusinessEvent.Data eventData = new LoanAdjustTransactionBusinessEvent.Data(transactionToReverse);
         businessEventNotifierService.notifyPostBusinessEvent(new LoanAdjustTransactionBusinessEvent(eventData));
@@ -3363,12 +3365,15 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
     private void postJournalEntries(final Loan loan, final List<Long> existingTransactionIds,
             final List<Long> existingReversedTransactionIds) {
 
+        this.journalEntryWritePlatformService.createJournalEntriesForLoan(
+                loanAccountingBridgeData(loan, existingTransactionIds, existingReversedTransactionIds));
+    }
+
+    private Map<String, Object> loanAccountingBridgeData(final Loan loan, final List<Long> existingTransactionIds,
+            final List<Long> existingReversedTransactionIds) {
         final MonetaryCurrency currency = loan.getCurrency();
         final ApplicationCurrency applicationCurrency = this.applicationCurrencyRepository.findOneWithNotFoundDetection(currency);
-        boolean isAccountTransfer = false;
-        final Map<String, Object> accountingBridgeData = loan.deriveAccountingBridgeData(applicationCurrency.toData(),
-                existingTransactionIds, existingReversedTransactionIds, isAccountTransfer);
-        this.journalEntryWritePlatformService.createJournalEntriesForLoan(accountingBridgeData);
+        return loan.deriveAccountingBridgeData(applicationCurrency.toData(), existingTransactionIds, existingReversedTransactionIds, false);
     }
 
     @Transactional

@@ -128,7 +128,10 @@ public class JournalEntryReadPlatformServiceImpl implements JournalEntryReadPlat
                         .append(" left join m_savings_account_transaction as st on journalEntry.savings_transaction_id = st.id ")
                         .append(" left join m_payment_detail as pd on lt.payment_detail_id = pd.id or st.payment_detail_id = pd.id or journalEntry.payment_details_id = pd.id")
                         .append(" left join m_payment_type as pt on pt.id = pd.payment_type_id ")
-                        .append(" left join m_note as note on lt.id = note.loan_transaction_id or st.id = note.savings_account_transaction_id ");
+                        // Journal details expose one note. Joining every note repeats the journal line and inflates the page count.
+                        .append(" left join m_note as note on note.id = coalesce(")
+                        .append(" (select max(loanNote.id) from m_note loanNote where loanNote.loan_transaction_id = lt.id),")
+                        .append(" (select max(savingsNote.id) from m_note savingsNote where savingsNote.savings_account_transaction_id = st.id)) ");
             }
             return sb.toString();
 
