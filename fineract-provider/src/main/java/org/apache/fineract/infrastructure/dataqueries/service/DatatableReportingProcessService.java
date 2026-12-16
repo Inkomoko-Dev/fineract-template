@@ -120,8 +120,9 @@ public class DatatableReportingProcessService implements ReportingProcessService
                     parameterTypeValue, reportParams, isSelfServiceUserReport, limit, offset, includeCount);
 
             // INKO-202
-            if (reportParams.containsKey("${loanProductId}")) {
-                modifyColumnHeaderForProduct(result, Long.valueOf(reportParams.get("${loanProductId}")));
+            final String loanProductId = reportParams.get("${loanProductId}");
+            if (loanProductId != null && loanProductId.matches("-?\\d+")) {
+                modifyColumnHeaderForProduct(result, Long.valueOf(loanProductId));
             }
 
             String json;
