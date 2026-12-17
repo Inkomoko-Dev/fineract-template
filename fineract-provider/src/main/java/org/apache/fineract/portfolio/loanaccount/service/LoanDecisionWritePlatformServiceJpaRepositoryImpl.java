@@ -783,10 +783,11 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
 
         validateReviewApplicationBusinessRule(command, loan, loanDecision);
         LoanDecision loanDecisionObj = loanDecisionAssembler.assembleFrom(command, loan, currentUser);
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecisionObj, LoanDecisionState.REVIEW_APPLICATION.getValue(),
+                LoanDecisionState.DUE_DILIGENCE.getValue());
         LoanDecision savedObj = loanDecisionRepository.saveAndFlush(loanDecisionObj);
 
         Loan loanObj = loan;
-        loanObj.setLoanDecisionState(LoanDecisionState.REVIEW_APPLICATION.getValue());
         this.loanRepositoryWrapper.saveAndFlush(loanObj);
 
         Note note = null;
@@ -1087,10 +1088,11 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
 
         applyPreDisbursementTermAndRegenerateSchedule(loan, termFrequency, termPeriodFrequencyEnum);
 
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecisionObj, LoanDecisionState.DUE_DILIGENCE.getValue(),
+                loanDecisionObj.getNextLoanIcReviewDecisionState());
         LoanDecision savedObj = loanDecisionRepository.saveAndFlush(loanDecisionObj);
 
         Loan loanObj = loan;
-        loanObj.setLoanDecisionState(LoanDecisionState.DUE_DILIGENCE.getValue());
         if (!bypassedLevels.isEmpty()) {
             // The skipped levels are recorded as bypassed, so the history shows why they never signed, and the loan sits
             // just below the level it enters, which is where that level expects it to be.
@@ -1101,9 +1103,9 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                         "Bypassed: earlier IC level not required for GO — routed to last applicable IC (CGLT-876)");
             }
             final Integer lastBypassed = bypassedLevels.get(bypassedLevels.size() - 1).getDecisionStateValue();
-            savedObj.setLoanDecisionState(lastBypassed);
+            loanDecisionStateUtilService.placeCompletedDecisionStage(loanObj, savedObj, lastBypassed,
+                    savedObj.getNextLoanIcReviewDecisionState());
             savedObj = loanDecisionRepository.saveAndFlush(savedObj);
-            loanObj.setLoanDecisionState(lastBypassed);
         }
         if (routedTo != null && routingDecision != null) {
             this.creditDecisionLoanService.recordRouting(loanId, routedTo, routingDecision);
@@ -1146,9 +1148,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         }
 
         // Revert to the previous stage
-        loan.setLoanDecisionState(LoanDecisionState.REVIEW_APPLICATION.getValue());
-        loanDecision.setLoanDecisionState(LoanDecisionState.REVIEW_APPLICATION.getValue());
-        loanDecision.setNextLoanIcReviewDecisionState(LoanDecisionState.DUE_DILIGENCE.getValue());
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecision, LoanDecisionState.REVIEW_APPLICATION.getValue(),
+                LoanDecisionState.DUE_DILIGENCE.getValue());
         loanDecision.setRejectDueDiligence(true);
 
         Note note = null;
@@ -1189,10 +1190,11 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         loanDecisionStateUtilService.validateCollateralReviewBusinessRule(command, loan, loanDecision);
 
         LoanDecision loanDecisionObj = loanDecisionAssembler.assembleCollateralReviewFrom(command, currentUser, loanDecision);
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecisionObj, LoanDecisionState.COLLATERAL_REVIEW.getValue(),
+                loanDecisionObj.getNextLoanIcReviewDecisionState());
         LoanDecision savedObj = loanDecisionRepository.saveAndFlush(loanDecisionObj);
 
         Loan loanObj = loan;
-        loanObj.setLoanDecisionState(LoanDecisionState.COLLATERAL_REVIEW.getValue());
         this.loanRepositoryWrapper.saveAndFlush(loanObj);
 
         Note note = null;
@@ -1228,8 +1230,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         }
 
         // Revert to the previous stage
-        loan.setLoanDecisionState(LoanDecisionState.DUE_DILIGENCE.getValue());
-        loanDecision.setNextLoanIcReviewDecisionState(LoanDecisionState.COLLATERAL_REVIEW.getValue());
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecision, LoanDecisionState.DUE_DILIGENCE.getValue(),
+                LoanDecisionState.COLLATERAL_REVIEW.getValue());
         loanDecision.setRejectCollateralReviewSigned(true);
 
         Note note = null;
@@ -1315,11 +1317,12 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         Integer nextStage = loanDecisionObj.getNextLoanIcReviewDecisionState();
         final AppUser nextApprover = getNextApprover(command, nextStage);
         setNextApprover(loanDecisionObj,nextStage,nextApprover);
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecisionObj, LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue(),
+                nextStage);
 
         LoanDecision savedObj = loanDecisionRepository.saveAndFlush(loanDecisionObj);
 
         Loan loanObj = loan;
-        loanObj.setLoanDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
         this.loanRepositoryWrapper.saveAndFlush(loanObj);
 
         Note note = null;
@@ -1359,9 +1362,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         }
 
         // Revert to the previous stage
-        loan.setLoanDecisionState(LoanDecisionState.DUE_DILIGENCE.getValue());
-        loanDecision.setLoanDecisionState(LoanDecisionState.DUE_DILIGENCE.getValue());
-        loanDecision.setNextLoanIcReviewDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecision, LoanDecisionState.DUE_DILIGENCE.getValue(),
+                LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
         loanDecision.setRejectIcReviewDecisionLevelOneSigned(true);
 
         Note note = null;
@@ -1447,11 +1449,12 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         Integer nextStage = loanDecisionObj.getNextLoanIcReviewDecisionState();
         final AppUser nextApprover = getNextApprover(command, nextStage);
         setNextApprover(loanDecisionObj,nextStage,nextApprover);
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecisionObj, LoanDecisionState.IC_REVIEW_LEVEL_TWO.getValue(),
+                nextStage);
 
         LoanDecision savedObj = loanDecisionRepository.saveAndFlush(loanDecisionObj);
 
         Loan loanObj = loan;
-        loanObj.setLoanDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_TWO.getValue());
         this.loanRepositoryWrapper.saveAndFlush(loanObj);
 
         Note note = null;
@@ -1491,9 +1494,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         }
 
         // Revert to the previous stage
-        loan.setLoanDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
-        loanDecision.setLoanDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
-        loanDecision.setNextLoanIcReviewDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_TWO.getValue());
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecision, LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue(),
+                LoanDecisionState.IC_REVIEW_LEVEL_TWO.getValue());
         loanDecision.setRejectIcReviewDecisionLevelTwoSigned(true);
 
         Note note = null;
@@ -1579,11 +1581,12 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         Integer nextStage = loanDecisionObj.getNextLoanIcReviewDecisionState();
         final AppUser nextApprover = getNextApprover(command, nextStage);
         setNextApprover(loanDecisionObj,nextStage,nextApprover);
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecisionObj, LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue(),
+                nextStage);
 
         LoanDecision savedObj = loanDecisionRepository.saveAndFlush(loanDecisionObj);
 
         Loan loanObj = loan;
-        loanObj.setLoanDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue());
         this.loanRepositoryWrapper.saveAndFlush(loanObj);
 
         Note note = null;
@@ -1623,9 +1626,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         }
 
         // Revert to the previous stage
-        loan.setLoanDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_TWO.getValue());
-        loanDecision.setLoanDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_TWO.getValue());
-        loanDecision.setNextLoanIcReviewDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue());
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecision, LoanDecisionState.IC_REVIEW_LEVEL_TWO.getValue(),
+                LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue());
         loanDecision.setRejectIcReviewDecisionLevelThreeSigned(true);
 
         Note note = null;
@@ -1711,11 +1713,12 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         Integer nextStage = loanDecisionObj.getNextLoanIcReviewDecisionState();
         final AppUser nextApprover = getNextApprover(command, nextStage);
         setNextApprover(loanDecisionObj,nextStage,nextApprover);
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecisionObj, LoanDecisionState.IC_REVIEW_LEVEL_FOUR.getValue(),
+                nextStage);
 
         LoanDecision savedObj = loanDecisionRepository.saveAndFlush(loanDecisionObj);
 
         Loan loanObj = loan;
-        loanObj.setLoanDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_FOUR.getValue());
         this.loanRepositoryWrapper.saveAndFlush(loanObj);
 
         Note note = null;
@@ -1755,9 +1758,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         }
 
         // Revert to the previous stage
-        loan.setLoanDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue());
-        loanDecision.setLoanDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue());
-        loanDecision.setNextLoanIcReviewDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_FOUR.getValue());
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecision, LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue(),
+                LoanDecisionState.IC_REVIEW_LEVEL_FOUR.getValue());
         loanDecision.setRejectIcReviewDecisionLevelFourSigned(true);
 
         Note note = null;
@@ -1845,11 +1847,12 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         Integer nextStage = nextDecisionStage;
         final AppUser nextApprover = getNextApprover(command, nextStage);
         setNextApprover(loanDecisionObj,nextStage,nextApprover);
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecisionObj, LoanDecisionState.IC_REVIEW_LEVEL_FIVE.getValue(),
+                nextStage);
 
         LoanDecision savedObj = loanDecisionRepository.saveAndFlush(loanDecisionObj);
 
         Loan loanObj = loan;
-        loanObj.setLoanDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_FIVE.getValue());
         this.loanRepositoryWrapper.saveAndFlush(loanObj);
 
         Note note = null;
@@ -1889,9 +1892,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         }
 
         // Revert to the previous stage
-        loan.setLoanDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_FOUR.getValue());
-        loanDecision.setLoanDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_FOUR.getValue());
-        loanDecision.setNextLoanIcReviewDecisionState(LoanDecisionState.IC_REVIEW_LEVEL_FIVE.getValue());
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecision, LoanDecisionState.IC_REVIEW_LEVEL_FOUR.getValue(),
+                LoanDecisionState.IC_REVIEW_LEVEL_FIVE.getValue());
         loanDecision.setRejectIcReviewDecisionLevelFiveSigned(true);
 
         Note note = null;
@@ -1945,13 +1947,14 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
                             loan.getCurrencyCode()));
         }
 
+        final Integer previousLoanDecisionState = loan.getLoanDecisionState();
         LoanDecision loanDecisionObj = loanDecisionAssembler.assemblePrepareAndSignContractFrom(command, currentUser, loanDecision);
+        loanDecisionObj.setPreviousLoanIcReviewDecisionState(previousLoanDecisionState);
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecisionObj,
+                LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue(), LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue());
         LoanDecision savedObj = loanDecisionRepository.saveAndFlush(loanDecisionObj);
 
-        savedObj.setPreviousLoanIcReviewDecisionState(loan.getLoanDecisionState());
-
         Loan loanObj = loan;
-        loanObj.setLoanDecisionState(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue());
         this.loanRepositoryWrapper.saveAndFlush(loanObj);
 
         Note note;
@@ -2015,9 +2018,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
 
             final Integer previousLoanDecisionState = resolvePreviousIcReviewDecisionState(loanDecision);
             loanDecision.setPrepareAndSignContractSigned(Boolean.FALSE);
-            loan.setLoanDecisionState(previousLoanDecisionState);
-            loanDecision.setLoanDecisionState(previousLoanDecisionState);
-            loanDecision.setNextLoanIcReviewDecisionState(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue());
+            loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecision, previousLoanDecisionState,
+                    LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue());
             loanDecision.setRejectPrepareAndSignContractSigned(Boolean.TRUE);
 
             if (StringUtils.isNotBlank(noteText)) {
@@ -2032,9 +2034,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
             // Revert from Prepare & Sign Contract stage back to previous IC stage
             final Integer previousLoanDecisionState = resolvePreviousIcReviewDecisionState(loanDecision);
 
-            loan.setLoanDecisionState(previousLoanDecisionState);
-            loanDecision.setLoanDecisionState(previousLoanDecisionState);
-            loanDecision.setNextLoanIcReviewDecisionState(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue());
+            loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecision, previousLoanDecisionState,
+                    LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue());
             loanDecision.setRejectPrepareAndSignContractSigned(Boolean.TRUE);
 
             if (StringUtils.isNotBlank(noteText)) {
@@ -2389,13 +2390,12 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         final AppUser nextApprover = getNextApprover(command, nextStage);
         setNextApproverDynamic(loanDecision, nextStage, nextApprover);
 
-        // Update loanDecision state to keep in sync with loan state
-        loanDecision.setLoanDecisionState(levelConfig.getDecisionStateValue());
+        // Completed IC stage stays on both copies. The next stage, including Prepare and Sign, is stored separately.
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecision, levelConfig.getDecisionStateValue(), nextStage);
 
         LoanDecision savedObj = loanDecisionRepository.saveAndFlush(loanDecision);
 
         Loan loanObj = loan;
-        loanObj.setLoanDecisionState(levelConfig.getDecisionStateValue());
         this.loanRepositoryWrapper.saveAndFlush(loanObj);
 
         Note note = null;
@@ -2478,10 +2478,8 @@ public class LoanDecisionWritePlatformServiceJpaRepositoryImpl implements LoanAp
         // Determine target stage after rejection/return
         final Integer previousState = expectedCurrentState;
 
-        // Revert to the previous stage
-        loan.setLoanDecisionState(previousState);
-        loanDecision.setLoanDecisionState(previousState);
-        loanDecision.setNextLoanIcReviewDecisionState(levelConfig.getDecisionStateValue());
+        // Revert to the previous completed stage. The returned level stays pending.
+        loanDecisionStateUtilService.placeCompletedDecisionStage(loan, loanDecision, previousState, levelConfig.getDecisionStateValue());
 
         // Save rejection in dynamic table - check for existing record first
         LoanDecisionLevel decisionLevel = loanDecisionLevelRepository

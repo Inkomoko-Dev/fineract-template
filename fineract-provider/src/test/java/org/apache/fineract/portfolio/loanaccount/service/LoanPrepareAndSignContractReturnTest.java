@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -72,6 +73,9 @@ class LoanPrepareAndSignContractReturnTest {
     @Mock
     private BusinessEventNotifierService businessEventNotifierService;
 
+    @Mock
+    private LoanDecisionStateUtilService loanDecisionStateUtilService;
+
     @InjectMocks
     private LoanDecisionWritePlatformServiceJpaRepositoryImpl loanDecisionService;
 
@@ -100,6 +104,18 @@ class LoanPrepareAndSignContractReturnTest {
         when(context.getAuthenticatedUserIfPresent()).thenReturn(currentUser);
         when(loanRepositoryWrapper.findOneWithNotFoundDetection(loanId, true)).thenReturn(loan);
         when(loanDecisionRepository.findLoanDecisionByLoanId(loanId)).thenReturn(loanDecision);
+        doAnswer(invocation -> {
+            final Loan targetLoan = invocation.getArgument(0);
+            final LoanDecision targetDecision = invocation.getArgument(1);
+            final Integer completedStage = invocation.getArgument(2);
+            final Integer nextStage = invocation.getArgument(3);
+            targetLoan.setLoanDecisionState(completedStage);
+            targetDecision.setLoanDecisionState(completedStage);
+            if (nextStage != null) {
+                targetDecision.setNextLoanIcReviewDecisionState(nextStage);
+            }
+            return null;
+        }).when(loanDecisionStateUtilService).placeCompletedDecisionStage(any(), any(), any(), any());
     }
 
     @Test

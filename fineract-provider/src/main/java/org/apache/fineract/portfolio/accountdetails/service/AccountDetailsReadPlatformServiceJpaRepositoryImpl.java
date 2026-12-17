@@ -596,7 +596,7 @@ public class AccountDetailsReadPlatformServiceJpaRepositoryImpl implements Accou
                     .append(" cbu.username as closedByUsername, cbu.firstname as closedByFirstname, cbu.lastname as closedByLastname,")
                     .append(" la.overdue_since_date_derived as overdueSinceDate,")
                     .append(" l.writtenoffon_date as writtenOffOnDate, l.expected_maturedon_date as expectedMaturityDate, ")
-                    .append(" ds.loan_decision_state as loanDecisionState , ")
+                    .append(" l.loan_decision_state as loanDecisionState , ")
                     .append(" glim.actual_principal_amount as actualPrincipalAmount,")
 
                     .append(" l.loan_sub_status_id as loanSubStatusId ")

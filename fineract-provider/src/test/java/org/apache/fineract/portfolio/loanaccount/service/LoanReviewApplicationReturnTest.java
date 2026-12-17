@@ -41,6 +41,7 @@ import org.apache.fineract.portfolio.loanaccount.domain.LoanDecision;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanDecisionLevel;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanDecisionRepository;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanDecisionState;
+import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLoanService;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanRepositoryWrapper;
 import org.apache.fineract.portfolio.note.domain.NoteRepository;
 import org.apache.fineract.useradministration.domain.AppUser;
@@ -67,6 +68,9 @@ class LoanReviewApplicationReturnTest {
 
     @Mock
     private BusinessEventNotifierService businessEventNotifierService;
+
+    @Mock
+    private CreditDecisionLoanService creditDecisionLoanService;
 
     @InjectMocks
     private LoanDecisionWritePlatformServiceJpaRepositoryImpl loanDecisionService;
