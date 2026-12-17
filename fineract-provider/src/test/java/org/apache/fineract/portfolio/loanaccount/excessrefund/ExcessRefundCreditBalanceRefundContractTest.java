@@ -30,6 +30,8 @@ import java.time.LocalDate;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResultBuilder;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanAccountDomainService;
 import org.apache.fineract.portfolio.loanaccount.excessrefund.service.ExcessRefundGlPoster;
+import org.apache.fineract.portfolio.paymentdetail.domain.PaymentDetail;
+import org.apache.fineract.portfolio.paymenttype.domain.PaymentTypeRepositoryWrapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
@@ -49,6 +51,9 @@ class ExcessRefundCreditBalanceRefundContractTest {
     @Mock
     private LoanAccountDomainService loanAccountDomainService;
 
+    @Mock
+    private PaymentTypeRepositoryWrapper paymentTypeRepository;
+
     @InjectMocks
     private ExcessRefundGlPoster glPoster;
 
@@ -57,13 +62,13 @@ class ExcessRefundCreditBalanceRefundContractTest {
         final Long loanId = 42L;
         final LocalDate date = LocalDate.of(2026, 9, 30);
         final BigDecimal amount = new BigDecimal("100.00");
-        when(this.loanAccountDomainService.creditBalanceRefund(eq(loanId), eq(date), eq(amount), eq("note"), isNull()))
-                .thenReturn(new CommandProcessingResultBuilder().withEntityId(99L));
+        when(this.loanAccountDomainService.creditBalanceRefund(eq(loanId), eq(date), eq(amount), eq("note"), isNull(),
+                isNull(PaymentDetail.class))).thenReturn(new CommandProcessingResultBuilder().withEntityId(99L));
 
         final Long transactionId = this.glPoster.post(loanId, date, amount, "note", null);
 
         assertThat(transactionId).isEqualTo(99L);
-        verify(this.loanAccountDomainService).creditBalanceRefund(loanId, date, amount, "note", null);
+        verify(this.loanAccountDomainService).creditBalanceRefund(loanId, date, amount, "note", null, null);
         verifyNoMoreInteractions(this.loanAccountDomainService);
     }
 }
