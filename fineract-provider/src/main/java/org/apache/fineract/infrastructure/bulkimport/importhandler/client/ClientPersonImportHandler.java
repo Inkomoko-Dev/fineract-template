@@ -163,6 +163,7 @@ public class ClientPersonImportHandler implements ImportHandler {
 
             String postalCode = ImportHandlerUtils.readAsString(ClientPersonConstants.POSTAL_CODE_COL, row);
             Boolean isActiveAddress = ImportHandlerUtils.readAsBoolean(ClientPersonConstants.IS_ACTIVE_ADDRESS_COL, row);
+            String location = ImportHandlerUtils.readAsString(ClientPersonConstants.LOCATION_COL, row);
 
             String stateProvince = ImportHandlerUtils.readAsString(ClientPersonConstants.STATE_PROVINCE_COL, row);
             Long stateProvinceId = null;
@@ -184,7 +185,7 @@ public class ClientPersonImportHandler implements ImportHandler {
                 }
             }
             addressDataObj = new AddressData(addressTypeId, street, addressLine1, addressLine2, addressLine3, city, postalCode,
-                    isActiveAddress, stateProvinceId, countryId);
+                    isActiveAddress, stateProvinceId, countryId, location);
             addressList = new ArrayList<AddressData>(Arrays.asList(addressDataObj));
         }
         return ClientData.importClientPersonInstance(legalFormId, row.getRowNum(), firstName, lastName, middleName, submittedOn,

@@ -89,7 +89,7 @@ public class AddressData implements Serializable {
     private String location;
 
     public AddressData(Long addressTypeId, String street, String addressLine1, String addressLine2, String addressLine3, String city,
-            String postalCode, Boolean isActive, Long stateProvinceId, Long countryId) {
+            String postalCode, Boolean isActive, Long stateProvinceId, Long countryId, String location) {
 
         this.addressTypeId = addressTypeId;
         this.isActive = isActive;
@@ -120,6 +120,7 @@ public class AddressData implements Serializable {
         this.lgaIdOptions = null;
         this.lgaId = null;
         this.lgaName = null;
+        this.location = location;
     }
 
     private AddressData(final String addressType, final Long clientID, final Long addressId, final Long addressTypeId,

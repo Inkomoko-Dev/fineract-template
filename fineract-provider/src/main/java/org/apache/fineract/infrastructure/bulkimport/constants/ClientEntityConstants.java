@@ -54,8 +54,9 @@ public final class ClientEntityConstants {
     public static final int COUNTRY_COL = 27;// AB
     public static final int POSTAL_CODE_COL = 28;// AC
     public static final int IS_ACTIVE_ADDRESS_COL = 29;// AD
-    public static final int WARNING_COL = 29;// AD
-    public static final int STATUS_COL = 30;// AE
+    public static final int LOCATION_COL = 30;// AE
+    public static final int WARNING_COL = 31;// AF
+    public static final int STATUS_COL = 32;// AG
     public static final int RELATIONAL_OFFICE_NAME_COL = 35;// AJ
     public static final int RELATIONAL_OFFICE_OPENING_DATE_COL = 36;// AK
     public static final int LOOKUP_CONSTITUTION_COL = 37;// AL
