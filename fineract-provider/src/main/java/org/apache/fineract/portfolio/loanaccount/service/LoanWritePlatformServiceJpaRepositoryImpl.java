@@ -1720,8 +1720,10 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
             }
         }
-        final LoanTransaction waiveInterestTransaction = LoanTransaction.waiver(loan.getOffice(), loan, interestComponent, transactionDate,
-                transactionAmountAsMoney, unrecognizedIncome, txnExternalId);
+        // CGLT-797: the transaction amount is the full waiver; interestComponent is only the accrued (receivable) part.
+        // Passing them swapped capped the waiver at the receivable interest and recorded the rest as unapplied.
+        final LoanTransaction waiveInterestTransaction = LoanTransaction.waiver(loan.getOffice(), loan, transactionAmountAsMoney,
+                transactionDate, interestComponent, unrecognizedIncome, txnExternalId);
         businessEventNotifierService.notifyPreBusinessEvent(new LoanWaiveInterestBusinessEvent(waiveInterestTransaction));
         LocalDate recalculateFrom = null;
         if (loan.repaymentScheduleDetail().isInterestRecalculationEnabled()) {

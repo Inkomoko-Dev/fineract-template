@@ -62,6 +62,14 @@ public class CashBasedAccountingProcessorForLoan implements AccountingProcessorF
                 }
             }
 
+            // CGLT-797 / GL reversal review: a reversal undoes exactly what was booked, in its original office and
+            // accounts, and nothing if nothing was booked.
+            if (loanTransactionDTO.isReversed()) {
+                this.helper.reverseJournalEntriesPostedForLoanTransaction(office, currencyCode, loanId, transactionId,
+                        loanTransactionDTO.getOriginalTransactionId(), transactionDate,
+                        loanTransactionDTO.isCorrection(), loanTransactionDTO.getCorrectionDate());
+                continue;
+            }
             /** Handle Disbursements and reversals of disbursements **/
             if (loanTransactionDTO.getTransactionType().isDisbursement()) {
                 createJournalEntriesForDisbursements(loanDTO, loanTransactionDTO, office);

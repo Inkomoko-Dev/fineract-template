@@ -57,6 +57,15 @@ public class AccrualBasedAccountingProcessorForLoan implements AccountingProcess
                     loanTransactionDTO.setCorrectionDate(DateUtils.getStartOfCurrentMonth());
                 }
             }
+            // CGLT-797 / GL reversal review: a reversal undoes exactly what was booked for the transaction, in the
+            // office and GL accounts it was booked to, and nothing if nothing was booked. Recomputing it from the
+            // transaction's current figures and today's office and mappings left GL unbalanced per account.
+            if (loanTransactionDTO.isReversed()) {
+                this.helper.reverseJournalEntriesPostedForLoanTransaction(office, loanDTO.getCurrencyCode(), loanDTO.getLoanId(),
+                        loanTransactionDTO.getTransactionId(), loanTransactionDTO.getOriginalTransactionId(), transactionDate, loanTransactionDTO.isCorrection(),
+                        loanTransactionDTO.getCorrectionDate());
+                continue;
+            }
             /** Handle Disbursements **/
             if (loanTransactionDTO.getTransactionType().isDisbursement()) {
                 createJournalEntriesForDisbursements(loanDTO, loanTransactionDTO, office);
