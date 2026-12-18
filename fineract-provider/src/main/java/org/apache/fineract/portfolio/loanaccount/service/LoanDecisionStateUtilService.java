@@ -1743,13 +1743,20 @@ public class LoanDecisionStateUtilService {
 
     public BigDecimal getMaxLoanAmountFromCashFlow(Loan loan) {
         final LoanCashFlowReport loanCashFlowReport = this.loanReadPlatformService.retrieveCashFlowReport(loan.getId());
+        if (loanCashFlowReport == null || loanCashFlowReport.getNetCashFlowData() == null) {
+            return BigDecimal.ZERO;
+        }
         final LoanNetCashFlowData loanNetCashFlowData = loanCashFlowReport.getNetCashFlowData();
         final List<LoanCashFlowProjectionData> loanCashFlowProjectionData = loanCashFlowReport.getCashFlowProjectionDataList();
-        final Integer projectionSize = loanCashFlowProjectionData.size();
+        final int projectionSize = loanCashFlowProjectionData == null ? 0 : loanCashFlowProjectionData.size();
         final BigDecimal month0 = loanNetCashFlowData.getMonth0();
+        if (month0 == null || projectionSize <= 0) {
+            return BigDecimal.ZERO;
+        }
         final LoanProduct loanProduct = loan.getLoanProduct();
-        final BigDecimal allowableDSCR = loanProduct.getAllowableDSCR();
-        final BigDecimal maxLoanAmount = allowableDSCR.multiply(month0).multiply(BigDecimal.valueOf(projectionSize / 2));
-        return maxLoanAmount;
+        final BigDecimal allowableDSCR = loanProduct == null || loanProduct.getAllowableDSCR() == null ? BigDecimal.ZERO
+                : loanProduct.getAllowableDSCR();
+        // Use half the projection horizon (decimal division — integer /2 made size 1 always return 0).
+        return allowableDSCR.multiply(month0).multiply(BigDecimal.valueOf(projectionSize).divide(BigDecimal.valueOf(2), 8, java.math.RoundingMode.HALF_UP));
     }
 }

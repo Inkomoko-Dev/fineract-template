@@ -18,20 +18,27 @@
  */
 package org.apache.fineract.infrastructure.creditbureau.service;
 
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
+import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.creditbureau.data.CrbRequestType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.env.Environment;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.TransientDataAccessException;
+import org.springframework.dao.support.DataAccessUtils;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Component
@@ -41,6 +48,8 @@ public class CrbDuplicateRequestGuard {
 
     public static final String WINDOW_SECONDS_PROPERTY = "fineract.integrations.crb.duplicateRequestWindowSeconds";
     private static final long DEFAULT_WINDOW_SECONDS = 60L;
+    private static final int MARIADB_RECORD_CHANGED = 1020;
+    private static final int MAX_SNAPSHOT_RETRIES = 3;
 
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate newTransaction;
@@ -55,9 +64,18 @@ public class CrbDuplicateRequestGuard {
 
     public Optional<Long> acquire(CrbRequestType type, Long loanId) {
         ensureGuardRow(type, loanId);
-        Map<String, Object> guard = jdbcTemplate.queryForMap(
-                "SELECT last_report_id, last_completed_on_utc FROM m_crb_request_guard WHERE request_type = ? AND loan_id = ? FOR UPDATE",
-                type.name(), loanId);
+        final Map<String, Object> guard;
+        try {
+            guard = jdbcTemplate.queryForMap(
+                    "SELECT last_report_id, last_completed_on_utc FROM m_crb_request_guard WHERE request_type = ? AND loan_id = ? FOR UPDATE",
+                    type.name(), loanId);
+        } catch (DataAccessException e) {
+            // MariaDB may reject a locking read when another transaction created or updated the guard after the command's snapshot.
+            if (e.getMostSpecificCause() instanceof SQLException sql && sql.getErrorCode() == MARIADB_RECORD_CHANGED) {
+                throw new StaleGuardSnapshotException(e);
+            }
+            throw e;
+        }
         Long lastReportId = guard.get("last_report_id") == null ? null : ((Number) guard.get("last_report_id")).longValue();
         LocalDateTime lastCompletedOn = toLocalDateTime(guard.get("last_completed_on_utc"));
         long windowSeconds = windowSeconds();
@@ -66,8 +84,37 @@ public class CrbDuplicateRequestGuard {
                     lastReportId, lastCompletedOn, windowSeconds);
             return Optional.of(lastReportId);
         }
+        // While holding the guard lock, read committed attempts from a fresh transaction. The waiting command's snapshot
+        // may predate the previous attempt, and its completion callback may still be turning PENDING into a failure.
+        LocalDateTime previousUnsuccessfulAttempt = newTransaction.execute(status -> DataAccessUtils.singleResult(jdbcTemplate.query("""
+                SELECT CASE WHEN status <> 'SUCCEEDED' THEN COALESCE(finished_on_utc, deadline_on_utc) END
+                FROM m_crb_verification_attempt
+                WHERE request_type = ? AND loan_id = ?
+                ORDER BY started_on_utc DESC, id DESC LIMIT 1
+                """, (rs, row) -> toLocalDateTime(rs.getTimestamp(1)), type.name(), loanId)));
+        if (previousUnsuccessfulAttempt != null && !previousUnsuccessfulAttempt.plusSeconds(windowSeconds).isBefore(now())) {
+            LOG.info("CRB {} request for loan {} not sent: a recent attempt has no confirmed result", type, loanId);
+            throw new GeneralPlatformDomainRuleException("error.msg.crb.verification.retry.too.soon",
+                    "A recent CRB verification has no confirmed result. Wait before trying again.");
+        }
         LOG.info("CRB {} request for loan {} sent to the bureau", type, loanId);
         return Optional.empty();
+    }
+
+    /**
+     * Retries a command when its guard read conflicts before any bureau request. Each invocation must open its own command transaction.
+     */
+    public static <T> T retryOnStaleSnapshot(Supplier<T> command) {
+        for (int retry = 0;; retry++) {
+            try {
+                return command.get();
+            } catch (StaleGuardSnapshotException e) {
+                if (retry == MAX_SNAPSHOT_RETRIES || TransactionSynchronizationManager.isActualTransactionActive()) {
+                    throw e;
+                }
+                LOG.debug("Retrying CRB verification with a fresh database snapshot after a guard conflict");
+            }
+        }
     }
 
     public void complete(CrbRequestType type, Long loanId, Long reportId) {
@@ -106,5 +153,14 @@ public class CrbDuplicateRequestGuard {
             return (LocalDateTime) value;
         }
         return null;
+    }
+
+    public static final class StaleGuardSnapshotException extends TransientDataAccessException {
+
+        private static final long serialVersionUID = 1L;
+
+        private StaleGuardSnapshotException(DataAccessException cause) {
+            super("CRB request guard changed after the command transaction started", cause);
+        }
     }
 }

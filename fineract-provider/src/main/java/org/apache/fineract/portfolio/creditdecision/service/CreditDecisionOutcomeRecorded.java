@@ -19,14 +19,18 @@
 package org.apache.fineract.portfolio.creditdecision.service;
 
 import lombok.Getter;
-import lombok.RequiredArgsConstructor;
+import org.apache.fineract.infrastructure.core.domain.FineractContext;
+import org.springframework.security.core.context.SecurityContext;
 
 /**
  * Published when the decision engine's outcome for a loan application has been recorded. The loan account module listens
- * to it to carry out an INELIGIBLE directive, which keeps the credit decision code from depending on loan workflows.
+ * to it to carry out LIVE directives (auto Due Diligence / IC routing, or INELIGIBLE rejection).
+ *
+ * <p>Carries the publisher's tenant and security context because {@code SpringConfig} dispatches application events on an
+ * async executor, and {@link org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil} is a plain
+ * {@link ThreadLocal} — without this snapshot the listener would run with no tenant and silently fail (CGLT-876 D-01).
  */
 @Getter
-@RequiredArgsConstructor
 public final class CreditDecisionOutcomeRecorded {
 
     private final Long loanId;
@@ -35,4 +39,35 @@ public final class CreditDecisionOutcomeRecorded {
     private final String reasonCodes;
     /** The product's profile is Live, so the directive is carried out. In Shadow it is only recorded. */
     private final boolean live;
+    /**
+     * True when the engine reply was held back from automation (missing/contradictory recommended action, full DD, …).
+     * Held INELIGIBLE stays off IC and is not auto-rejected (CGLT-876 D-07).
+     */
+    private final boolean held;
+    /** Snapshot from the publishing thread; may be null in unit tests. */
+    private final FineractContext fineractContext;
+    /** Snapshot from the publishing thread; may be null in unit tests. */
+    private final SecurityContext securityContext;
+
+    public CreditDecisionOutcomeRecorded(final Long loanId, final String decision, final String reasonCodes, final boolean live,
+            final boolean held, final FineractContext fineractContext, final SecurityContext securityContext) {
+        this.loanId = loanId;
+        this.decision = decision;
+        this.reasonCodes = reasonCodes;
+        this.live = live;
+        this.held = held;
+        this.fineractContext = fineractContext;
+        this.securityContext = securityContext;
+    }
+
+    /** Compatibility for callers that do not distinguish held replies or carry context. */
+    public CreditDecisionOutcomeRecorded(final Long loanId, final String decision, final String reasonCodes, final boolean live) {
+        this(loanId, decision, reasonCodes, live, false, null, null);
+    }
+
+    /** Compatibility for callers that set held but do not carry context (unit tests). */
+    public CreditDecisionOutcomeRecorded(final Long loanId, final String decision, final String reasonCodes, final boolean live,
+            final boolean held) {
+        this(loanId, decision, reasonCodes, live, held, null, null);
+    }
 }

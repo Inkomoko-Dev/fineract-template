@@ -661,15 +661,16 @@ class CreditDecisionLoanServiceDbTest {
     }
 
     @Test
-    void noGoWithProceedIsRoutedToManualReviewAndNotRejected() {
+    void noGoWithProceedStaysIneligibleAndIsNeverPromotedToIc() {
         final long loanId = readyApplication();
         engine.script.add(reply("{\"recommendation\":\"INELIGIBLE\",\"recommendedAction\":\"proceed\",\"score\":300}"));
 
         final LoanDecisionData sent = service.send(loanId);
 
-        assertEquals("IC_REVIEW_REQUIRED", sent.getDecision());
+        assertEquals("INELIGIBLE", sent.getDecision());
         assertTrue(sent.getReasonCodes().contains(CreditDecisionReasonCodes.ENGINE_OUTCOME_CONFLICT), sent.getReasonCodes());
-        assertEquals(List.of("IC_REVIEW_REQUIRED"), outcomes(loanId), "a NO-GO that contradicts itself does not reject the loan");
+        assertEquals("HELD_FOR_REVIEW", sent.getWorkflowState());
+        assertEquals(List.of("INELIGIBLE"), outcomes(loanId), "a NO-GO that contradicts itself stays INELIGIBLE — never IC (CGLT-876 D-07)");
     }
 
     @Test
@@ -699,6 +700,20 @@ class CreditDecisionLoanServiceDbTest {
     }
 
     @Test
+    void anEmptyAcceptedReplyStaysSentWaitingForADecision() {
+        // CGLT-877 TC-16: HTTP 2xx with an empty body is dispatch-accepted, not a usable decision yet.
+        final long loanId = readyApplication();
+        engine.script.add(new CreditDecisionEngineTransport.Response(202, " "));
+
+        final LoanDecisionData waiting = service.send(loanId);
+
+        assertEquals(CreditDecisionLoanData.SENT, waiting.getRequestStatus());
+        assertNull(waiting.getDecision());
+        assertNull(waiting.getErrorMessage());
+        assertEquals(List.of(), outcomes(loanId));
+    }
+
+    @Test
     void aConflictingReplyForAKnownDecisionIsKeptAndDoesNotDecideTheOtherApplication() {
         final long first = readyApplication();
         engine.script.add(reply("{\"decisionId\":\"dec_dup\",\"recommendation\":\"AUTO_APPROVE\",\"recommendedAction\":\"proceed\","
@@ -710,7 +725,8 @@ class CreditDecisionLoanServiceDbTest {
                 + "\"score\":300}"));
         final LoanDecisionData other = service.send(second);
 
-        assertFalse(CreditDecisionLoanData.DECIDED.equals(other.getRequestStatus()));
+        assertEquals(CreditDecisionLoanData.FAILED, other.getRequestStatus(),
+                "conflict with no prior decision must not stay SENT / waiting (CGLT-877 D-14)");
         assertTrue(other.getErrorMessage().contains("different reply"), other.getErrorMessage());
         assertEquals(List.of(), outcomes(second), "the conflicting reply does not decide the second application");
         assertEquals("BLOCKED_CONFLICT", jdbc.queryForObject(

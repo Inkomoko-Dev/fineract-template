@@ -34,8 +34,10 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
+import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.infrastructure.security.exception.NoAuthorizationException;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.apache.fineract.organisation.office.domain.OfficeAccessPredicate;
 import org.apache.fineract.organisation.office.domain.OfficeAccessScope;
 import org.apache.fineract.portfolio.creditdecision.data.CreditDecisionCatalogue;
@@ -546,8 +548,12 @@ public class CreditDecisionLoanService {
                     decision, reply.getScore(), logId);
             // CGLT-876: do not preview delegated-authority jumps at reply time — REVIEW always enters IC Level 1 after
             // Due Diligence, and CreditDecisionRoutingListener / applyDueDiligence record the real route then.
-            events.publishEvent(new CreditDecisionOutcomeRecorded(loanId, decision, reasonCodes, liveMode));
-        } else if (dispatchedOk && awaitingDecision(reply, failure)) {
+            // Held flag keeps ambiguous NO-GO off auto-reject while still never promoting it to IC (D-07).
+            // Snapshot tenant/security context: SpringConfig's async ApplicationEventMulticaster drops plain ThreadLocals
+            // (CGLT-876 D-01).
+            events.publishEvent(new CreditDecisionOutcomeRecorded(loanId, decision, reasonCodes, liveMode,
+                    routing.isHeld() && !killForcedIc, publisherFineractContext(), SecurityContextHolder.getContext()));
+        } else if (dispatchedOk && awaitingDecision(failure)) {
             // CGLT-877 TC-16: engine accepted the payload but a final decision is not ready yet.
             markSentWaiting(loanId, loan, profile, requestId, requestJson, replyJson, replyMs, now, assessedPreviousLoanAmount);
             final LogEntryData sentEntry = entry(loan, profile, "AWAITING", null, null, null, replyMs,
@@ -637,13 +643,21 @@ public class CreditDecisionLoanService {
 
     /**
      * After {@link #markSentWaiting} flipped the row to SENT, put a prior DECIDED outcome back when the new reply cannot
-     * be applied (conflict or replay). Otherwise only record the note.
+     * be applied (conflict or replay). When there is no prior decision to restore, mark FAILED so the loan is not left
+     * "waiting for a decision" with retry/alert cleared (CGLT-877 D-14).
      */
     private void restorePriorDecisionAfterUnusableReply(final Long loanId, final DecisionRow earlier, final Timestamp now,
             final String errorMessage) {
         if (earlier == null || !CreditDecisionLoanData.DECIDED.equals(earlier.requestStatus)) {
-            jdbc.update("UPDATE m_loan_credit_decision SET error_message = ?, last_attempt_on = ? WHERE loan_id = ?",
-                    errorMessage == null ? null : truncate(errorMessage, MAX_NOTE), now, loanId);
+            final int failures = (earlier == null ? 0 : earlier.failureCount) + 1;
+            final String note = errorMessage == null
+                    ? "The engine's reply could not be applied, and there was no prior decision to keep"
+                    : errorMessage;
+            jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, decision = NULL, score = NULL, "
+                    + "error_message = ?, last_attempt_on = ?, failure_count = ?, next_retry_on = NULL, alerted_on = ?, "
+                    + "assessment_status = ?, workflow_state = ? WHERE loan_id = ?",
+                    CreditDecisionLoanData.FAILED, truncate(note, MAX_NOTE), now, failures, now,
+                    CreditDecisionEngineReply.STATUS_FAILED, "BLOCKED_CONFLICT", loanId);
             return;
         }
         jdbc.update("UPDATE m_loan_credit_decision SET request_status = ?, decision = ?, score = ?, reason_codes = ?, risk_tier = ?, "
@@ -692,18 +706,12 @@ public class CreditDecisionLoanService {
                 assessedPreviousLoanAmount, loanId);
     }
 
-    /** True when the engine accepted the dispatch but a usable final decision is not available yet. */
-    private static boolean awaitingDecision(final CreditDecisionEngineReply reply, final String failure) {
-        if (reply == null) {
-            return true;
-        }
-        if (CreditDecisionEngineReply.STATUS_INCOMPLETE.equalsIgnoreCase(reply.getAssessmentStatus())) {
-            return true;
-        }
-        if (reply.getDecision() == null || reply.getDecision().isBlank()) {
-            return true;
-        }
-        // Unusable completed replies (bad contract) stay FAILED; only "still waiting" messages stay SENT.
+    /**
+     * True when the engine accepted the dispatch but a usable final decision is not available yet (empty 2xx body /
+     * explicit wait). Wrong-request replies and unusable completed contracts must stay FAILED — treating them as SENT
+     * clears error/retry/alert and leaves a silent wait with no way out (CGLT-877 D-14).
+     */
+    static boolean awaitingDecision(final String failure) {
         return failure != null && failure.toLowerCase(Locale.ROOT).contains("waiting");
     }
 
@@ -1165,6 +1173,21 @@ public class CreditDecisionLoanService {
         jdbc.update("INSERT INTO m_loan_credit_decision_event (loan_id, event_type, actor, occurred_on, detail, decision, score, log_id) "
                 + "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", loanId, type, username(), Timestamp.valueOf(DateUtils.getLocalDateTimeOfSystem()),
                 detail, decision, score, logId);
+    }
+
+    /**
+     * Snapshot for async outcome listeners. Returns null when the publishing thread has no usable tenant/business-date
+     * context (unit tests) so send itself does not fail.
+     */
+    private static org.apache.fineract.infrastructure.core.domain.FineractContext publisherFineractContext() {
+        try {
+            if (ThreadLocalContextUtil.getTenant() == null) {
+                return null;
+            }
+            return ThreadLocalContextUtil.getContext();
+        } catch (final RuntimeException ignored) {
+            return null;
+        }
     }
 
     // ------------------------------------------------------------------ approval
@@ -1688,6 +1711,22 @@ public class CreditDecisionLoanService {
         independent.executeWithoutResult(status -> persistRevalidationHold(loanId, loan, earlier, code, message));
     }
 
+    /**
+     * CGLT-876 D-08: when GO cannot resolve an IC level, withdraw the automated decision onto the exception queue so an
+     * officer can fix matrix/config and send again — instead of leaving the loan half-routed with no IC path.
+     */
+    public void holdForUnresolvedIcLevel(final Long loanId, final String message) {
+        final DecisionRow earlier = decision(loanId);
+        if (earlier == null) {
+            return;
+        }
+        final LoanRow loan = loan(loanId);
+        final TransactionTemplate independent = new TransactionTemplate(transactionManager);
+        independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        independent.executeWithoutResult(
+                status -> persistRevalidationHold(loanId, loan, earlier, CreditDecisionReasonCodes.IC_LEVEL_UNRESOLVED, message));
+    }
+
     private void persistRevalidationHold(final Long loanId, final LoanRow loan, final DecisionRow earlier, final String code,
             final String message) {
         final Timestamp now = now();
@@ -1698,7 +1737,9 @@ public class CreditDecisionLoanService {
                 + "error_message = ?, last_attempt_on = ?, next_retry_on = NULL, alerted_on = ?, send_started_on = NULL "
                 + "WHERE loan_id = ?", CreditDecisionLoanData.NOT_SENT, reasons, truncate(message, MAX_NOTE), now, now, loanId);
         final LogEntryData held = entry(loan, profile, "HELD", null, null, reasons, null,
-                "Revalidation failed - fix the issue and send again", earlier.requestJson, earlier.replyJson);
+                CreditDecisionReasonCodes.IC_LEVEL_UNRESOLVED.equals(code) ? "IC level unresolved - fix matrix/config and send again"
+                        : "Revalidation failed - fix the issue and send again",
+                earlier.requestJson, earlier.replyJson);
         held.setRequestId(earlier.requestId);
         final Long logId = profiles.recordLog(held);
         event(loanId, CreditDecisionLoanData.EVENT_HELD, truncate(message, MAX_NOTE), null, null, logId);

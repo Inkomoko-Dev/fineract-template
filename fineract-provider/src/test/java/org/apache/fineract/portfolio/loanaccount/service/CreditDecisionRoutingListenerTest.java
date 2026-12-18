@@ -18,12 +18,13 @@
  */
 package org.apache.fineract.portfolio.loanaccount.service;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -32,13 +33,15 @@ import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionLoanSe
 import org.apache.fineract.portfolio.creditdecision.service.CreditDecisionOutcomeRecorded;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.event.EventListener;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 
 /**
- * CGLT-876 D-01: auto Due Diligence must run after the scoring commit and must not leave routing half-done when it fails.
+ * CGLT-876 D-01 / D-12: auto Due Diligence must run after the scoring commit (or immediately with no TX on auto-send)
+ * and must persist a manual-DD note in its own transaction when it fails.
  */
 class CreditDecisionRoutingListenerTest {
 
@@ -71,19 +74,22 @@ class CreditDecisionRoutingListenerTest {
     }
 
     @Test
-    void aFailureIsRecordedSoTheOfficerSeesWhyAutoRoutingDidNotHappen() {
+    void aFailureIsRecordedInItsOwnTransactionSoTheOfficerSeesWhyAutoRoutingDidNotHappen() {
         doThrow(new RuntimeException("cashflow missing")).when(loanDecisionWrite).completeDueDiligenceFromCreditDecision(7L);
         listener.onOutcome(new CreditDecisionOutcomeRecorded(7L, CreditDecisionOutcome.IC_REVIEW_REQUIRED, null, true));
         verify(creditDecisionLoanService).recordRouting(eq(7L),
                 org.mockito.ArgumentMatchers.contains("submit Due Diligence by hand"),
                 eq(CreditDecisionOutcome.IC_REVIEW_REQUIRED));
+        // auto-DD TX rolls back; failure-note TX commits in its own REQUIRES_NEW (D-12)
+        verify(transactionManager, times(2)).getTransaction(org.mockito.ArgumentMatchers.any(TransactionDefinition.class));
+        verify(transactionManager).rollback(org.mockito.ArgumentMatchers.any(TransactionStatus.class));
+        verify(transactionManager).commit(org.mockito.ArgumentMatchers.any(TransactionStatus.class));
     }
 
     @Test
-    void annotationIsAfterCommitWithFallback() throws Exception {
-        final var annotation = CreditDecisionRoutingListener.class.getMethod("onOutcome", CreditDecisionOutcomeRecorded.class)
-                .getAnnotation(org.springframework.transaction.event.TransactionalEventListener.class);
-        assertEquals(org.springframework.transaction.event.TransactionPhase.AFTER_COMMIT, annotation.phase());
-        assertEquals(true, annotation.fallbackExecution());
+    void usesEventListenerSoAutoSendWithoutATransactionStillRuns() throws Exception {
+        final EventListener annotation = CreditDecisionRoutingListener.class.getMethod("onOutcome", CreditDecisionOutcomeRecorded.class)
+                .getAnnotation(EventListener.class);
+        assertNotNull(annotation, "must be @EventListener + AfterCommitExecutor (not TransactionalEventListener alone)");
     }
 }
