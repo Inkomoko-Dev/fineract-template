@@ -28,6 +28,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Predicate;
+import javax.persistence.EntityManager;
+import javax.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
 import org.apache.fineract.accounting.journalentry.service.JournalEntryWritePlatformService;
 import org.apache.fineract.infrastructure.configuration.domain.ConfigurationDomainService;
@@ -73,6 +76,11 @@ import org.springframework.transaction.support.TransactionTemplate;
  * max_occurrence), using the original installment principal base (not today's reduced outstanding). Then reprocess
  * repayments so Paid reallocates onto the cleaned charge set (same as a new payment would), and sync
  * charged/paid/outstanding. Independent of {@link LoanDailyLateFeeService}.
+ * <p>
+ * Safe to run again on the same loan (CGLT-852): the whole rectify of one loan is one transaction, so a failure changes
+ * nothing; 2% charges already posted (by rectify or by the overdue job) are kept with their late-fee records, and only
+ * charges that are still missing are added. Before this a second run deactivated the earlier gap-fill charges and then
+ * failed on their external ids, leaving the loan with neither.
  */
 @Service
 @RequiredArgsConstructor
@@ -96,7 +104,20 @@ public class LoanLateFeeRectifyService {
     private final LoanArrearsAgingService loanArrearsAgingService;
     private final ApplicationCurrencyRepositoryWrapper applicationCurrencyRepository;
 
+    @PersistenceContext
+    private EntityManager entityManager;
+
+    /**
+     * Rectifies one loan in a single new transaction: every step below joins it, so the loan is either fully rectified or
+     * left exactly as it was.
+     */
     public CommandProcessingResult rectifyLateFeesForLoan(final Long loanId) {
+        final TransactionTemplate template = new TransactionTemplate(this.transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        return template.execute(status -> rectifyInTransaction(loanId));
+    }
+
+    private CommandProcessingResult rectifyInTransaction(final Long loanId) {
         final LocalDate effectiveDate = DateUtils.getBusinessLocalDate();
         final RectifyContext ctx = loadContext(loanId, effectiveDate);
 
@@ -113,8 +134,12 @@ public class LoanLateFeeRectifyService {
         }
         final int accrualsReversed = reverseAccruedPenaltiesOfRemovedCharges(loanId, removedChargeIds);
 
-        newRequiresNew().execute(status -> {
-            this.jdbcTemplate.update("update m_loan_daily_late_fee set is_active = 0 where loan_id = ? and is_active = 1", loanId);
+        inRectifyTransaction().execute(status -> {
+            // Only the records of charges that are no longer active. Records of the 2% charges that stay (earlier
+            // gap-fill) remain active, so a second run does not orphan them.
+            this.jdbcTemplate.update("update m_loan_daily_late_fee set is_active = 0 where loan_id = ? and is_active = 1"
+                    + " and (loan_charge_id is null or loan_charge_id not in"
+                    + " (select lc.id from m_loan_charge lc where lc.loan_id = ? and lc.is_active = 1))", loanId, loanId);
             // Drop paid flags on removed dailies; repayment reprocess reallocates cash onto remaining charges.
             clearPaidOnInactivePenaltyCharges(loanId);
             syncPenaltiesFromActiveCharges(loanId);
@@ -144,7 +169,7 @@ public class LoanLateFeeRectifyService {
     }
 
     private RectifyContext loadContext(final Long loanId, final LocalDate effectiveDate) {
-        return newRequiresNew().execute(status -> {
+        return inRectifyTransaction().execute(status -> {
             final List<Map<String, Object>> loanRows = this.jdbcTemplate.queryForList(
                     "select l.id, l.loan_status_id, coalesce(l.office_id, c.office_id) as office_id, l.product_id,"
                             + " l.currency_code, l.currency_digits, l.currency_multiplesof,"
@@ -248,7 +273,7 @@ public class LoanLateFeeRectifyService {
      * reallocates cash onto the remaining active charges.
      */
     private boolean removeDailyChargeQuietly(final RectifyContext ctx, final Long loanChargeId) {
-        return Boolean.TRUE.equals(newRequiresNew().execute(status -> {
+        return Boolean.TRUE.equals(inRectifyTransaction().execute(status -> {
             final List<Map<String, Object>> rows = this.jdbcTemplate.queryForList(
                     "select lc.id, lc.is_active, lc.waived"
                             + " from m_loan_charge lc where lc.id = ? and lc.loan_id = ?",
@@ -281,7 +306,8 @@ public class LoanLateFeeRectifyService {
         if (removedChargeIds.isEmpty()) {
             return 0;
         }
-        return newRequiresNew().execute(status -> {
+        return inRectifyTransaction().execute(status -> {
+            refreshPersistenceContext();
             final Loan loan = this.loanAssembler.assembleFrom(loanId);
             final List<Long> existingTransactionIds = new ArrayList<>(loan.findExistingTransactionIds());
             final List<Long> existingReversedTransactionIds = new ArrayList<>(loan.findExistingReversedTransactionIds());
@@ -564,9 +590,10 @@ public class LoanLateFeeRectifyService {
      * then refresh arrears.
      */
     private Map<String, Object> refreshSummaryAndArrears(final Long loanId) {
-        return newRequiresNew().execute(status -> {
+        return inRectifyTransaction().execute(status -> {
             syncPenaltiesFromActiveCharges(loanId);
 
+            refreshPersistenceContext();
             final Loan loan = this.loanAssembler.assembleFrom(loanId);
             // CGLT-852 / GL reversal review: snapshot first, so the repayments the replay reverses and their replacements
             // reach the GL. Before this, neither did.
@@ -587,6 +614,7 @@ public class LoanLateFeeRectifyService {
             final Map<String, BigDecimal> totals = syncPenaltiesFromActiveCharges(loanId);
             refreshLoanPrincipalSummary(loanId);
 
+            refreshPersistenceContext();
             final Loan refreshed = this.loanAssembler.assembleFrom(loanId);
             if (refreshed.isOpen() && refreshed.repaymentScheduleDetail().isInterestRecalculationEnabled()
                     && refreshed.loanProduct().isArrearsBasedOnOriginalSchedule()) {
@@ -614,9 +642,9 @@ public class LoanLateFeeRectifyService {
         if (ctx.firstPenaltyDate == null || ctx.effectiveDate.isBefore(ctx.firstPenaltyDate)) {
             return 0;
         }
-        final List<Long> deactivated = newRequiresNew().execute(status -> deactivateIncorrectPriorGapFillCharges(ctx));
+        final List<Long> deactivated = inRectifyTransaction().execute(status -> deactivateIncorrectPriorGapFillCharges(ctx));
         reverseAccruedPenaltiesOfRemovedCharges(ctx.loanId, new HashSet<>(deactivated));
-        return newRequiresNew().execute(status -> {
+        return inRectifyTransaction().execute(status -> {
             int posted = 0;
             final int scale = ((Number) ctx.loanRow.get("currency_digits")).intValue();
             final BigDecimal cap = (BigDecimal) ctx.loanRow.get("principal_disbursed");
@@ -805,15 +833,16 @@ public class LoanLateFeeRectifyService {
     }
 
     /**
-     * Remove earlier incorrect / previous gap-fill rows (Specified due date, or tagged {@link #GAP_FILL_EXTERNAL_ID_PREFIX})
-     * so months can be restored cleanly using the original Overdue Fees pattern.
+     * Remove late fees an early version of rectify posted as Specified due date charges. Tagged
+     * {@link #GAP_FILL_EXTERNAL_ID_PREFIX} gap-fill charges are kept: they follow the 2% per-installment rule, carry their
+     * overdue-installment frequency, and are skipped by the gap-fill below. Removing and re-posting them made a second
+     * run fail on their external ids.
      */
     private List<Long> deactivateIncorrectPriorGapFillCharges(final RectifyContext ctx) {
         final List<Long> ids = this.jdbcTemplate.queryForList(
                 "select lc.id from m_loan_charge lc where lc.loan_id = ? and lc.charge_id = ?"
-                        + " and lc.is_active = 1 and lc.waived = 0"
-                        + " and (lc.charge_time_enum = ? or lc.external_id like ?)",
-                Long.class, ctx.loanId, ctx.chargeDefinitionId, SPECIFIED_DUE_DATE, GAP_FILL_EXTERNAL_ID_PREFIX + "%");
+                        + " and lc.is_active = 1 and lc.waived = 0 and lc.charge_time_enum = ?",
+                Long.class, ctx.loanId, ctx.chargeDefinitionId, SPECIFIED_DUE_DATE);
         for (final Long loanChargeId : ids) {
             this.jdbcTemplate.update(
                     "update m_loan_charge set is_active = 0, amount_outstanding_derived = 0 where id = ?", loanChargeId);
@@ -827,10 +856,30 @@ public class LoanLateFeeRectifyService {
         return GAP_FILL_EXTERNAL_ID_PREFIX + loanId + ":" + postingDate;
     }
 
+    /**
+     * The gap-fill external id, made unique: an earlier charge for the same loan and date that was removed (waived,
+     * deactivated) keeps its external id, so the new one gets a {@code :2}, {@code :3}, ... suffix.
+     */
+    static String uniqueGapFillExternalId(final Long loanId, final LocalDate postingDate, final Predicate<String> alreadyUsed) {
+        final String base = gapFillExternalId(loanId, postingDate);
+        String candidate = base;
+        int suffix = 2;
+        while (alreadyUsed.test(candidate)) {
+            candidate = base + ":" + suffix++;
+        }
+        return candidate;
+    }
+
+    private boolean externalIdUsed(final String externalId) {
+        final Integer used = this.jdbcTemplate.queryForObject("select count(1) from m_loan_charge where external_id = ?", Integer.class,
+                externalId);
+        return used != null && used > 0;
+    }
+
     private void insertMonthlyPenaltyCharge(final RectifyContext ctx, final LocalDate postingDate, final BigDecimal penaltyAmount,
             final BigDecimal overduePrincipal, final Long scheduleId, final Integer frequencyNumber) {
         final Long officeId = ((Number) ctx.loanRow.get("office_id")).longValue();
-        final String externalId = gapFillExternalId(ctx.loanId, postingDate);
+        final String externalId = uniqueGapFillExternalId(ctx.loanId, postingDate, this::externalIdUsed);
         this.jdbcTemplate.update(
                 "insert into m_loan_charge (loan_id, charge_id, is_penalty, charge_time_enum, charge_calculation_enum,"
                         + " charge_payment_mode_enum, calculation_percentage, calculation_on_amount, charge_amount_or_percentage,"
@@ -979,10 +1028,20 @@ public class LoanLateFeeRectifyService {
         return interval;
     }
 
-    private TransactionTemplate newRequiresNew() {
+    /** Joins the transaction {@link #rectifyLateFeesForLoan} opened. */
+    private TransactionTemplate inRectifyTransaction() {
         final TransactionTemplate template = new TransactionTemplate(this.transactionManager);
-        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRED);
         return template;
+    }
+
+    /**
+     * Rectify mixes JDBC updates with JPA. In one transaction the persistence context would hand back a loan loaded before
+     * the JDBC changes, so write pending JPA changes and start the next load from the database.
+     */
+    private void refreshPersistenceContext() {
+        this.entityManager.flush();
+        this.entityManager.clear();
     }
 
     private static boolean flag(final Object value) {

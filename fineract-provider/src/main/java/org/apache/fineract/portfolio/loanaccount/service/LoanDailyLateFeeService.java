@@ -219,6 +219,23 @@ public class LoanDailyLateFeeService {
         processDailyLateFeesForLoan(loanId, DateUtils.getBusinessLocalDate(), null, true);
     }
 
+    /**
+     * CGLT-852: finishes a run of the per-installment overdue charge
+     * ({@code LoanWritePlatformServiceJpaRepositoryImpl#applyOverdueChargesForLoan}) the same way this service finishes
+     * its own: recalculate or replay the schedule, save, post the journal entries and notify.
+     */
+    public void finalizeOverdueCharges(final Loan loan, final List<Long> existingTransactionIds,
+            final List<Long> existingReversedTransactionIds, final boolean runInterestRecalculation, final LocalDate recalculateFrom,
+            final LocalDate lastChargeDate) {
+        final DailyLateFeeProcessingState processingState = new DailyLateFeeProcessingState();
+        processingState.markChanged();
+        processingState.runInterestRecalculation = runInterestRecalculation;
+        processingState.includeRecalculateFrom(recalculateFrom);
+        processingState.includeLastChargeDate(lastChargeDate);
+        finalizeDailyLateFeeChanges(loan, existingTransactionIds, existingReversedTransactionIds, processingState);
+        businessEventNotifierService.notifyPostBusinessEvent(new LoanApplyOverdueChargeBusinessEvent(loan));
+    }
+
     @Transactional
     public void syncDailyLateFeesForLoan(final Long loanId, final LocalDate effectiveDate) {
         processDailyLateFeesForLoan(loanId, effectiveDate, null, false);
