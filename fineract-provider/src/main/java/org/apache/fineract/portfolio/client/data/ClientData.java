@@ -246,6 +246,8 @@ public final class ClientData implements Comparable<ClientData>, Serializable {
                 activationDate, active, externalId, officeId, staffId, mobileNo, dob, clientTypeId, genderId, clientClassificationId,
                 isStaff, address, null, locale, dateFormat, null, kivaId);
         clientData.migrated = migrated;
+        clientData.migratedOnDate = migratedOnDate;
+        clientData.migratedFromOfficeId = migratedFromOfficeId;
         return clientData;
     }
 

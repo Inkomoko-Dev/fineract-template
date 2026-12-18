@@ -25,6 +25,7 @@ import org.apache.fineract.infrastructure.bulkimport.constants.TemplatePopulateI
 import org.apache.fineract.infrastructure.core.data.ApiParameterError;
 import org.apache.fineract.infrastructure.core.data.EnumOptionData;
 import org.apache.fineract.infrastructure.core.exception.AbstractPlatformException;
+import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
 import org.apache.fineract.infrastructure.core.exception.UnsupportedParameterException;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.poi.ss.usermodel.Cell;
@@ -301,6 +302,22 @@ public final class ImportHandlerUtils {
         return errors.toString();
     }
 
+    private static String getValidationErrorList(List<ApiParameterError> errorList) {
+        StringBuilder errors = new StringBuilder();
+        for (ApiParameterError error : errorList) {
+            if (errors.length() > 0) {
+                errors.append("; ");
+            }
+            String message = error.getDefaultUserMessage();
+            String parameter = error.getParameterName();
+            if (parameter != null && !parameter.isBlank() && (message == null || !message.contains(parameter))) {
+                errors.append(parameter).append(": ");
+            }
+            errors.append(message);
+        }
+        return errors.toString();
+    }
+
     public static void writeErrorMessage(Sheet sheet, Integer rowIndex, String errorMessage, int statusColumn) {
         Cell statusCell = sheet.getRow(rowIndex).createCell(statusColumn);
         statusCell.setCellValue(errorMessage);
@@ -308,7 +325,10 @@ public final class ImportHandlerUtils {
     }
 
     public static String getErrorMessage(RuntimeException re) {
-        if (re instanceof AbstractPlatformException) {
+        if (re instanceof PlatformApiDataValidationException && ((PlatformApiDataValidationException) re).getErrors() != null
+                && !((PlatformApiDataValidationException) re).getErrors().isEmpty()) {
+            return getValidationErrorList(((PlatformApiDataValidationException) re).getErrors());
+        } else if (re instanceof AbstractPlatformException) {
             AbstractPlatformException abstractPlatformException = (AbstractPlatformException) re;
             return abstractPlatformException.getDefaultUserMessage();
         } else if (re instanceof UnsupportedParameterException) {
