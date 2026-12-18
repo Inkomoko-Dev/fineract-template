@@ -3800,6 +3800,10 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
                 && (!reprocess || !this.repaymentScheduleDetail().isInterestRecalculationEnabled()) && !isForeclosure()) {
             loanRepaymentScheduleTransactionProcessor.handleTransaction(loanTransaction, getCurrency(), getRepaymentScheduleInstallments(),
                     charges());
+            // CGLT-797: as the replay loop does, keep only the recognised interest on the transaction. Otherwise the GL
+            // credits interest receivable for income never accrued, and the next replay sees a different split and
+            // reverses the waiver.
+            loanTransaction.adjustInterestComponent(getCurrency());
             reprocess = false;
             if (this.repaymentScheduleDetail().isInterestRecalculationEnabled()) {
                 if (currentInstallment == null || currentInstallment.isNotFullyPaidOff()) {
