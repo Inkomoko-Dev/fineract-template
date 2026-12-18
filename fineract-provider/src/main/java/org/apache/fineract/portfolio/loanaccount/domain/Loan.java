@@ -3923,6 +3923,23 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
         return repaymentsOrWaivers;
     }
 
+    // CGLT-819: interest on live accrual transactions dated after fromExclusive and on or before toInclusive, the same
+    // date window applyPeriodicAccruals uses to give an accrual to an installment.
+    public Money getInterestAccruedBetween(final LocalDate fromExclusive, final LocalDate toInclusive) {
+        Money total = Money.zero(getCurrency());
+        if (toInclusive == null) {
+            return total;
+        }
+        for (final LoanTransaction transaction : this.loanTransactions) {
+            if (transaction.isNotReversed() && transaction.isAccrual()
+                    && (fromExclusive == null || transaction.getTransactionDate().isAfter(fromExclusive))
+                    && !transaction.getTransactionDate().isAfter(toInclusive)) {
+                total = total.plus(transaction.getInterestPortion(getCurrency()));
+            }
+        }
+        return total;
+    }
+
     private List<LoanTransaction> retreiveListOfAccrualTransactions() {
         final List<LoanTransaction> transactions = new ArrayList<>();
         for (final LoanTransaction transaction : this.loanTransactions) {

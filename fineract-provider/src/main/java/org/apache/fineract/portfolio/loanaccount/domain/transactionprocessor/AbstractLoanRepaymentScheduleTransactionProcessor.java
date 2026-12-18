@@ -377,6 +377,16 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
                     // current installment?
                     if (isTransactionInAdvanceOfInstallment(installmentIndex, installments, transactionDate,
                             transactionAmountUnprocessed)) {
+                        // CGLT-819: from the configured cutoff, save only the unearned interest on the share paid early.
+                        // Waivers, charge payments and loans past maturity keep the existing advance handler.
+                        if (loanTransaction.isNotWaiver() && !loanTransaction.isChargePayment()
+                                && !currentInstallment.isLoanPastMaturity()
+                                && EarlyPaymentInterestCancellationPolicy.isProportionalCancellation(transactionDate)) {
+                            transactionAmountUnprocessed = handleProportionalEarlyPayment(currentInstallment, installments,
+                                    loanTransaction, transactionAmountUnprocessed, transactionMappings);
+                            // Every later installment was handled above; what is left is an overpayment.
+                            break;
+                        }
                         transactionAmountUnprocessed = handleTransactionThatIsPaymentInAdvanceOfInstallment(currentInstallment,
                                 installments, loanTransaction, transactionDate, transactionAmountUnprocessed, transactionMappings);
                     } else if (isTransactionALateRepaymentOnInstallment(installmentIndex, installments,
@@ -631,6 +641,59 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
         final LoanRepaymentScheduleInstallment currentInstallment = installments.get(currentInstallmentIndex);
 
         return transactionDate.isBefore(currentInstallment.getDueDate());
+    }
+
+    /**
+     * CGLT-819 early payment, applied in the product's own allocation order:
+     * <ol>
+     * <li>The current installment: cancel the unearned interest on the share of it this payment settles early, then
+     * pay it through the on-time handler. Paying its early-settlement amount in full cancels all its unearned interest;
+     * a part-payment cancels the same fraction.</li>
+     * <li>Later installments are paid ahead, in order, only while the money left covers one in full; their unearned
+     * interest is then cancelled in full.</li>
+     * <li>Money left after that reduces principal from the last installment backwards, so the monthly amount stays
+     * the same. No interest is cancelled on that remainder.</li>
+     * </ol>
+     */
+    protected Money handleProportionalEarlyPayment(final LoanRepaymentScheduleInstallment currentInstallment,
+            final List<LoanRepaymentScheduleInstallment> installments, final LoanTransaction loanTransaction,
+            final Money transactionAmountUnprocessed, final List<LoanTransactionToRepaymentScheduleMapping> transactionMappings) {
+
+        final LocalDate transactionDate = loanTransaction.getTransactionDate();
+        final MonetaryCurrency currency = transactionAmountUnprocessed.getCurrency();
+
+        currentInstallment.cancelUnearnedInterestInProportionTo(transactionAmountUnprocessed, transactionDate);
+        Money remaining = handleTransactionThatIsOnTimePaymentOfInstallment(currentInstallment, loanTransaction,
+                transactionAmountUnprocessed, transactionMappings);
+
+        for (final LoanRepaymentScheduleInstallment installment : installments) {
+            if (!remaining.isGreaterThanZero()) {
+                return remaining;
+            }
+            if (installment.getInstallmentNumber() <= currentInstallment.getInstallmentNumber() || !installment.isNotFullyPaidOff()) {
+                continue;
+            }
+            if (remaining.isLessThan(installment.getEarlySettlementAmount(currency, transactionDate))) {
+                break;
+            }
+            installment.cancelUnearnedInterestInProportionTo(remaining, transactionDate);
+            remaining = handleTransactionThatIsOnTimePaymentOfInstallment(installment, loanTransaction, remaining, transactionMappings);
+        }
+
+        for (int index = installments.size() - 1; index >= 0 && remaining.isGreaterThanZero(); index--) {
+            final LoanRepaymentScheduleInstallment installment = installments.get(index);
+            if (installment.getInstallmentNumber() <= currentInstallment.getInstallmentNumber() || !installment.isNotFullyPaidOff()) {
+                continue;
+            }
+            final Money principalPortion = installment.payPrincipalComponent(transactionDate, remaining);
+            if (principalPortion.isGreaterThanZero()) {
+                remaining = remaining.minus(principalPortion);
+                loanTransaction.updateComponents(principalPortion, Money.zero(currency), Money.zero(currency), Money.zero(currency));
+                transactionMappings.add(LoanTransactionToRepaymentScheduleMapping.createFrom(loanTransaction, installment,
+                        principalPortion, Money.zero(currency), Money.zero(currency), Money.zero(currency)));
+            }
+        }
+        return remaining;
     }
 
     /**

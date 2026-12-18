@@ -21,6 +21,7 @@ package org.apache.fineract.portfolio.loanaccount.domain;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Objects;
@@ -532,6 +533,7 @@ public final class LoanRepaymentScheduleInstallment extends AbstractAuditableCus
     }
 
     // Interest payable on early settlement: greater of pro-rata earned and interest already accrued to the GL.
+    // Left as is for repayments before the CGLT-819 cutoff, so replaying them gives the result they have today.
     public Money getInterestPayableOnEarlySettlement(final MonetaryCurrency currency, final LocalDate asOfDate) {
         final Money interestOutstanding = getInterestOutstanding(currency);
         final Money proRataEarned = calculateAccruedInterestToDate(currency, asOfDate);
@@ -546,6 +548,84 @@ public final class LoanRepaymentScheduleInstallment extends AbstractAuditableCus
     public Money getCancellableFutureInterest(final MonetaryCurrency currency, final LocalDate asOfDate) {
         final Money cancellable = getInterestOutstanding(currency).minus(getInterestPayableOnEarlySettlement(currency, asOfDate));
         return cancellable.isLessThanZero() ? Money.zero(currency) : cancellable;
+    }
+
+    // CGLT-819: accrued interest still unpaid, counting only accruals dated on or before asOfDate. Before the due date
+    // it never exceeds the installment's accrued total, so it can only lower what is treated as already recognised.
+    // Only the new rule uses it: on a replay the installment's accrued total also holds the due-date accrual posted after
+    // an early payment, which made all its interest look earned and undid the cancellation (loan 432147's false arrears).
+    public Money getAccruedInterestOutstandingAsOf(final MonetaryCurrency currency, final LocalDate asOfDate) {
+        if (this.loan == null || asOfDate == null || this.dueDate == null || !asOfDate.isBefore(this.dueDate)) {
+            return getAccruedInterestOutstanding(currency);
+        }
+        final Money accruedToDate = this.loan.getInterestAccruedBetween(this.fromDate, asOfDate);
+        if (accruedToDate == null) {
+            return getAccruedInterestOutstanding(currency);
+        }
+        final Money accrued = accruedToDate.isLessThan(getInterestAccrued(currency)) ? accruedToDate : getInterestAccrued(currency);
+        final Money interestAccountedFor = getInterestPaid(currency).plus(getInterestWaived(currency))
+                .plus(getInterestWrittenOff(currency)).plus(getInterestCancelled(currency));
+        return accrued.minus(interestAccountedFor);
+    }
+
+    // CGLT-819: the part of the interest still owed on this installment that is not yet earned on asOfDate: all of it
+    // before the period starts, none from the due date, otherwise interest owed x days left / days in the period. It
+    // never includes interest the GL has already accrued by asOfDate.
+    public Money getUnearnedInterestOutstandingAsOf(final MonetaryCurrency currency, final LocalDate asOfDate) {
+        final Money interestOutstanding = getInterestOutstanding(currency);
+        if (!interestOutstanding.isGreaterThanZero() || asOfDate == null || this.dueDate == null || !asOfDate.isBefore(this.dueDate)) {
+            return Money.zero(currency);
+        }
+        Money unearned = interestOutstanding;
+        if (this.fromDate != null && asOfDate.isAfter(this.fromDate)) {
+            final long daysInPeriod = ChronoUnit.DAYS.between(this.fromDate, this.dueDate);
+            final long daysLeft = ChronoUnit.DAYS.between(asOfDate, this.dueDate);
+            unearned = daysInPeriod <= 0 ? Money.zero(currency)
+                    : interestOutstanding.multipliedBy(
+                            BigDecimal.valueOf(daysLeft).divide(BigDecimal.valueOf(daysInPeriod), 10, RoundingMode.HALF_UP));
+        }
+        final Money accruedOutstanding = getAccruedInterestOutstandingAsOf(currency, asOfDate);
+        if (accruedOutstanding.isGreaterThanZero()) {
+            final Money notYetAccrued = interestOutstanding.minus(accruedOutstanding);
+            if (unearned.isGreaterThan(notYetAccrued)) {
+                unearned = notYetAccrued;
+            }
+        }
+        return unearned.isLessThanZero() ? Money.zero(currency) : unearned;
+    }
+
+    // CGLT-819: what settles this installment on asOfDate: principal, fees and penalties outstanding plus the interest
+    // owed less its unearned part.
+    public Money getEarlySettlementAmount(final MonetaryCurrency currency, final LocalDate asOfDate) {
+        return getPrincipalOutstanding(currency).plus(getInterestOutstanding(currency))
+                .minus(getUnearnedInterestOutstandingAsOf(currency, asOfDate)).plus(getFeeChargesOutstanding(currency))
+                .plus(getPenaltyChargesOutstanding(currency));
+    }
+
+    // CGLT-819: cancel the unearned interest on the share of this installment that a payment settles early. The share
+    // is the payment over the early-settlement amount, capped at one, so paying that amount in full cancels all of the
+    // unearned interest and a part-payment cancels the same fraction of it. Returns the interest cancelled.
+    public Money cancelUnearnedInterestInProportionTo(final Money paymentAvailable, final LocalDate asOfDate) {
+        final MonetaryCurrency currency = paymentAvailable.getCurrency();
+        final Money unearned = getUnearnedInterestOutstandingAsOf(currency, asOfDate);
+        if (!unearned.isGreaterThanZero() || !paymentAvailable.isGreaterThanZero()) {
+            return Money.zero(currency);
+        }
+        final Money settlementAmount = getEarlySettlementAmount(currency, asOfDate);
+        Money toCancel = unearned;
+        if (settlementAmount.isGreaterThan(paymentAvailable)) {
+            final BigDecimal share = paymentAvailable.getAmount().divide(settlementAmount.getAmount(), 10, RoundingMode.HALF_UP);
+            toCancel = unearned.multipliedBy(share);
+            if (toCancel.isGreaterThan(unearned)) {
+                toCancel = unearned;
+            }
+        }
+        if (!toCancel.isGreaterThanZero()) {
+            return Money.zero(currency);
+        }
+        this.interestCancelled = defaultToNullIfZero(getInterestCancelled(currency).plus(toCancel).getAmount());
+        checkIfRepaymentPeriodObligationsAreMet(asOfDate, currency);
+        return toCancel;
     }
 
     public Money payPrincipalComponent(final LocalDate transactionDate, final Money transactionAmountRemaining) {
