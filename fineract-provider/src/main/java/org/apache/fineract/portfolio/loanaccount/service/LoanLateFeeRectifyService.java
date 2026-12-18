@@ -38,6 +38,10 @@ import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRu
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.core.service.database.DatabaseSpecificSQLGenerator;
 import org.apache.fineract.organisation.monetary.data.CurrencyData;
+import org.apache.fineract.organisation.monetary.domain.ApplicationCurrency;
+import org.apache.fineract.organisation.monetary.domain.ApplicationCurrencyRepositoryWrapper;
+import org.apache.fineract.organisation.monetary.domain.MonetaryCurrency;
+import org.apache.fineract.organisation.monetary.domain.Money;
 import org.apache.fineract.organisation.monetary.domain.MoneyHelper;
 import org.apache.fineract.portfolio.account.service.AccountTransfersWritePlatformService;
 import org.apache.fineract.portfolio.charge.domain.ChargeCalculationType;
@@ -46,6 +50,8 @@ import org.apache.fineract.portfolio.common.domain.PeriodFrequencyType;
 import org.apache.fineract.portfolio.loanaccount.data.LoanTransactionEnumData;
 import org.apache.fineract.portfolio.loanaccount.domain.ChangedTransactionDetail;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanChargePaidBy;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanRepaymentScheduleInstallment;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanRepositoryWrapper;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanStatus;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransaction;
@@ -88,6 +94,7 @@ public class LoanLateFeeRectifyService {
     private final LoanTransactionRepository loanTransactionRepository;
     private final AccountTransfersWritePlatformService accountTransfersWritePlatformService;
     private final LoanArrearsAgingService loanArrearsAgingService;
+    private final ApplicationCurrencyRepositoryWrapper applicationCurrencyRepository;
 
     public CommandProcessingResult rectifyLateFeesForLoan(final Long loanId) {
         final LocalDate effectiveDate = DateUtils.getBusinessLocalDate();
@@ -97,11 +104,14 @@ public class LoanLateFeeRectifyService {
         changes.put("loanId", loanId);
 
         int removedDaily = 0;
+        final Set<Long> removedChargeIds = new HashSet<>();
         for (final Long loanChargeId : ctx.dailyChargeIds) {
             if (removeDailyChargeQuietly(ctx, loanChargeId)) {
                 removedDaily++;
+                removedChargeIds.add(loanChargeId);
             }
         }
+        final int accrualsReversed = reverseAccruedPenaltiesOfRemovedCharges(loanId, removedChargeIds);
 
         newRequiresNew().execute(status -> {
             this.jdbcTemplate.update("update m_loan_daily_late_fee set is_active = 0 where loan_id = ? and is_active = 1", loanId);
@@ -117,6 +127,7 @@ public class LoanLateFeeRectifyService {
         @SuppressWarnings("unchecked")
         final Map<String, BigDecimal> penaltyTotals = (Map<String, BigDecimal>) refresh.get("penaltyTotals");
         changes.put("removedDailyCharges", removedDaily);
+        changes.put("accrualsReversed", accrualsReversed);
         changes.put("postedMonthlyCharges", posted);
         changes.put("repaymentsReprocessed", refresh.get("repaymentsReprocessed"));
         changes.put("penaltyCharged", penaltyTotals.get("charged"));
@@ -260,20 +271,102 @@ public class LoanLateFeeRectifyService {
             this.jdbcTemplate.update(
                     "update m_loan_charge set is_active = 0, amount_outstanding_derived = 0 where id = ?", loanChargeId);
             deleteChargeChildren(loanChargeId);
-            reverseAccrualsForCharge(loanChargeId);
+            // Accruals of this charge are reversed afterwards through the loan, with GL (reverseAccruedPenaltiesOfRemovedCharges).
             return true;
         }));
     }
 
-    private void reverseAccrualsForCharge(final Long loanChargeId) {
-        final List<Long> accrualIds = this.jdbcTemplate.queryForList(
-                "select distinct t.id from m_loan_transaction t"
-                        + " join m_loan_charge_paid_by cpb on cpb.loan_transaction_id = t.id"
-                        + " where cpb.loan_charge_id = ? and t.is_reversed = 0 and t.transaction_type_enum = ?",
-                Long.class, loanChargeId, LoanTransactionType.ACCRUAL.getValue());
-        for (final Long txnId : accrualIds) {
-            this.jdbcTemplate.update("update m_loan_transaction set is_reversed = 1 where id = ?", txnId);
+    /**
+     * CGLT-852 / GL reversal review: reverse only the removed charges' share of each accrual, through the loan so the
+     * GL follows. An accrual that also carried interest, fees or other penalties is reversed and re-posted on the same
+     * date without the removed penalty. The installment's penalty accrual drops by the removed amount. Before this,
+     * accruals were flagged reversed by SQL with no GL entry and the interest bundled with them was dropped too.
+     *
+     * @return the number of accruals reversed
+     */
+    private int reverseAccruedPenaltiesOfRemovedCharges(final Long loanId, final Set<Long> removedChargeIds) {
+        if (removedChargeIds.isEmpty()) {
+            return 0;
         }
+        return newRequiresNew().execute(status -> {
+            final Loan loan = this.loanAssembler.assembleFrom(loanId);
+            final List<Long> existingTransactionIds = new ArrayList<>(loan.findExistingTransactionIds());
+            final List<Long> existingReversedTransactionIds = new ArrayList<>(loan.findExistingReversedTransactionIds());
+            final int reversed = reverseAccruedPenalties(loan, removedChargeIds);
+            if (reversed > 0) {
+                this.loanRepositoryWrapper.saveAndFlush(loan);
+                postJournalEntries(loan, existingTransactionIds, existingReversedTransactionIds);
+            }
+            return reversed;
+        });
+    }
+
+    /** The domain part of {@link #reverseAccruedPenaltiesOfRemovedCharges}, kept separate so it can be unit-tested. */
+    static int reverseAccruedPenalties(final Loan loan, final Set<Long> removedChargeIds) {
+        final MonetaryCurrency currency = loan.getCurrency();
+        final List<LoanTransaction> replacements = new ArrayList<>();
+        int reversed = 0;
+        for (final LoanTransaction accrual : new ArrayList<>(loan.getLoanTransactions())) {
+            if (!accrual.isAccrual()) {
+                continue;
+            }
+            BigDecimal removedPenalty = BigDecimal.ZERO;
+            final List<LoanChargePaidBy> kept = new ArrayList<>();
+            final Map<Integer, BigDecimal> removedByInstallment = new TreeMap<>();
+            for (final LoanChargePaidBy paidBy : accrual.getLoanChargesPaid()) {
+                if (paidBy.getLoanCharge() != null && removedChargeIds.contains(paidBy.getLoanCharge().getId())) {
+                    removedPenalty = removedPenalty.add(paidBy.getAmount());
+                    if (paidBy.getInstallmentNumber() != null) {
+                        removedByInstallment.merge(paidBy.getInstallmentNumber(), paidBy.getAmount(), BigDecimal::add);
+                    }
+                } else {
+                    kept.add(paidBy);
+                }
+            }
+            if (removedPenalty.signum() <= 0) {
+                continue;
+            }
+            accrual.reverse();
+            reversed++;
+
+            final BigDecimal interest = accrual.getInterestPortion(currency).getAmount();
+            final BigDecimal fees = accrual.getFeeChargesPortion(currency).getAmount();
+            final BigDecimal penalties = accrual.getPenaltyChargesPortion(currency).getAmount().subtract(removedPenalty).max(BigDecimal.ZERO);
+            final BigDecimal remaining = interest.add(fees).add(penalties);
+            if (remaining.signum() > 0) {
+                final LoanTransaction replacement = LoanTransaction.accrueTransaction(loan, accrual.getOffice(),
+                        accrual.getTransactionDate(), remaining, nullIfZero(interest), nullIfZero(fees), nullIfZero(penalties));
+                for (final LoanChargePaidBy paidBy : kept) {
+                    replacement.getLoanChargesPaid().add(
+                            new LoanChargePaidBy(replacement, paidBy.getLoanCharge(), paidBy.getAmount(), paidBy.getInstallmentNumber()));
+                }
+                replacements.add(replacement);
+            }
+            for (final Map.Entry<Integer, BigDecimal> removed : removedByInstallment.entrySet()) {
+                final LoanRepaymentScheduleInstallment installment = loan.fetchRepaymentScheduleInstallment(removed.getKey());
+                if (installment != null) {
+                    final Money penaltyAccrued = installment.getPenaltyAccrued(currency).minus(Money.of(currency, removed.getValue()));
+                    installment.updateAccrualPortion(installment.getInterestAccrued(currency), installment.getFeeAccrued(currency),
+                            penaltyAccrued.isLessThanZero() ? Money.zero(currency) : penaltyAccrued);
+                }
+            }
+        }
+        for (final LoanTransaction replacement : replacements) {
+            loan.addLoanTransaction(replacement);
+        }
+        return reversed;
+    }
+
+    private static BigDecimal nullIfZero(final BigDecimal value) {
+        return value == null || value.signum() == 0 ? null : value;
+    }
+
+    private void postJournalEntries(final Loan loan, final List<Long> existingTransactionIds,
+            final List<Long> existingReversedTransactionIds) {
+        final ApplicationCurrency applicationCurrency = this.applicationCurrencyRepository.findOneWithNotFoundDetection(loan.getCurrency());
+        final Map<String, Object> accountingBridgeData = loan.deriveAccountingBridgeData(applicationCurrency.toData(),
+                existingTransactionIds, existingReversedTransactionIds, false);
+        this.journalEntryWritePlatformService.createJournalEntriesForLoan(accountingBridgeData);
     }
 
     private void deleteChargeChildren(final Long loanChargeId) {
@@ -482,6 +575,10 @@ public class LoanLateFeeRectifyService {
             syncPenaltiesFromActiveCharges(loanId);
 
             final Loan loan = this.loanAssembler.assembleFrom(loanId);
+            // CGLT-852 / GL reversal review: snapshot first, so the repayments the replay reverses and their replacements
+            // reach the GL. Before this, neither did.
+            final List<Long> existingTransactionIds = new ArrayList<>(loan.findExistingTransactionIds());
+            final List<Long> existingReversedTransactionIds = new ArrayList<>(loan.findExistingReversedTransactionIds());
             final ChangedTransactionDetail changedTransactionDetail = loan.reprocessTransactions();
             if (changedTransactionDetail != null) {
                 for (final Map.Entry<Long, LoanTransaction> mapEntry : changedTransactionDetail.getNewTransactionMappings()
@@ -492,6 +589,7 @@ public class LoanLateFeeRectifyService {
                 }
             }
             this.loanRepositoryWrapper.saveAndFlush(loan);
+            postJournalEntries(loan, existingTransactionIds, existingReversedTransactionIds);
 
             final Map<String, BigDecimal> totals = syncPenaltiesFromActiveCharges(loanId);
             refreshLoanPrincipalSummary(loanId);
@@ -523,9 +621,9 @@ public class LoanLateFeeRectifyService {
         if (ctx.firstPenaltyDate == null || ctx.effectiveDate.isBefore(ctx.firstPenaltyDate)) {
             return 0;
         }
+        final List<Long> deactivated = newRequiresNew().execute(status -> deactivateIncorrectPriorGapFillCharges(ctx));
+        reverseAccruedPenaltiesOfRemovedCharges(ctx.loanId, new HashSet<>(deactivated));
         return newRequiresNew().execute(status -> {
-            deactivateIncorrectPriorGapFillCharges(ctx);
-
             int posted = 0;
             final int scale = ((Number) ctx.loanRow.get("currency_digits")).intValue();
             final BigDecimal cap = (BigDecimal) ctx.loanRow.get("principal_disbursed");
@@ -710,7 +808,7 @@ public class LoanLateFeeRectifyService {
      * Remove earlier incorrect / previous gap-fill rows (Specified due date, or tagged {@link #GAP_FILL_EXTERNAL_ID_PREFIX})
      * so months can be restored cleanly using the original Overdue Fees pattern.
      */
-    private void deactivateIncorrectPriorGapFillCharges(final RectifyContext ctx) {
+    private List<Long> deactivateIncorrectPriorGapFillCharges(final RectifyContext ctx) {
         final List<Long> ids = this.jdbcTemplate.queryForList(
                 "select lc.id from m_loan_charge lc where lc.loan_id = ? and lc.charge_id = ?"
                         + " and lc.is_active = 1 and lc.waived = 0"
@@ -720,8 +818,9 @@ public class LoanLateFeeRectifyService {
             this.jdbcTemplate.update(
                     "update m_loan_charge set is_active = 0, amount_outstanding_derived = 0 where id = ?", loanChargeId);
             deleteChargeChildren(loanChargeId);
-            reverseAccrualsForCharge(loanChargeId);
         }
+        // Their accruals are reversed by the caller through the loan, with GL.
+        return ids;
     }
 
     static String gapFillExternalId(final Long loanId, final LocalDate postingDate) {
