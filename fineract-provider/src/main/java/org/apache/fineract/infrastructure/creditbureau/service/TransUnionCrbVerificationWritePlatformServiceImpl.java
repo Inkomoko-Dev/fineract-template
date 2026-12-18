@@ -140,7 +140,8 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
             return new CommandProcessingResultBuilder()
                     .withCommandId(command.commandId())
                     .withEntityId(clientObj.getId()).withClientId(clientObj.getId()).withLoanId(loanId)
-                    .withOfficeId(loan.getOfficeId()).withResourceIdAsString(recentReportId.get().toString()).build();
+                    .withOfficeId(loan.getOfficeId()).withResourceIdAsString(recentReportId.get().toString())
+                    .with(this.crbDuplicateRequestGuard.changes(recentReportId.get(), true)).build();
         }
 
         TransunionCrbHeader existingHeader = this.transunionCrbHeaderRepository
@@ -161,7 +162,8 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
             return new CommandProcessingResultBuilder()
                     .withCommandId(command.commandId())
                     .withEntityId(clientObj.getId()).withClientId(clientObj.getId()).withLoanId(loanId)
-                    .withOfficeId(loan.getOfficeId()).withResourceIdAsString(existingHeader.getId().toString()).build();
+                    .withOfficeId(loan.getOfficeId()).withResourceIdAsString(existingHeader.getId().toString())
+                    .with(this.crbDuplicateRequestGuard.changes(existingHeader.getId(), true)).build();
         }
 
         if (clientObj.getLegalForm().equals(LegalForm.PERSON.getValue())) {
@@ -183,7 +185,7 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
         String attemptId = this.verificationAttempts.start(loan, CrbRequestType.TRANSUNION_RWANDA, command);
         try (Response response = this.verificationAttempts.providerClient().newCall(request).execute()) {
             if (!response.isSuccessful() || response.body() == null) {
-                throw new IOException("TransUnion verification returned no successful response");
+                throw new IOException("TransUnion answered HTTP " + response.code() + " " + response.message());
             }
             String responseBody = response.body().string();
             transunionCrbHeader = isClient ? saveConsumerVerificationReport(clientObj, loan, responseBody)
@@ -196,11 +198,12 @@ public class  TransUnionCrbVerificationWritePlatformServiceImpl implements Trans
             this.creditDecisionAutoStart.scheduleIfHeld(loanId);
             return new CommandProcessingResultBuilder().withCommandId(command.commandId()).withEntityId(clientObj.getId()).withClientId(clientObj.getId()).withLoanId(loanId)
                     .withOfficeId(loan.getOfficeId()).withResourceIdAsString(transunionCrbHeader.getId().toString()).withClientId(clientObj.getId())
-                    .withLoanId(loanId).withOfficeId(loan.getOfficeId()).build();
+                    .withLoanId(loanId).withOfficeId(loan.getOfficeId())
+                    .with(this.crbDuplicateRequestGuard.changes(transunionCrbHeader.getId(), false)).build();
         } catch (Exception e) {
             LOG.warn("TransUnion verification attempt {} failed ({})", attemptId, e.getClass().getSimpleName());
             throw new GeneralPlatformDomainRuleException("error.msg.crb.client.verification.failed",
-                    "CRB verification could not be completed. Reference: " + attemptId);
+                    CrbDuplicateRequestGuard.failureMessage(CrbRequestType.TRANSUNION_RWANDA, attemptId, e));
         }
     }
 

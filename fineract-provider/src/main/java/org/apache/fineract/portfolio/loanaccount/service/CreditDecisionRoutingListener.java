@@ -38,6 +38,9 @@ import org.springframework.transaction.support.TransactionTemplate;
  * CGLT-876: when a LIVE GO or REVIEW outcome is recorded, complete Due Diligence and route to the applicable IC level
  * without requiring a manual Due Diligence form submit.
  *
+ * <p>Held GO/REVIEW replies (missing/contradictory recommended action, or full DD) stay at Review Application for a
+ * person — they are not auto-routed (CGLT-876 D-07). The hold note already says those loans go to manual due diligence.
+ *
  * <p>Uses {@link AfterCommitExecutor} so work runs after the scoring commit when one is open, and immediately when there
  * is none. Restores the publisher's tenant/security context because SpringConfig dispatches events asynchronously and
  * {@link ThreadLocalContextUtil} is not inheritable (CGLT-876 D-01). Failure notes are written in their own
@@ -55,6 +58,10 @@ public class CreditDecisionRoutingListener {
     @EventListener
     public void onOutcome(final CreditDecisionOutcomeRecorded event) {
         if (!event.isLive()) {
+            return;
+        }
+        // Held GO/REVIEW: wait at Review Application for manual Due Diligence (D-07). Only clear GO/REVIEW auto-route.
+        if (event.isHeld()) {
             return;
         }
         final String decision = event.getDecision();

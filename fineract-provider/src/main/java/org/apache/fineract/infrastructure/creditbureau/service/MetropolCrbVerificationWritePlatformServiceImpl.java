@@ -121,6 +121,7 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
                     .withCommandId(command.commandId()) //
                     .withEntityId(clientObj.getId()).withClientId(clientObj.getId()).withLoanId(loanId)
                     .withOfficeId(loan.getOfficeId()).withResourceIdAsString(recentReportId.get().toString()) //
+                    .with(this.crbDuplicateRequestGuard.changes(recentReportId.get(), true)) //
                     .build();
         }
         MetropolCrbIdentityReport metropolCrbIdentityReport = null;
@@ -136,7 +137,7 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
         } catch (Exception e) {
             LOG.warn("Metropol verification attempt {} failed ({})", attemptId, e.getClass().getSimpleName());
             throw new GeneralPlatformDomainRuleException("error.msg.crb.metropol.verification.failed",
-                    "CRB verification could not be completed. Reference: " + attemptId);
+                    CrbDuplicateRequestGuard.failureMessage(CrbRequestType.METROPOL_IDENTITY, attemptId, e));
         }
         this.verificationAttempts.complete(attemptId, metropolCrbIdentityReport.getId());
         this.crbDuplicateRequestGuard.complete(CrbRequestType.METROPOL_IDENTITY, loanId, metropolCrbIdentityReport.getId());
@@ -145,6 +146,7 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
                 .withCommandId(command.commandId()) //
                 .withEntityId(clientObj.getId()).withClientId(clientObj.getId()).withLoanId(loanId)
                     .withOfficeId(loan.getOfficeId()).withResourceIdAsString(metropolCrbIdentityReport.getId().toString()) //
+                .with(this.crbDuplicateRequestGuard.changes(metropolCrbIdentityReport.getId(), false)) //
                 .build();
     }
 
@@ -168,6 +170,7 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
                     .withCommandId(command.commandId()) //
                     .withEntityId(clientObj.getId()).withClientId(clientObj.getId()).withLoanId(loanId)
                     .withOfficeId(loan.getOfficeId()).withResourceIdAsString(recentReportId.get().toString()) //
+                    .with(this.crbDuplicateRequestGuard.changes(recentReportId.get(), true)) //
                     .build();
         }
         MetropolCrbCreditInfoEnhancedReport metropolCrbCreditInfoEnhancedReport = null;
@@ -183,7 +186,7 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
         } catch (Exception e) {
             LOG.warn("Metropol verification attempt {} failed ({})", attemptId, e.getClass().getSimpleName());
             throw new GeneralPlatformDomainRuleException("error.msg.crb.metropol.verification.failed",
-                    "CRB verification could not be completed. Reference: " + attemptId);
+                    CrbDuplicateRequestGuard.failureMessage(CrbRequestType.METROPOL_CREDIT_INFO_ENHANCED, attemptId, e));
         }
         this.verificationAttempts.complete(attemptId, metropolCrbCreditInfoEnhancedReport.getId());
         this.crbDuplicateRequestGuard.complete(CrbRequestType.METROPOL_CREDIT_INFO_ENHANCED, loanId, metropolCrbCreditInfoEnhancedReport.getId());
@@ -192,6 +195,7 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
                 .withCommandId(command.commandId()) //
                 .withEntityId(clientObj.getId()).withClientId(clientObj.getId()).withLoanId(loanId)
                     .withOfficeId(loan.getOfficeId()).withResourceIdAsString(metropolCrbCreditInfoEnhancedReport.getId().toString()) //
+                .with(this.crbDuplicateRequestGuard.changes(metropolCrbCreditInfoEnhancedReport.getId(), false)) //
                 .build();
     }
 
@@ -215,6 +219,7 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
                     .withCommandId(command.commandId()) //
                     .withEntityId(clientObj.getId()).withClientId(clientObj.getId()).withLoanId(loanId)
                     .withOfficeId(loan.getOfficeId()).withResourceIdAsString(recentReportId.get().toString()) //
+                    .with(this.crbDuplicateRequestGuard.changes(recentReportId.get(), true)) //
                     .build();
         }
         MetropolCrbCreditInfoEnhancedReport metropolCrbCreditInfoEnhancedReport = null;
@@ -230,7 +235,7 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
         } catch (Exception e) {
             LOG.warn("Metropol verification attempt {} failed ({})", attemptId, e.getClass().getSimpleName());
             throw new GeneralPlatformDomainRuleException("error.msg.crb.metropol.verification.failed",
-                    "CRB verification could not be completed. Reference: " + attemptId);
+                    CrbDuplicateRequestGuard.failureMessage(CrbRequestType.METROPOL_REPORT_JSON, attemptId, e));
         }
         this.verificationAttempts.complete(attemptId, metropolCrbCreditInfoEnhancedReport.getId());
         this.crbDuplicateRequestGuard.complete(CrbRequestType.METROPOL_REPORT_JSON, loanId, metropolCrbCreditInfoEnhancedReport.getId());
@@ -239,6 +244,7 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
                 .withCommandId(command.commandId()) //
                 .withEntityId(clientObj.getId()).withClientId(clientObj.getId()).withLoanId(loanId)
                     .withOfficeId(loan.getOfficeId()).withResourceIdAsString(metropolCrbCreditInfoEnhancedReport.getId().toString()) //
+                .with(this.crbDuplicateRequestGuard.changes(metropolCrbCreditInfoEnhancedReport.getId(), false)) //
                 .build();
     }
 
@@ -295,11 +301,13 @@ public class MetropolCrbVerificationWritePlatformServiceImpl implements Metropol
 
         try (Response response = this.verificationAttempts.providerClient().newCall(request).execute()) {
             if (!response.isSuccessful() || response.body() == null) {
-                throw new IOException("Metropol verification returned no successful response");
+                throw new IOException("Metropol answered HTTP " + response.code() + " " + response.message());
             }
             JsonObject report = JsonParser.parseString(response.body().string()).getAsJsonObject();
             if (Boolean.TRUE.equals(getBooleanField(report, "has_error"))) {
-                throw new IOException("Metropol verification reported a provider error");
+                String description = getStringField(report, "api_code_description");
+                throw new IOException(description == null || description.isBlank() ? "Metropol reported an error"
+                        : "Metropol reported an error: " + description);
             }
             return report;
         }

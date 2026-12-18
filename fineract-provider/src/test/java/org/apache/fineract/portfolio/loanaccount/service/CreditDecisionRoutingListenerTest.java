@@ -68,6 +68,21 @@ class CreditDecisionRoutingListenerTest {
     }
 
     @Test
+    void heldGoStaysAtReviewApplicationWithoutAutoDueDiligence() {
+        // CGLT-876 D-07: held GO/REVIEW (no/contradictory action, full DD) wait for a person — no auto-DD / IC route.
+        listener.onOutcome(new CreditDecisionOutcomeRecorded(42L, CreditDecisionOutcome.AUTO_APPROVE, "ENGINE_NO_RECOMMENDATION", true,
+                true));
+        verify(loanDecisionWrite, never()).completeDueDiligenceFromCreditDecision(anyLong());
+        verify(transactionManager, never()).getTransaction(org.mockito.ArgumentMatchers.any(TransactionDefinition.class));
+    }
+
+    @Test
+    void heldReviewStaysAtReviewApplicationWithoutAutoDueDiligence() {
+        listener.onOutcome(new CreditDecisionOutcomeRecorded(42L, CreditDecisionOutcome.IC_REVIEW_REQUIRED, "ENGINE_FULL_DD", true, true));
+        verify(loanDecisionWrite, never()).completeDueDiligenceFromCreditDecision(anyLong());
+    }
+
+    @Test
     void shadowModeDoesNothing() {
         listener.onOutcome(new CreditDecisionOutcomeRecorded(42L, CreditDecisionOutcome.AUTO_APPROVE, null, false));
         verify(loanDecisionWrite, never()).completeDueDiligenceFromCreditDecision(anyLong());

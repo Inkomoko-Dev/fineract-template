@@ -70,6 +70,15 @@ public class ThirdPartyDisbursementRepaymentEvent extends AbstractPersistableCus
         this.lastError = null;
     }
 
+    public void requeueFailedDelivery() {
+        if ("FAILED".equals(this.deliveryStatus)) {
+            this.deliveryStatus = "PENDING";
+            this.attemptCount = 0;
+            this.nextAttemptOn = OffsetDateTime.now(ZoneOffset.UTC);
+            this.lastError = null;
+        }
+    }
+
     public void markRetry(final String error) {
         this.attemptCount++;
         this.deliveryStatus = this.attemptCount >= 8 ? "FAILED" : "PENDING";

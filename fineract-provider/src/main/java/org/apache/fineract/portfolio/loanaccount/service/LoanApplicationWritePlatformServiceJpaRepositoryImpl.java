@@ -2930,6 +2930,7 @@ public class LoanApplicationWritePlatformServiceJpaRepositoryImpl implements Loa
         }
     }
 
+    @Transactional
     @Override
     public CommandProcessingResult withdrawalFromRedraw(Long loanId, JsonCommand command) {
         this.loanApplicationTransitionApiJsonValidator.validateWithdrawalFromRedraw(command.json());
@@ -2942,11 +2943,13 @@ public class LoanApplicationWritePlatformServiceJpaRepositoryImpl implements Loa
         return commandProcessingResultBuilder.withEntityId(loanId).withLoanId(loanId).build();
     }
 
+    @Transactional
     @Override
     public CommandProcessingResult applyRedrawPayment(Long loanId, JsonCommand command) {
         var user = this.context.authenticatedUser();
         this.loanApplicationTransitionApiJsonValidator.validateApplyRedrawPayment(command.json());
         final var transactionAmount = command.bigDecimalValueOfParameterNamed(LoanApiConstants.principalDisbursedParameterName);
+        this.loanRepositoryWrapper.findOneForUpdate(loanId);
         final var loan = this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId);
         final var transactionDate = command.localDateValueOfParameterNamed(LoanApiConstants.transactionDateParamName);
         loanRepositoryWrapper.updateRedrawAmount(loan, user, loanId, transactionAmount, true, transactionDate, null);

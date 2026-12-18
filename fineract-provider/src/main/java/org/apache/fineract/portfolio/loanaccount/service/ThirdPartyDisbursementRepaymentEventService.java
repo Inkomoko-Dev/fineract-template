@@ -19,10 +19,12 @@
 package org.apache.fineract.portfolio.loanaccount.service;
 
 import com.google.gson.JsonObject;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import javax.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
@@ -37,9 +39,11 @@ import org.apache.fineract.portfolio.businessevent.domain.loan.transaction.LoanT
 import org.apache.fineract.portfolio.businessevent.service.BusinessEventNotifierService;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransaction;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionRepository;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionType;
 import org.apache.fineract.portfolio.loanaccount.domain.ThirdPartyDisbursementRepaymentEvent;
 import org.apache.fineract.portfolio.loanaccount.domain.ThirdPartyDisbursementRepaymentEventRepository;
+import org.apache.fineract.portfolio.loanaccount.exception.LoanTransactionNotFoundException;
 import org.apache.fineract.portfolio.loanproduct.domain.ThirdPartyDisbursementProvider;
 import org.apache.fineract.portfolio.loanproduct.event.DisbursementPartnerWebhookPublisher;
 import org.slf4j.Logger;
@@ -61,12 +65,17 @@ public class ThirdPartyDisbursementRepaymentEventService {
 
     private static final Logger LOG = LoggerFactory.getLogger(ThirdPartyDisbursementRepaymentEventService.class);
 
+    private static final String KIFIYA = "KIFIYA";
+    private static final String INTEREST_CANCELLATION = "FUTURE_INTEREST_CANCELLATION";
+    private static final String INTEREST_CANCELLATION_REVERSAL = "INTEREST_CANCELLATION_REVERSAL";
+
     private final BusinessEventNotifierService businessEventNotifierService;
     private final ThirdPartyDisbursementRepaymentEventRepository eventRepository;
     private final DisbursementPartnerWebhookPublisher webhookPublisher;
     private final TenantDetailsService tenantDetailsService;
     private final TransactionTemplate transactionTemplate;
     private final AppUserRepositoryWrapper appUserRepositoryWrapper;
+    private final LoanTransactionRepository loanTransactionRepository;
     private GrantedAuthoritiesMapper authoritiesMapper = new NullAuthoritiesMapper();
 
     @PostConstruct
@@ -93,6 +102,37 @@ public class ThirdPartyDisbursementRepaymentEventService {
         enqueue(transaction, "REPAYMENT_REVERSAL");
     }
 
+    @Transactional
+    public void queueExistingInterestCancellation(final String provider, final Long loanId, final Long transactionId) {
+        if (!KIFIYA.equals(provider)) {
+            throw new LoanTransactionNotFoundException(transactionId, loanId);
+        }
+        final LoanTransaction cancellation = this.loanTransactionRepository
+                .findActivePartnerTransactionForUpdate(loanId, transactionId, provider, LoanTransactionType.FUTURE_INTEREST_CANCELLATION)
+                .orElseThrow(() -> new LoanTransactionNotFoundException(transactionId, loanId));
+        this.eventRepository.findByLoanTransactionIdAndAction(transactionId, INTEREST_CANCELLATION)
+                .ifPresentOrElse(ThirdPartyDisbursementRepaymentEvent::requeueFailedDelivery,
+                        () -> enqueue(cancellation, INTEREST_CANCELLATION));
+    }
+
+    private void enqueueInterestCancellations(final Loan loan, final Long settlingTransactionId) {
+        if (loan == null || !KIFIYA.equals(ThirdPartyDisbursementProvider.normalize(loan.getThirdPartyDisbursementProvider()))) {
+            return;
+        }
+        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
+            if (!LoanTransactionType.FUTURE_INTEREST_CANCELLATION.equals(transaction.getTypeOf()) || transaction.getId() == null) {
+                continue;
+            }
+            if (transaction.isReversed()) {
+                if (this.eventRepository.existsByLoanTransactionIdAndAction(transaction.getId(), INTEREST_CANCELLATION)) {
+                    enqueue(transaction, INTEREST_CANCELLATION_REVERSAL);
+                }
+            } else if (settlingTransactionId == null || Objects.equals(settlingTransactionId, transaction.getOriginalTransactionId())) {
+                enqueue(transaction, INTEREST_CANCELLATION);
+            }
+        }
+    }
+
     private void enqueue(final LoanTransaction transaction, final String action) {
         final Loan loan = transaction.getLoan();
         final String partnerCode = loan == null ? null : ThirdPartyDisbursementProvider.normalize(loan.getThirdPartyDisbursementProvider());
@@ -114,9 +154,15 @@ public class ThirdPartyDisbursementRepaymentEventService {
         payload.addProperty("clientId", loan.getClient() == null ? null : loan.getClient().getId());
         payload.addProperty("transactionId", transaction.getId());
         payload.addProperty("originalTransactionId", transaction.getOriginalTransactionId());
-        payload.addProperty("amount", transaction.getAmount(loan.getCurrency()).getAmount());
+        final boolean cancellation = INTEREST_CANCELLATION.equals(action) || INTEREST_CANCELLATION_REVERSAL.equals(action);
+        final BigDecimal amount = transaction.getAmount(loan.getCurrency()).getAmount();
+        payload.addProperty("amount", cancellation ? BigDecimal.ZERO : amount);
         payload.addProperty("principalPortion", transaction.getPrincipalPortion());
-        payload.addProperty("interestPortion", transaction.getInterestPortion(loan.getCurrency()).getAmount());
+        payload.addProperty("interestPortion", cancellation ? BigDecimal.ZERO : transaction.getInterestPortion(loan.getCurrency()).getAmount());
+        if (cancellation) {
+            payload.addProperty("transactionType", LoanTransactionType.FUTURE_INTEREST_CANCELLATION.name());
+            payload.addProperty("interestCancelled", amount);
+        }
         payload.addProperty("feePortion", transaction.getFeeChargesPortion(loan.getCurrency()).getAmount());
         payload.addProperty("penaltyPortion", transaction.getPenaltyChargesPortion(loan.getCurrency()).getAmount());
         payload.addProperty("outstandingBalance", transaction.getOutstandingLoanBalance());
@@ -173,7 +219,11 @@ public class ThirdPartyDisbursementRepaymentEventService {
     private final class RepaymentListener implements BusinessEventListener<LoanTransactionMakeRepaymentPostBusinessEvent> {
         @Override
         public void onBusinessEvent(final LoanTransactionMakeRepaymentPostBusinessEvent event) {
-            enqueueRepayment(event.get());
+            final LoanTransaction repayment = event.get();
+            enqueueRepayment(repayment);
+            if (repayment != null && repayment.getId() != null && !repayment.isReversed() && !repayment.isReversalTransaction()) {
+                enqueueInterestCancellations(repayment.getLoan(), repayment.getId());
+            }
         }
     }
 
@@ -181,6 +231,7 @@ public class ThirdPartyDisbursementRepaymentEventService {
         @Override
         public void onBusinessEvent(final LoanAdjustTransactionBusinessEvent event) {
             enqueueReversal(event.get().getNewTransactionDetail());
+            enqueueInterestCancellations(event.get().getTransactionToAdjust().getLoan(), null);
         }
     }
 }

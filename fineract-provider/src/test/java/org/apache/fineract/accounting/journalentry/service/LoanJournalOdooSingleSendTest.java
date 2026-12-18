@@ -38,16 +38,20 @@ import org.apache.fineract.accounting.journalentry.data.LoanDTO;
 import org.apache.fineract.accounting.journalentry.data.LoanTransactionDTO;
 import org.apache.fineract.accounting.journalentry.domain.JournalEntry;
 import org.apache.fineract.accounting.journalentry.domain.JournalEntryRepository;
+import org.apache.fineract.infrastructure.Odoo.OdooJournalDispatchClaim;
+import org.apache.fineract.infrastructure.Odoo.OdooService;
 import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
+import org.apache.fineract.infrastructure.hooks.domain.Hook;
+import org.apache.fineract.infrastructure.hooks.domain.HookRepository;
 import org.apache.fineract.infrastructure.hooks.event.HookEvent;
 import org.apache.fineract.infrastructure.hooks.event.HookEventSource;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
 import org.apache.fineract.organisation.office.domain.Office;
-import org.apache.fineract.portfolio.businessevent.service.BusinessEventNotifierService;
 import org.apache.fineract.portfolio.client.domain.Client;
 import org.apache.fineract.portfolio.client.domain.ClientAddressRepositoryWrapper;
 import org.apache.fineract.portfolio.loanaccount.data.LoanTransactionEnumData;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionType;
 import org.apache.fineract.useradministration.domain.AppUser;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -59,6 +63,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -92,7 +97,13 @@ public class LoanJournalOdooSingleSendTest {
     private ApplicationEventPublisher eventPublisher;
 
     @Mock
-    private BusinessEventNotifierService businessEventNotifierService;
+    private HookRepository hookRepository;
+
+    @Mock
+    private OdooJournalDispatchClaim odooJournalDispatchClaim;
+
+    @Mock
+    private ObjectProvider<OdooService> odooService;
 
     @InjectMocks
     private JournalEntryWritePlatformServiceJpaRepositoryImpl service;
@@ -127,7 +138,70 @@ public class LoanJournalOdooSingleSendTest {
         assertEquals("JOURNALENTRY", source.getEntityName());
         assertEquals("CREATE", source.getActionName());
         assertTrue(sent.getValue().getPayload().contains("Transaction ID : L" + TRANSACTION_ID));
-        verifyNoInteractions(this.businessEventNotifierService);
+    }
+
+    @Test
+    public void theWebhookClaimsTheJournalBeforeSendingItToOdoo() {
+        givenARepaymentWithJournalEntries();
+        givenAnActiveJournalHook();
+        when(this.odooJournalDispatchClaim.claim(Long.valueOf(TRANSACTION_ID))).thenReturn(true);
+
+        commitAndRunAfterCommitTasks();
+
+        verify(this.odooJournalDispatchClaim).claim(Long.valueOf(TRANSACTION_ID));
+        verify(this.eventPublisher).publishEvent(any(HookEvent.class));
+    }
+
+    @Test
+    public void theWebhookDoesNotSendAJournalAlreadyOnItsWayToOdoo() {
+        givenARepaymentWithJournalEntries();
+        givenAnActiveJournalHook();
+        when(this.odooJournalDispatchClaim.claim(Long.valueOf(TRANSACTION_ID))).thenReturn(false);
+
+        commitAndRunAfterCommitTasks();
+
+        verifyNoInteractions(this.eventPublisher);
+    }
+
+    @Test
+    public void withoutAnActiveJournalHookNothingIsClaimedSoTheSweepSendsItAtOnce() {
+        givenARepaymentWithJournalEntries();
+        when(this.hookRepository.findAllHooksListeningToEvent("JOURNALENTRY", "CREATE")).thenReturn(Collections.emptyList());
+
+        commitAndRunAfterCommitTasks();
+
+        verifyNoInteractions(this.odooJournalDispatchClaim);
+    }
+
+    @Test
+    void sendsCreditBalanceRefundThroughTheScheduledDispatchPathWithoutPreclaiming() {
+        final var transaction = mock(LoanTransactionDTO.class);
+        when(transaction.getTransactionId()).thenReturn(TRANSACTION_ID);
+        when(transaction.getOfficeId()).thenReturn(120L);
+        when(transaction.getTransactionType()).thenReturn(new LoanTransactionEnumData(
+                LoanTransactionType.CREDIT_BALANCE_REFUND.getValue().longValue(), "creditBalanceRefund", "Credit Balance Refund"));
+        final var loan = new LoanDTO(431328L, 4L, 1L, "KES", true, false, false, List.of(transaction), null);
+        when(this.helper.populateLoanDtoFromMap(any(), anyBoolean(), anyBoolean(), anyBoolean())).thenReturn(loan);
+        when(this.accountingProcessorForLoanFactory.determineProcessor(loan)).thenReturn(this.accountingProcessorForLoan);
+        final var sharedDispatch = mock(OdooService.class);
+        when(this.odooService.getObject()).thenReturn(sharedDispatch);
+        givenAnActiveJournalHook();
+
+        commitAndRunAfterCommitTasks();
+
+        verify(sharedDispatch).postJournalEntryToOddoTask(Long.valueOf(TRANSACTION_ID));
+        verifyNoInteractions(this.odooJournalDispatchClaim, this.eventPublisher);
+    }
+
+    private void givenAnActiveJournalHook() {
+        when(this.hookRepository.findAllHooksListeningToEvent("JOURNALENTRY", "CREATE")).thenReturn(List.of(mock(Hook.class)));
+    }
+
+    private void commitAndRunAfterCommitTasks() {
+        this.service.createJournalEntriesForLoan(cashAccountingBridgeData());
+        final List<TransactionSynchronization> afterCommitTasks = TransactionSynchronizationManager.getSynchronizations();
+        TransactionSynchronizationManager.clearSynchronization();
+        afterCommitTasks.forEach(TransactionSynchronization::afterCommit);
     }
 
     @Test
@@ -137,7 +211,6 @@ public class LoanJournalOdooSingleSendTest {
         this.service.createJournalEntriesForLoan(cashAccountingBridgeData());
 
         verifyNoInteractions(this.eventPublisher);
-        verifyNoInteractions(this.businessEventNotifierService);
     }
 
     private Map<String, Object> cashAccountingBridgeData() {

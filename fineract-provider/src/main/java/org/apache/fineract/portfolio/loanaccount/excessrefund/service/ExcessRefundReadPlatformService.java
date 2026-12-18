@@ -51,6 +51,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 @RequiredArgsConstructor
@@ -108,6 +109,7 @@ public class ExcessRefundReadPlatformService {
         return new NamedParameterJdbcTemplate(this.jdbcTemplate).query(sql.toString(), params, mapper);
     }
 
+    @Transactional(readOnly = true)
     public Map<String, Object> retrieveTemplate(final Long loanId) {
         final AppUser user = this.context.authenticatedUser();
         user.validateHasReadPermission("EXCESS_REFUND");
@@ -115,6 +117,7 @@ public class ExcessRefundReadPlatformService {
         return buildTemplate(loan, user);
     }
 
+    @Transactional(readOnly = true)
     public Map<String, Object> retrieveTemplateByAccountNo(final String accountNo) {
         final AppUser user = this.context.authenticatedUser();
         user.validateHasPermissionTo("READ_EXCESS_REFUND");
@@ -145,6 +148,7 @@ public class ExcessRefundReadPlatformService {
                 .orElse(BigDecimal.ZERO);
         template.put("totalOverpaid", totalOverpaid);
         template.put("redrawBalance", redrawBalance);
+        template.put("fullySettled", loan.isSettledForExcessRefund());
         template.put("paymentModeOptions", List.of("MANUAL", "PAYMENT_HUB"));
         template.put("channelOptions", List.of("BANK_TRANSFER", "MOBILE_MONEY"));
         template.put("paymentTypeOptions", this.paymentTypeReadPlatformService.retrieveAllPaymentTypes());

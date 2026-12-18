@@ -56,6 +56,7 @@ import org.apache.fineract.organisation.office.domain.Office;
 import org.apache.fineract.organisation.office.domain.OfficeRepository;
 import org.apache.fineract.organisation.office.exception.OfficeNotFoundException;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.BulkRescheduleExecutionDto;
+import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.BulkRescheduleFilterDto;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.BulkRescheduleResponseDto;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.data.TemplateDataDto;
 import org.apache.fineract.portfolio.loanaccount.bulkreschedule.domain.BulkRescheduleExecution;
@@ -505,6 +506,10 @@ public class BulkRescheduleApiResource {
         validateCanViewExecution(user, execution);
         final String officeName = officeRepository.findById(execution.getOfficeId()).map(Office::getName).orElse(null);
         final BulkRescheduleExecutionDto response = BulkRescheduleExecutionDto.toExecutionDto(execution, officeName, false);
+        final BulkRescheduleFilterDto filters = gson.fromJson(execution.getFiltersJson(), BulkRescheduleFilterDto.class);
+        if (filters != null) {
+            response.setReviewedDueDateOverrideLoanIds(filters.getReviewedDueDateOverrideLoanIds());
+        }
         applyLiveResultCounts(response, execution);
 
         final ApiRequestJsonSerializationSettings settings = apiRequestParameterHelper
@@ -559,7 +564,7 @@ public class BulkRescheduleApiResource {
         response.setTotalRemaining(remaining);
         response.setRollbackAvailable(BulkRescheduleExecutionService.isRollbackEligible(execution.getStatus(), succeeded, remaining));
         if (Boolean.TRUE.equals(response.getRecoveryAvailable())) {
-            response.setRecoveryAvailable(remaining > 0);
+            response.setRecoveryAvailable(resultRepository.countRecoverableExecutionRows(executionId) > 0);
         }
     }
 

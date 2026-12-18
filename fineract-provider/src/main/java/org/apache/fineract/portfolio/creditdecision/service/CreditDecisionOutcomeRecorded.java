@@ -41,7 +41,8 @@ public final class CreditDecisionOutcomeRecorded {
     private final boolean live;
     /**
      * True when the engine reply was held back from automation (missing/contradictory recommended action, full DD, …).
-     * Held INELIGIBLE stays off IC and is not auto-rejected (CGLT-876 D-07).
+     * Held INELIGIBLE stays off IC and is not auto-rejected; held GO/REVIEW stay at Review Application (no auto Due
+     * Diligence / IC route) (CGLT-876 D-07).
      */
     private final boolean held;
     /** Snapshot from the publishing thread; may be null in unit tests. */
