@@ -88,7 +88,7 @@ class LoanFutureInterestCancellationReconcileTest {
 
         loan.reprocessTransactions();
 
-        final LoanTransaction cancellation = loan.reconcileFutureInterestCancellation(payoff, DISBURSEMENT_DATE);
+        final LoanTransaction cancellation = activeFutureInterestCancellation(loan);
 
         assertNotNull(cancellation);
         assertEquals(LoanTransactionType.FUTURE_INTEREST_CANCELLATION, cancellation.getTypeOf());
@@ -116,7 +116,7 @@ class LoanFutureInterestCancellationReconcileTest {
         final Loan loan = loan(disbursement(1L, "500000.00"), payoff(2L, "500000.00"));
         loan.reprocessTransactions();
 
-        assertNotNull(loan.reconcileFutureInterestCancellation(byId(loan, 2L), DISBURSEMENT_DATE));
+        assertNotNull(activeFutureInterestCancellation(loan));
         assertNull(loan.reconcileFutureInterestCancellation(byId(loan, 2L), DISBURSEMENT_DATE));
     }
 
@@ -126,15 +126,45 @@ class LoanFutureInterestCancellationReconcileTest {
         final LoanTransaction payoff = payoff(2L, "500000.00");
         final Loan loan = loan(disbursement, payoff);
         loan.reprocessTransactions();
-        final LoanTransaction cancellation = loan.reconcileFutureInterestCancellation(payoff, DISBURSEMENT_DATE);
+        final LoanTransaction cancellation = activeFutureInterestCancellation(loan);
+        assertNotNull(cancellation);
 
         payoff.reverse();
         loan.reprocessTransactions();
-        final LoanTransaction afterReversal = loan.reconcileFutureInterestCancellation(payoff, DISBURSEMENT_DATE);
 
-        assertNull(afterReversal);
         assertTrue(cancellation.isReversed());
         assertAmount("0.00", loan.getTotalInterestCancelled().getAmount());
+    }
+
+    @Test
+    void repostingThePayoffRecreatesTheCancellation() {
+        final LoanTransaction disbursement = disbursement(1L, "500000.00");
+        final LoanTransaction payoff = payoff(2L, "500000.00");
+        final Loan loan = loan(disbursement, payoff);
+        loan.reprocessTransactions();
+        final LoanTransaction cancellation = activeFutureInterestCancellation(loan);
+        assertNotNull(cancellation);
+
+        payoff.reverse();
+        loan.reprocessTransactions();
+        assertTrue(cancellation.isReversed());
+        assertAmount("0.00", loan.getTotalInterestCancelled().getAmount());
+
+        final LoanTransaction repostedPayoff = payoff(3L, "500000.00");
+        repostedPayoff.updateLoan(loan);
+        loan.addLoanTransaction(repostedPayoff);
+        loan.reprocessTransactions();
+
+        final LoanTransaction recreated = activeFutureInterestCancellation(loan);
+        assertNotNull(recreated);
+        assertTrue(cancellation.isReversed());
+        assertEquals(LoanTransactionType.FUTURE_INTEREST_CANCELLATION, recreated.getTypeOf());
+        assertAmount("50000.00", recreated.getAmount(KES).getAmount());
+        assertAmount("50000.00", recreated.getInterestPortion(KES).getAmount());
+        assertEquals(3L, recreated.getOriginalTransactionId());
+        assertTrue(recreated.isNonMonetaryTransaction());
+        assertAmount("50000.00", loan.getTotalInterestCancelled().getAmount());
+        assertAmount("0.00", loan.getSummary().getTotalOutstanding());
     }
 
     // --- helpers -----------------------------------------------------------------------------------------------
@@ -164,6 +194,16 @@ class LoanFutureInterestCancellationReconcileTest {
     private List<LoanRepaymentScheduleInstallment> installments() {
         return new ArrayList<>(List.of(new LoanRepaymentScheduleInstallment(null, 1, DISBURSEMENT_DATE, DUE_DATE,
                 new BigDecimal("500000.00"), new BigDecimal("50000.00"), BigDecimal.ZERO, BigDecimal.ZERO, false, null)));
+    }
+
+    private LoanTransaction activeFutureInterestCancellation(final Loan loan) {
+        LoanTransaction active = null;
+        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
+            if (transaction.isFutureInterestCancellation()) {
+                active = transaction;
+            }
+        }
+        return active;
     }
 
     @SuppressWarnings("unchecked")

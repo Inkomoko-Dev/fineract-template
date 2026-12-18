@@ -37,6 +37,7 @@ import lombok.RequiredArgsConstructor;
 import org.apache.fineract.accounting.journalentry.service.JournalEntryWritePlatformService;
 import org.apache.fineract.infrastructure.codes.domain.CodeValue;
 import org.apache.fineract.infrastructure.codes.domain.CodeValueRepositoryWrapper;
+import org.apache.fineract.infrastructure.configuration.domain.ConfigurationDomainService;
 import org.apache.fineract.infrastructure.core.api.JsonCommand;
 import org.apache.fineract.infrastructure.core.data.ApiParameterError;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
@@ -142,6 +143,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
     private final LoanWritePlatformService loanWritePlatformService;
     private final FromJsonHelper fromApiJsonHelper;
     private final AprCalculator aprCalculator;
+    private final ConfigurationDomainService configurationDomainService;
 
 
     /**
@@ -611,7 +613,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             } else {
                 loan.updateLoanSchedule(loanScheduleDTO.getLoanScheduleModel());
             }
-            loan.recalculateAllCharges();
+            loan.recalculateAllCharges(penaltyWaitDays());
             ChangedTransactionDetail changedTransactionDetail = loan.processTransactions();
 
             this.loanRepaymentScheduleHistoryRepository.saveAll(loanRepaymentScheduleHistoryList);
@@ -825,7 +827,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
         if (originalInterestRatePerPeriod != null) {
             loan.repaymentScheduleDetail().updateNominalInterestRate(originalInterestRatePerPeriod, this.aprCalculator);
         }
-        loan.recalculateAllCharges();
+        loan.recalculateAllCharges(penaltyWaitDays());
         final ChangedTransactionDetail changedTransactionDetail = loan.processTransactions();
         loanRescheduleRequest.undo();
         loan.updateRescheduledOnDate(null);
@@ -966,6 +968,11 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
             loanApplicationTerms.updateAnnualNominalInterestRate(annualRate);
             break;
         }
+    }
+
+    private int penaltyWaitDays() {
+        final Long penaltyWaitPeriod = this.configurationDomainService.retrievePenaltyWaitPeriod();
+        return penaltyWaitPeriod == null ? 0 : penaltyWaitPeriod.intValue();
     }
 
 }
