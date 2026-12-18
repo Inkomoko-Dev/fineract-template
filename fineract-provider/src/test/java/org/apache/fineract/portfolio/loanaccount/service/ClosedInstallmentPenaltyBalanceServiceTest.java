@@ -19,41 +19,50 @@
 package org.apache.fineract.portfolio.loanaccount.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.gson.JsonParser;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
+import java.sql.Connection;
 import java.sql.Date;
+import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import javax.sql.DataSource;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DelegatingDataSource;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 class ClosedInstallmentPenaltyBalanceServiceTest {
 
     private static final LocalDate BUSINESS_DATE = LocalDate.of(2026, 11, 26);
 
+    private DriverManagerDataSource dataSource;
     private JdbcTemplate jdbc;
     private ClosedInstallmentPenaltyBalanceService service;
     private final List<Long> refreshedLoans = new ArrayList<>();
 
     @BeforeEach
     void setUp() {
-        final DriverManagerDataSource dataSource = new DriverManagerDataSource();
-        dataSource.setDriverClassName("org.h2.Driver");
-        dataSource.setUrl("jdbc:h2:mem:penalty" + System.nanoTime() + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE");
-        this.jdbc = new JdbcTemplate(dataSource);
+        this.dataSource = new DriverManagerDataSource();
+        this.dataSource.setDriverClassName("org.h2.Driver");
+        this.dataSource.setUrl("jdbc:h2:mem:penalty" + System.nanoTime() + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE");
+        this.jdbc = new JdbcTemplate(this.dataSource);
         this.refreshedLoans.clear();
-        this.service = new ClosedInstallmentPenaltyBalanceService(this.jdbc, new DataSourceTransactionManager(dataSource),
+        this.service = new ClosedInstallmentPenaltyBalanceService(this.jdbc, new DataSourceTransactionManager(this.dataSource),
                 this.refreshedLoans::add);
         createSchema();
     }
@@ -348,6 +357,125 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
         assertMoney(BigDecimal.ZERO, money("select total_outstanding_derived from m_loan where id = ?", 10L));
     }
 
+    @Test
+    void residualPenaltyOnCompletedInstallmentIsCorrectedWithoutRewritingRepaymentsOrJournals() {
+        insertLoan(21L, "0", "0", "1000", "1000");
+        insertSchedule(211L, 21L, 1, LocalDate.of(2025, 11, 1), 1, LocalDate.of(2026, 7, 10), "5000", "5000", "100", "100", "1000", "0");
+        insertCharge(212L, 21L, LocalDate.of(2025, 12, 2), "1000", "0", 211L);
+        insertTransaction(213L, 21L, 0, 2, "400", "0", "0", "400");
+        insertMapping(214L, 213L, 211L, "400");
+        insertJournal(215L, 213L, "L213", 0, "400", 2, "repayment debit");
+        insertJournal(216L, 213L, "L213", 0, "400", 1, "repayment credit");
+        final Map<String, Object> repayment = transaction(213L);
+        final Map<String, Object> mapped = mapping(214L);
+        final List<Map<String, Object>> postedJournals = journals(213L);
+
+        final List<String> sql = new ArrayList<>();
+        final DataSource recorded = new SqlRecordingDataSource(this.dataSource, sql);
+        final ClosedInstallmentPenaltyBalanceService repair = new ClosedInstallmentPenaltyBalanceService(new JdbcTemplate(recorded),
+                new DataSourceTransactionManager(recorded), this.refreshedLoans::add);
+
+        final CommandProcessingResult result = repair.applyStoredPenalty(List.of(21L), BUSINESS_DATE);
+
+        assertEquals("applied", status(result, 21L));
+        assertEquals(1, ((Number) row(result, 21L).get("installmentsReopened")).intValue());
+        assertMoney(new BigDecimal("400"), (BigDecimal) row(result, 21L).get("penaltyApplied"));
+        assertMoney(new BigDecimal("400"), chargePaid(212L));
+        assertMoney(new BigDecimal("600"), chargeOutstanding(212L));
+        assertEquals(0, flag("select is_paid_derived from m_loan_charge where id = ?", 212L));
+        assertMoney(new BigDecimal("400"), penaltyPaid(211L));
+        assertMoney(new BigDecimal("1000"), penaltyAmount(211L));
+        assertEquals(0, flag("select completed_derived from m_loan_repayment_schedule where id = ?", 211L));
+        assertNull(scheduleDate(211L));
+        assertMoney(new BigDecimal("5000"),
+                money("select principal_completed_derived from m_loan_repayment_schedule where id = ?", 211L));
+        assertMoney(new BigDecimal("100"),
+                money("select interest_completed_derived from m_loan_repayment_schedule where id = ?", 211L));
+        assertMoney(new BigDecimal("600"), money("select penalty_charges_outstanding_derived from m_loan where id = ?", 21L));
+        assertMoney(new BigDecimal("600"), money("select total_outstanding_derived from m_loan where id = ?", 21L));
+        assertEquals(List.of(21L), this.refreshedLoans);
+        assertEquals(repayment, transaction(213L));
+        assertEquals(mapped, mapping(214L));
+        assertEquals(postedJournals, journals(213L));
+        assertEquals(1, count("select count(*) from m_loan_transaction where loan_id = ?", 21L));
+        assertEquals(1, count("select count(*) from m_loan_transaction_repayment_schedule_mapping"));
+        assertEquals(2, count("select count(*) from acc_gl_journal_entry"));
+        assertSqlDoesNotRewriteRepaymentsJournalsOrReprocess(sql);
+
+        sql.clear();
+        final CommandProcessingResult second = repair.applyStoredPenalty(List.of(21L), BUSINESS_DATE);
+        assertEquals("unchanged", status(second, 21L));
+        assertMoney(new BigDecimal("400"), chargePaid(212L));
+        assertMoney(new BigDecimal("600"), chargeOutstanding(212L));
+        assertEquals(repayment, transaction(213L));
+        assertEquals(mapped, mapping(214L));
+        assertEquals(postedJournals, journals(213L));
+        assertSqlDoesNotRewriteRepaymentsJournalsOrReprocess(sql);
+    }
+
+    @Test
+    void waivedResidualOnCompletedInstallmentIsCorrectedWithoutRewritingRepaymentsOrJournals() {
+        insertLoan(22L, "0", "0", "1000", "1000");
+        insertSchedule(221L, 22L, 1, LocalDate.of(2025, 11, 1), 1, LocalDate.of(2026, 7, 10), "3500", "3500", "0", "0", "1000", "0");
+        insertWaivedResidualCharge(222L, 22L, LocalDate.of(2025, 12, 2), "1000", "0", 221L);
+        insertTransaction(223L, 22L, 0, 2, "400", "0", "0", "400");
+        insertMapping(224L, 223L, 221L, "400");
+        insertJournal(225L, 223L, "L223", 0, "400", 2, "repayment debit");
+        insertJournal(226L, 223L, "L223", 0, "400", 1, "repayment credit");
+        final Map<String, Object> repayment = transaction(223L);
+        final Map<String, Object> mapped = mapping(224L);
+        final List<Map<String, Object>> postedJournals = journals(223L);
+
+        final List<String> sql = new ArrayList<>();
+        final CommandProcessingResult result = recordingRepair(sql).applyStoredPenalty(List.of(22L), BUSINESS_DATE);
+
+        assertEquals("applied", status(result, 22L));
+        assertEquals(1, ((Number) row(result, 22L).get("installmentsReopened")).intValue());
+        assertMoney(new BigDecimal("400"), chargePaid(222L));
+        assertMoney(new BigDecimal("600"), chargeOutstanding(222L));
+        assertEquals(1, flag("select waived from m_loan_charge where id = ?", 222L));
+        assertMoney(BigDecimal.ZERO, money("select amount_waived_derived from m_loan_charge where id = ?", 222L));
+        assertMoney(new BigDecimal("400"), penaltyPaid(221L));
+        assertEquals(0, flag("select completed_derived from m_loan_repayment_schedule where id = ?", 221L));
+        assertNull(scheduleDate(221L));
+        assertMoney(new BigDecimal("3500"),
+                money("select principal_completed_derived from m_loan_repayment_schedule where id = ?", 221L));
+        assertMoney(new BigDecimal("600"), money("select penalty_charges_outstanding_derived from m_loan where id = ?", 22L));
+        assertEquals(repayment, transaction(223L));
+        assertEquals(mapped, mapping(224L));
+        assertEquals(postedJournals, journals(223L));
+        assertEquals(1, count("select count(*) from m_loan_transaction where loan_id = ?", 22L));
+        assertSqlDoesNotRewriteRepaymentsJournalsOrReprocess(sql);
+
+        sql.clear();
+        assertEquals("unchanged", status(recordingRepair(sql).applyStoredPenalty(List.of(22L), BUSINESS_DATE), 22L));
+        assertEquals(repayment, transaction(223L));
+        assertEquals(postedJournals, journals(223L));
+        assertSqlDoesNotRewriteRepaymentsJournalsOrReprocess(sql);
+    }
+
+    @Test
+    void waivedResidualWithNoMappedRepaymentIsLeftUnchanged() {
+        insertLoan(23L, "0", "0", "1000", "1000");
+        insertSchedule(231L, 23L, 1, LocalDate.of(2025, 11, 1), 1, LocalDate.of(2026, 7, 10), "0", "0", "0", "0", "1000", "0");
+        insertWaivedResidualCharge(232L, 23L, LocalDate.of(2025, 12, 2), "1000", "0", 231L);
+
+        final List<String> sql = new ArrayList<>();
+        final CommandProcessingResult result = recordingRepair(sql).applyStoredPenalty(List.of(23L), BUSINESS_DATE);
+
+        assertEquals("unchanged", status(result, 23L));
+        assertMoney(BigDecimal.ZERO, chargePaid(232L));
+        assertMoney(new BigDecimal("1000"), chargeOutstanding(232L));
+        assertEquals(1, flag("select waived from m_loan_charge where id = ?", 232L));
+        assertEquals(1, flag("select completed_derived from m_loan_repayment_schedule where id = ?", 231L));
+        assertEquals(LocalDate.of(2026, 7, 10), scheduleDate(231L));
+        assertMoney(new BigDecimal("1000"), money("select total_outstanding_derived from m_loan where id = ?", 23L));
+        assertEquals(0, count("select count(*) from m_loan_transaction where loan_id = ?", 23L));
+        assertEquals(0, count("select count(*) from acc_gl_journal_entry"));
+        assertEquals(List.of(), this.refreshedLoans);
+        assertSqlDoesNotRewriteRepaymentsJournalsOrReprocess(sql);
+    }
+
     private void createSchema() {
         this.jdbc.execute("create table m_loan (id bigint primary key, loan_status_id int, grace_on_arrears_ageing int,"
                 + " principal_outstanding_derived decimal(19,6) default 0, interest_outstanding_derived decimal(19,6) default 0,"
@@ -385,6 +513,8 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
         this.jdbc.execute("create table m_loan_arrears_aging (loan_id bigint primary key, principal_overdue_derived decimal(19,6),"
                 + " interest_overdue_derived decimal(19,6), fee_charges_overdue_derived decimal(19,6),"
                 + " penalty_charges_overdue_derived decimal(19,6), total_overdue_derived decimal(19,6), overdue_since_date_derived date)");
+        this.jdbc.execute("create table acc_gl_journal_entry (id bigint primary key, loan_transaction_id bigint,"
+                + " transaction_id varchar(50), reversed tinyint, amount decimal(19,6), type_enum int, description varchar(500))");
     }
 
     private void insertLoan(final long id, final String principalOutstanding, final String interestOutstanding,
@@ -437,6 +567,50 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
                 + " penalty_charges_portion_derived) values (?,?,?,?)", id, transactionId, scheduleId, new BigDecimal(penalty));
     }
 
+    private void insertWaivedResidualCharge(final long id, final long loanId, final LocalDate due, final String amount,
+            final String waivedAmount, final Long scheduleId) {
+        final BigDecimal amountValue = new BigDecimal(amount);
+        final BigDecimal waivedValue = new BigDecimal(waivedAmount);
+        this.jdbc.update(
+                "insert into m_loan_charge (id, loan_id, is_penalty, is_active, waived, due_for_collection_as_of_date, amount,"
+                        + " amount_paid_derived, amount_waived_derived, amount_outstanding_derived, is_paid_derived)"
+                        + " values (?,?,1,1,1,?,?,0,?,?,0)",
+                id, loanId, Date.valueOf(due), amountValue, waivedValue, amountValue.subtract(waivedValue));
+        if (scheduleId != null) {
+            this.jdbc.update("insert into m_loan_overdue_installment_charge (id, loan_charge_id, loan_schedule_id) values (?,?,?)", id, id,
+                    scheduleId);
+        }
+    }
+
+    private void insertJournal(final long id, final long transactionId, final String transactionRef, final int reversed,
+            final String amount, final int type, final String description) {
+        this.jdbc.update(
+                "insert into acc_gl_journal_entry (id, loan_transaction_id, transaction_id, reversed, amount, type_enum, description)"
+                        + " values (?,?,?,?,?,?,?)",
+                id, transactionId, transactionRef, reversed, new BigDecimal(amount), type, description);
+    }
+
+    private ClosedInstallmentPenaltyBalanceService recordingRepair(final List<String> sql) {
+        final DataSource recorded = new SqlRecordingDataSource(this.dataSource, sql);
+        return new ClosedInstallmentPenaltyBalanceService(new JdbcTemplate(recorded), new DataSourceTransactionManager(recorded),
+                this.refreshedLoans::add);
+    }
+
+    private static void assertSqlDoesNotRewriteRepaymentsJournalsOrReprocess(final List<String> sql) {
+        assertFalse(sql.isEmpty(), "expected the repair to issue SQL");
+        for (final String statement : sql) {
+            final String normalized = statement.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
+            assertFalse(normalized.contains("reprocesstransactions") || normalized.contains("reprocess_transactions"), statement);
+            assertFalse(isWrite(normalized, "m_loan_transaction") || isWrite(normalized, "m_loan_transaction_repayment_schedule_mapping")
+                    || isWrite(normalized, "acc_gl_journal_entry"), statement);
+        }
+    }
+
+    private static boolean isWrite(final String normalized, final String table) {
+        return normalized.startsWith("update " + table) || normalized.startsWith("insert into " + table)
+                || normalized.startsWith("delete from " + table);
+    }
+
     @SuppressWarnings("unchecked")
     private Map<String, Object> row(final CommandProcessingResult result, final long loanId) {
         final List<Map<String, Object>> results = (List<Map<String, Object>>) result.getChanges().get("results");
@@ -451,6 +625,18 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
         return this.jdbc
                 .queryForMap("select id, is_reversed, transaction_type_enum, amount, principal_portion_derived, interest_portion_derived,"
                         + " penalty_charges_portion_derived from m_loan_transaction where id = ?", id);
+    }
+
+    private Map<String, Object> mapping(final long id) {
+        return this.jdbc.queryForMap("select id, loan_transaction_id, loan_repayment_schedule_id, penalty_charges_portion_derived"
+                + " from m_loan_transaction_repayment_schedule_mapping where id = ?", id);
+    }
+
+    private List<Map<String, Object>> journals(final long transactionId) {
+        return this.jdbc.queryForList(
+                "select id, loan_transaction_id, transaction_id, reversed, amount, type_enum, description"
+                        + " from acc_gl_journal_entry where loan_transaction_id = ? order by id",
+                transactionId);
     }
 
     private BigDecimal chargePaid(final long id) {
@@ -490,5 +676,43 @@ class ClosedInstallmentPenaltyBalanceServiceTest {
     private static void assertMoney(final BigDecimal expected, final BigDecimal actual) {
         assertNotNull(actual);
         assertEquals(0, expected.compareTo(actual), "expected " + expected.toPlainString() + " but was " + actual.toPlainString());
+    }
+
+    private static final class SqlRecordingDataSource extends DelegatingDataSource {
+
+        private final List<String> sql;
+
+        private SqlRecordingDataSource(final DataSource target, final List<String> sql) {
+            super(target);
+            this.sql = sql;
+        }
+
+        @Override
+        public Connection getConnection() throws SQLException {
+            return recording(super.getConnection());
+        }
+
+        @Override
+        public Connection getConnection(final String username, final String password) throws SQLException {
+            return recording(super.getConnection(username, password));
+        }
+
+        private Connection recording(final Connection raw) {
+            return (Connection) Proxy.newProxyInstance(SqlRecordingDataSource.class.getClassLoader(), new Class<?>[] { Connection.class },
+                    (proxy, method, args) -> {
+                        if (args != null && args.length > 0 && args[0] instanceof String
+                                && ("prepareStatement".equals(method.getName()) || "prepareCall".equals(method.getName()))) {
+                            this.sql.add((String) args[0]);
+                        }
+                        try {
+                            return args == null ? method.invoke(raw) : method.invoke(raw, args);
+                        } catch (final InvocationTargetException ex) {
+                            if (ex.getCause() != null) {
+                                throw ex.getCause();
+                            }
+                            throw ex;
+                        }
+                    });
+        }
     }
 }

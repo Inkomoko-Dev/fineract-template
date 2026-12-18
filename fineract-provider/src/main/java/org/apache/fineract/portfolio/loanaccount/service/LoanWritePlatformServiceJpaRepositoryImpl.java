@@ -1135,6 +1135,31 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         }
     }
 
+    /**
+     * A repayment on a loan that is already closed with obligations met, or already overpaid, is the excess that
+     * stays as a client overpayment. A waiver on those statuses is still refused. Recovery on a written-off loan
+     * stays on its own flag.
+     */
+    static boolean allowsRepaymentWhenLoanIsNotActive(final LoanTransactionType repaymentTransactionType, final Integer loanStatus,
+            final boolean isRecoveryRepayment) {
+        if (isRecoveryRepayment) {
+            return true;
+        }
+        if (loanStatus == null) {
+            return false;
+        }
+        if (loanStatus.equals(LoanStatus.ACTIVE.getValue())) {
+            return true;
+        }
+        return closedLoanCanTakeExcess(repaymentTransactionType, loanStatus);
+    }
+
+    static boolean closedLoanCanTakeExcess(final LoanTransactionType repaymentTransactionType, final Integer loanStatus) {
+        return repaymentTransactionType != null && repaymentTransactionType.isRepayment() && loanStatus != null
+                && (loanStatus.equals(LoanStatus.CLOSED_OBLIGATIONS_MET.getValue())
+                        || loanStatus.equals(LoanStatus.OVERPAID.getValue()));
+    }
+
     @Transactional
     @Override
     public CommandProcessingResult makeLoanRepayment(final LoanTransactionType repaymentTransactionType, final Long loanId,
@@ -1144,7 +1169,8 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         try {
             final AppUser currentUser = getAppUserIfPresent();
             final Loan loan = this.loanAssembler.assembleFrom(loanId);
-            if (loan.getLoanStatus() != 300 && isRecoveryRepayment != true) {
+            final boolean excessOnAlreadyClosedLoan = closedLoanCanTakeExcess(repaymentTransactionType, loan.getLoanStatus());
+            if (!allowsRepaymentWhenLoanIsNotActive(repaymentTransactionType, loan.getLoanStatus(), isRecoveryRepayment)) {
                 throw new GeneralPlatformDomainRuleException("error.msg.loan.not.in.active.status.repayment.or.waiver.is.not.allowed",
                         "Loan is not in active status so repayment or waiver is not allowed");
             }
@@ -1163,7 +1189,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
             final LocalDate transactionDate = command.localDateValueOfParameterNamed("transactionDate");
             final BigDecimal transactionAmount = command.bigDecimalValueOfParameterNamed("transactionAmount");
-            if (repaymentTransactionType.isRepayment() && loan.loanProduct().isMultiDisburseLoan()) {
+            if (repaymentTransactionType.isRepayment() && !excessOnAlreadyClosedLoan && loan.loanProduct().isMultiDisburseLoan()) {
                 final ScheduleGeneratorDTO repaymentScheduleGeneratorDTO = loanUtilService.buildScheduleGeneratorDTO(loan, null);
                 final BigDecimal maximumRepaymentAmount = loan.fetchPrepaymentDetail(repaymentScheduleGeneratorDTO, transactionDate)
                         .getTotalOutstanding(loan.getCurrency()).getAmount();
@@ -1263,7 +1289,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             // CGLT-592: only sweep a genuine overpayment into the redraw account once the loan is fully
             // settled. Sweeping a transient/false surplus while a balance is still outstanding creates a
             // spurious deposit redraw that then flips an active loan to OVERPAID (closed with arrears).
-            if (loan.isGenuineOverpaymentReadyForRedraw()) {
+            if (!excessOnAlreadyClosedLoan && loan.isGenuineOverpaymentReadyForRedraw()) {
                 loanRepositoryWrapper.updateRedrawAmount(loan, currentUser, loanId, loan.getTotalOverpaid(), true, transactionDate,
                         paymentDetail);
             }
@@ -2538,6 +2564,8 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 loan.addLoanTransaction(mapEntry.getValue());
             }
         }
+        // Replacements are back on the loan, so the memo can link to the live receipt before the loan is saved.
+        loan.resyncFutureInterestCancellation();
         if (residualPenaltyWaiver) {
             changes.put("residualPenaltyWaiver", true);
             changes.put("previousAmountWaived", previousAmountWaived.getAmount());
@@ -3503,14 +3531,9 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         final ScheduledDateGenerator scheduledDateGenerator = new DefaultScheduledDateGenerator();
         Map<Integer, LocalDate> scheduleDates = new HashMap<>();
         final Long penaltyWaitPeriodValue = this.configurationDomainService.retrievePenaltyWaitPeriod();
-        final Long penaltyPostingWaitPeriodValue = this.configurationDomainService.retrieveGraceOnPenaltyPostingPeriod();
         final LocalDate dueDate = command.localDateValueOfParameterNamed("dueDate");
-
-        Long diff = penaltyWaitPeriodValue + 1 - penaltyPostingWaitPeriodValue;
-        if (diff < 1) {
-            diff = 1L;
-        }
-        LocalDate startDate = dueDate.plusDays(penaltyWaitPeriodValue.intValue() + 1);
+        // The due date plus the configured grace are free. The charge is dated the following day.
+        LocalDate startDate = LoanLateFeeRectifyService.firstPenaltyDateAfterGrace(dueDate, penaltyWaitPeriodValue);
         Loan loanData = this.loanAssembler.assembleFrom(loanId);
         LocalDate endDate = DateUtils.getBusinessLocalDate();
         if (dueDate.isBefore(loanData.getExpectedMaturityDate())) {
@@ -3521,10 +3544,10 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         }
         Integer frequencyNunber = 1;
         if (feeFrequency == null) {
-            scheduleDates.put(frequencyNunber++, startDate.minusDays(diff));
+            scheduleDates.put(frequencyNunber++, startDate);
         } else {
             while (!startDate.isAfter(endDate) && !startDate.isEqual(endDate)) {
-                scheduleDates.put(frequencyNunber++, startDate.minusDays(diff));
+                scheduleDates.put(frequencyNunber++, startDate);
                 LocalDate scheduleDate = scheduledDateGenerator.getRepaymentPeriodDate(PeriodFrequencyType.fromInt(feeFrequency),
                         chargeDefinition.feeInterval(), startDate);
 

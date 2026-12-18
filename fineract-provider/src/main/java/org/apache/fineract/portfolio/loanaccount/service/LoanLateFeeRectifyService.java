@@ -211,20 +211,13 @@ public class LoanLateFeeRectifyService {
                     : ((Number) chargeDef.get("max_occurrence")).intValue();
 
             final long gracePeriod = this.configurationDomainService.retrievePenaltyWaitPeriod();
-            final long penaltyPostingWaitPeriod = this.configurationDomainService.retrieveGraceOnPenaltyPostingPeriod();
             final LocalDate expectedMaturity = toLocalDate(loan.get("expected_maturedon_date"));
             final LocalDate earliestDue = this.jdbcTemplate.query(
                     "select min(rs.duedate) as earliest_due from m_loan_repayment_schedule rs"
                             + " where rs.loan_id = ? and rs.recalculated_interest_component = 0"
                             + " and coalesce(rs.principal_amount, 0) > 0",
                     rs -> rs.next() ? JdbcSupport.getLocalDate(rs, "earliest_due") : null, loanId);
-            // Same first posting anchor as applyChargeToOverdueLoanInstallment when waits are zero: installment due date.
-            long diff = gracePeriod + 1 - penaltyPostingWaitPeriod;
-            if (diff < 1) {
-                diff = 1L;
-            }
-            final LocalDate firstPenaltyDate = earliestDue == null ? null
-                    : earliestDue.plusDays((int) gracePeriod + 1).minusDays(diff);
+            final LocalDate firstPenaltyDate = firstPenaltyDateAfterGrace(earliestDue, gracePeriod);
 
             // Remove every flat late-fee row (daily and the flat “monthly” posts from the daily late-fee job).
             // Keep percentage-of-amount rows — those are the original monthly overdue penalties.
@@ -244,7 +237,7 @@ public class LoanLateFeeRectifyService {
 
             final String chargeName = chargeDef.get("name") == null ? null : String.valueOf(chargeDef.get("name"));
             return new RectifyContext(loanId, effectiveDate, loan, chargeDefinitionId, chargeName, monthlyRate, monthInterval,
-                    feeFrequency, feeInterval, maxOccurrence, gracePeriod, penaltyPostingWaitPeriod, expectedMaturity,
+                    feeFrequency, feeInterval, maxOccurrence, gracePeriod, expectedMaturity,
                     firstPenaltyDate, dailyChargeIds);
         });
     }
@@ -649,10 +642,6 @@ public class LoanLateFeeRectifyService {
                     ctx.loanId);
 
             final ScheduledDateGenerator scheduledDateGenerator = new DefaultScheduledDateGenerator();
-            long diff = ctx.gracePeriod + 1 - ctx.penaltyPostingWaitPeriod;
-            if (diff < 1) {
-                diff = 1L;
-            }
 
             for (final Map<String, Object> installment : installments) {
                 if (cumulative.compareTo(cap) >= 0) {
@@ -680,7 +669,7 @@ public class LoanLateFeeRectifyService {
                 final BigDecimal principalAmount = nullToZero(toBigDecimal(installment.get("principal_amount")));
                 final BigDecimal principalBase = resolveGapFillPrincipalBase(ctx, scheduleId, principalAmount,
                         outstandingPrincipal);
-                final Map<Integer, LocalDate> scheduleDates = buildClassicOverdueScheduleDates(ctx, dueDate, diff,
+                final Map<Integer, LocalDate> scheduleDates = buildClassicOverdueScheduleDates(ctx, dueDate,
                         scheduledDateGenerator);
                 final Set<Integer> existingFrequencies = new HashSet<>(retrieveExistingOverdueFrequencies(ctx.loanId,
                         ctx.chargeDefinitionId, periodNumber));
@@ -761,10 +750,21 @@ public class LoanLateFeeRectifyService {
      * {@code applyChargeToOverdueLoanInstallment}: before maturity only the first fee interval posts; on/after maturity
      * recurrence continues through the business date while the installment is open.
      */
+    /**
+     * The due date and the following {@code gracePeriod} days are free. The penalty is dated the next day.
+     * A due date of the 15th with a grace of 5 is free from the 16th through the 20th and is charged on the 21st.
+     */
+    static LocalDate firstPenaltyDateAfterGrace(final LocalDate dueDate, final long gracePeriod) {
+        if (dueDate == null) {
+            return null;
+        }
+        return dueDate.plusDays(gracePeriod + 1);
+    }
+
     private Map<Integer, LocalDate> buildClassicOverdueScheduleDates(final RectifyContext ctx, final LocalDate dueDate,
-            final long diff, final ScheduledDateGenerator scheduledDateGenerator) {
+            final ScheduledDateGenerator scheduledDateGenerator) {
         final Map<Integer, LocalDate> scheduleDates = new TreeMap<>();
-        LocalDate startDate = dueDate.plusDays((int) ctx.gracePeriod + 1);
+        LocalDate startDate = firstPenaltyDateAfterGrace(dueDate, ctx.gracePeriod);
         LocalDate endDate = ctx.effectiveDate;
         // Backup: if due before maturity and feeInterval is set, endDate = start + one fee interval (one post only).
         if (ctx.expectedMaturity != null && dueDate.isBefore(ctx.expectedMaturity) && ctx.feeInterval != null
@@ -774,12 +774,12 @@ public class LoanLateFeeRectifyService {
         }
         int frequencyNumber = 1;
         if (ctx.feeFrequency == null) {
-            scheduleDates.put(frequencyNumber, startDate.minusDays(diff));
+            scheduleDates.put(frequencyNumber, startDate);
             return scheduleDates;
         }
         final int interval = ctx.feeInterval == null ? 1 : Math.max(ctx.feeInterval, 1);
         while (!startDate.isAfter(endDate) && !startDate.isEqual(endDate)) {
-            scheduleDates.put(frequencyNumber++, startDate.minusDays(diff));
+            scheduleDates.put(frequencyNumber++, startDate);
             startDate = scheduledDateGenerator.getRepaymentPeriodDate(PeriodFrequencyType.fromInt(ctx.feeFrequency), interval,
                     startDate);
         }
@@ -1040,7 +1040,6 @@ public class LoanLateFeeRectifyService {
         private final Integer feeInterval;
         private final Integer maxOccurrence;
         private final long gracePeriod;
-        private final long penaltyPostingWaitPeriod;
         private final LocalDate expectedMaturity;
         private final LocalDate firstPenaltyDate;
         private final List<Long> dailyChargeIds;
@@ -1048,8 +1047,7 @@ public class LoanLateFeeRectifyService {
         private RectifyContext(final Long loanId, final LocalDate effectiveDate, final Map<String, Object> loanRow,
                 final Long chargeDefinitionId, final String chargeName, final BigDecimal monthlyRate, final int monthInterval,
                 final Integer feeFrequency, final Integer feeInterval, final Integer maxOccurrence, final long gracePeriod,
-                final long penaltyPostingWaitPeriod, final LocalDate expectedMaturity, final LocalDate firstPenaltyDate,
-                final List<Long> dailyChargeIds) {
+                final LocalDate expectedMaturity, final LocalDate firstPenaltyDate, final List<Long> dailyChargeIds) {
             this.loanId = loanId;
             this.effectiveDate = effectiveDate;
             this.loanRow = loanRow;
@@ -1061,7 +1059,6 @@ public class LoanLateFeeRectifyService {
             this.feeInterval = feeInterval;
             this.maxOccurrence = maxOccurrence;
             this.gracePeriod = gracePeriod;
-            this.penaltyPostingWaitPeriod = penaltyPostingWaitPeriod;
             this.expectedMaturity = expectedMaturity;
             this.firstPenaltyDate = firstPenaltyDate;
             this.dailyChargeIds = dailyChargeIds;

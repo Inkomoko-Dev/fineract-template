@@ -134,15 +134,15 @@ public class HistoricalPenaltyWaiverPreviewService {
                 .totalOutstandingAfter(loan.getSummary().getTotalOutstanding())
                 .transactionProcessingStrategyName(strategyNameOf(loan))
                 .reprocessedTransactionCount(result.getChangedTransactionDetail().getNewTransactionMappings().size())
-                .transactions(describeImpact(before, result, currency)).requiresApproval(requirement.isRequired())
+                .transactions(describeImpact(loan, before, result, currency)).requiresApproval(requirement.isRequired())
                 .approvalTrigger(requirement.getTrigger()).approvalAgeThresholdDays(this.approvalPolicy.ageThresholdDays())
                 .approvalAmountThreshold(this.approvalPolicy.amountThreshold()).nextApproverRequired(requirement.isRequired())
                 .approverOptions(approverOptions(loanId, requirement)).correctionAllowed(correctionAllowed(latestClosure, effectiveDate))
                 .latestClosureDate(latestClosure == null ? null : latestClosure.getClosingDate()).build();
     }
 
-    private List<HistoricalPenaltyWaiverTransactionImpactData> describeImpact(final Map<Long, LoanTransaction> before,
-            final HistoricalPenaltyWaiverResult result, final MonetaryCurrency currency) {
+    private List<HistoricalPenaltyWaiverTransactionImpactData> describeImpact(final Loan loan,
+            final Map<Long, LoanTransaction> before, final HistoricalPenaltyWaiverResult result, final MonetaryCurrency currency) {
 
         final ChangedTransactionDetail changed = result.getChangedTransactionDetail();
         final List<HistoricalPenaltyWaiverTransactionImpactData> impact = new ArrayList<>();
@@ -150,12 +150,25 @@ public class HistoricalPenaltyWaiverPreviewService {
         for (final Map.Entry<Long, LoanTransaction> entry : before.entrySet()) {
             final LoanTransaction original = entry.getValue();
             final LoanTransaction replacement = changed.getNewTransactionMappings().get(entry.getKey());
+            final LoanTransaction current = transactionById(loan, entry.getKey());
 
-            if (replacement == null) {
-                impact.add(row(entry.getKey(), original, HistoricalPenaltyWaiverTransactionImpactData.UNCHANGED, original, currency));
-            } else {
+            if (replacement != null) {
                 impact.add(row(entry.getKey(), original, HistoricalPenaltyWaiverTransactionImpactData.REVERSED_AND_REPLACED, replacement,
                         currency));
+            } else if (current != null && current.isReversed()) {
+                impact.add(row(entry.getKey(), original, HistoricalPenaltyWaiverTransactionImpactData.REVERSED, current, currency));
+            } else {
+                impact.add(row(entry.getKey(), original, HistoricalPenaltyWaiverTransactionImpactData.UNCHANGED, original, currency));
+            }
+        }
+
+        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
+            if (transaction.isFutureInterestCancellation() && transaction.getId() == null) {
+                impact.add(new HistoricalPenaltyWaiverTransactionImpactData(null, transaction.getTransactionDate(),
+                        transaction.getTypeOf().name(), HistoricalPenaltyWaiverTransactionImpactData.NEW, null, null, null, null, null,
+                        transaction.getAmount(currency).getAmount(), transaction.getPrincipalPortion(currency).getAmount(),
+                        transaction.getInterestPortion(currency).getAmount(), transaction.getFeeChargesPortion(currency).getAmount(),
+                        transaction.getPenaltyChargesPortion(currency).getAmount()));
             }
         }
 
@@ -166,6 +179,15 @@ public class HistoricalPenaltyWaiverPreviewService {
                 waive.getPenaltyChargesPortion(currency).getAmount()));
 
         return impact;
+    }
+
+    private LoanTransaction transactionById(final Loan loan, final Long id) {
+        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
+            if (id.equals(transaction.getId())) {
+                return transaction;
+            }
+        }
+        return null;
     }
 
     private HistoricalPenaltyWaiverTransactionImpactData row(final Long transactionId, final LoanTransaction original,

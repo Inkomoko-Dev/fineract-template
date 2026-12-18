@@ -29,6 +29,7 @@ public class HistoricalPenaltyWaiverTransactionImpactData implements Serializabl
 
     public static final String UNCHANGED = "UNCHANGED";
     public static final String REVERSED_AND_REPLACED = "REVERSED_AND_REPLACED";
+    public static final String REVERSED = "REVERSED";
     public static final String NEW = "NEW";
 
     private final Long transactionId;

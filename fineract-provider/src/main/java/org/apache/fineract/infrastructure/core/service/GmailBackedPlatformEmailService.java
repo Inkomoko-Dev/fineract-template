@@ -26,6 +26,7 @@ import org.apache.fineract.infrastructure.configuration.data.SMTPCredentialsData
 import org.apache.fineract.infrastructure.configuration.service.ExternalServicesPropertiesReadPlatformService;
 import org.apache.fineract.infrastructure.core.domain.EmailDetail;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.mail.javamail.JavaMailSenderImpl;
 import org.springframework.mail.javamail.MimeMessageHelper;
 import org.springframework.stereotype.Service;
@@ -35,30 +36,43 @@ import org.springframework.stereotype.Service;
 public class GmailBackedPlatformEmailService implements PlatformEmailService {
 
     private final ExternalServicesPropertiesReadPlatformService externalServicesReadPlatformService;
+    private final String cbsEnvironmentLink;
 
     @Autowired
-    public GmailBackedPlatformEmailService(final ExternalServicesPropertiesReadPlatformService externalServicesReadPlatformService) {
+    public GmailBackedPlatformEmailService(final ExternalServicesPropertiesReadPlatformService externalServicesReadPlatformService,
+            @Value("${CBS_ENVIRONMENT_LINK}") final String cbsEnvironmentLink) {
         this.externalServicesReadPlatformService = externalServicesReadPlatformService;
+        this.cbsEnvironmentLink = cbsEnvironmentLink;
     }
 
     @Override
     public void sendToUserAccount(String organisationName, String contactName, String address, String username, String unencodedPassword) {
-
         final String subject = "Welcome to Inkomoko Core Banking System";
+        final EmailDetail emailDetail = new EmailDetail(subject,
+                invitationHtml(contactName, username, unencodedPassword, this.cbsEnvironmentLink), address, contactName);
+        sendDefinedEmail(emailDetail);
+    }
 
-        final StringBuilder builder = new StringBuilder(10);
+    /**
+     * Invitation body for a new CBS user. The access link is the configured environment link, the same value hook
+     * mail already uses, so a change of address does not require another hardcoded URL.
+     */
+    public static String invitationHtml(final String contactName, final String username, final String unencodedPassword,
+            final String accessLink) {
+        if (accessLink == null || accessLink.isBlank()) {
+            throw new IllegalStateException("CBS environment link is not configured");
+        }
+        final StringBuilder builder = new StringBuilder();
         builder.append("<html>").append("<body>").append("<p>Dear <strong>").append(contactName).append("</strong>,</p>")
                 .append("<p>Your CBS account has been created. Below are your access credentials:</p>")
-                .append("<ul><li><strong>System access link:</strong> <a href=\"https://www.cbs.inkomoko.com\">https://www.cbs.inkomoko.com</a></li>")
-                .append("<li><strong>Username:</strong> <em>").append(username).append("</em></li><li><strong>Password:</strong> <em>")
-                .append(unencodedPassword).append("</em></li>").append("</ul>").append("<p>Please log in and change your password.</p>")
+                .append("<ul><li><strong>System access link:</strong> <a href=\"").append(accessLink).append("\">").append(accessLink)
+                .append("</a></li>").append("<li><strong>Username:</strong> <em>").append(username)
+                .append("</em></li><li><strong>Password:</strong> <em>").append(unencodedPassword).append("</em></li>").append("</ul>")
+                .append("<p>Please log in and change your password.</p>")
                 .append("<p><strong>Note:</strong> Your password has to include uppercase letters, lowercase letters, numbers, and special characters.</p>")
                 .append("<p>If you have any questions, kindly reach out to our <a href=\"https://inkomoko.freshservice.com/support/tickets/new\">support team</a></p>")
                 .append("<p>Best regards,<br>Inkomoko Team</p>").append("</body>").append("</html>");
-
-        final EmailDetail emailDetail = new EmailDetail(subject, builder.toString(), address, contactName);
-        sendDefinedEmail(emailDetail);
-
+        return builder.toString();
     }
 
     @Override
