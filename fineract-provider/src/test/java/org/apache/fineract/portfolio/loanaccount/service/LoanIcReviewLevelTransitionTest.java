@@ -26,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -82,6 +83,9 @@ class LoanIcReviewLevelTransitionTest {
     @Mock
     private BusinessEventNotifierService businessEventNotifierService;
 
+    @Mock
+    private LoanDecisionStateUtilService loanDecisionStateUtilService;
+
     @InjectMocks
     private LoanDecisionWritePlatformServiceJpaRepositoryImpl loanDecisionService;
 
@@ -123,6 +127,18 @@ class LoanIcReviewLevelTransitionTest {
         when(context.authenticatedUser()).thenReturn(currentUser);
         when(dynamicIcReviewLevelHelper.getLevelDisplayName(any())).thenReturn("IC Review Level");
         when(loanDecisionLevelRepository.findByLoanDecisionIdAndLevelNumber(anyLong(), anyInt())).thenReturn(null);
+        doAnswer(invocation -> {
+            final Loan targetLoan = invocation.getArgument(0);
+            final LoanDecision targetDecision = invocation.getArgument(1);
+            final Integer completedStage = invocation.getArgument(2);
+            final Integer nextStage = invocation.getArgument(3);
+            targetLoan.setLoanDecisionState(completedStage);
+            targetDecision.setLoanDecisionState(completedStage);
+            if (nextStage != null) {
+                targetDecision.setNextLoanIcReviewDecisionState(nextStage);
+            }
+            return null;
+        }).when(loanDecisionStateUtilService).placeCompletedDecisionStage(any(), any(), any(), any());
     }
 
     @Test

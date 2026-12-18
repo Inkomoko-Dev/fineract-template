@@ -90,6 +90,9 @@ public class LoanDecisionStateUtilService {
                         "error.msg.loan.account.should.extend.decision.engine.to.review.Loan.application",
                         "Loan Account is not permitted for Approval since new workflow [Add-More-Stages-To-A-Loan-Life-Cycle] is activated and next status is [Review Application]");
             }
+            if (Boolean.TRUE.equals(loanDecision.getPrepareAndSignContractSigned())) {
+                restoreSignedContractStageAfterUndoApproval(loan);
+            }
             if (!LoanDecisionState.fromInt(loan.getLoanDecisionState()).isPrepareAndSignContract()) {
                 if (loan.getLoanType().equals(AccountType.GLIM.getValue())) {
                     throw new GeneralPlatformDomainRuleException("error.msg.glim.loan.approval.state.invalid",
@@ -1242,11 +1245,32 @@ public class LoanDecisionStateUtilService {
     }
 
     /**
-     * Prepare and Sign is offered from the decision record. After undo approval the copy on the loan can still say
-     * Prepare and Sign while the decision record has moved back, or the other way around. Use the decision record,
-     * which is the stage the screen is acting on, when one of the two copies is already that stage.
+     * Writes the completed stage onto both copies, and the pending stage onto the decision record.
+     * The two copies stay equal until Prepare and Sign moves both of them to 1900.
+     */
+    public void placeCompletedDecisionStage(final Loan loan, final LoanDecision loanDecision, final Integer completedStage,
+            final Integer nextStage) {
+        if (loanDecision != null) {
+            loanDecision.setLoanDecisionState(completedStage);
+            if (nextStage != null) {
+                loanDecision.setNextLoanIcReviewDecisionState(nextStage);
+            }
+        }
+        if (loan != null) {
+            loan.setLoanDecisionState(completedStage);
+        }
+    }
+
+    /**
+     * Prepare and Sign can run only while both copies are still on the completed IC stage. A signed contract is already
+     * at Prepare and Sign, so both copies are restored to 1900. An unsigned contract that has one copy at 1900 is put
+     * back on the completed IC stage, which is the stage the loan copy uses for approval.
      */
     private void reconcilePrepareAndSignLoanState(Loan loan, LoanDecision loanDecision) {
+        if (Boolean.TRUE.equals(loanDecision.getPrepareAndSignContractSigned())) {
+            restoreSignedContractStageAfterUndoApproval(loan);
+            return;
+        }
         final Integer loanState = loan.getLoanDecisionState();
         final Integer decisionState = loanDecision.getLoanDecisionState();
         if (loanState == null || decisionState == null || loanState.equals(decisionState)) {
@@ -1256,10 +1280,34 @@ public class LoanDecisionStateUtilService {
         if (!prepareAndSign.equals(loanDecision.getNextLoanIcReviewDecisionState())) {
             return;
         }
-        if (!prepareAndSign.equals(loanState) && !prepareAndSign.equals(decisionState)) {
+        final Integer completedStage = completedStageBeforeContract(loanState, decisionState);
+        if (completedStage == null) {
             return;
         }
-        loan.setLoanDecisionState(decisionState);
+        placeCompletedDecisionStage(loan, loanDecision, completedStage, prepareAndSign);
+        this.loanDecisionRepository.save(loanDecision);
+    }
+
+    private Integer completedStageBeforeContract(final Integer loanState, final Integer decisionState) {
+        if (isCompletedStageBeforeContract(loanState)) {
+            return loanState;
+        }
+        if (isCompletedStageBeforeContract(decisionState)) {
+            return decisionState;
+        }
+        return null;
+    }
+
+    private boolean isCompletedStageBeforeContract(final Integer stage) {
+        if (stage == null) {
+            return false;
+        }
+        if (stage.equals(LoanDecisionState.REVIEW_APPLICATION.getValue()) || stage.equals(LoanDecisionState.DUE_DILIGENCE.getValue())
+                || stage.equals(LoanDecisionState.COLLATERAL_REVIEW.getValue())) {
+            return true;
+        }
+        return stage >= LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue()
+                && stage < LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue();
     }
 
     /**

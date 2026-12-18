@@ -73,20 +73,65 @@ class LoanDecisionStateUtilServicePrepareAndSignValidationTest {
     }
 
     @Test
-    void prepareAndSignUsesDecisionStageWhenLoanCopyIsStillPrepareAndSign() {
+    void prepareAndSignReturnsBothCopiesToTheCompletedIcStageWhenTheContractIsUnsigned() {
         final AtomicInteger loanState = new AtomicInteger(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue());
+        final AtomicInteger decisionState = new AtomicInteger(LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue());
         final Loan loan = pendingLoan(loanState);
-        final LoanDecision decision = contractDecision(LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue());
+        final LoanDecision decision = contractDecision(decisionState);
 
         assertDoesNotThrow(() -> service.validatePrepareAndSignContractBusinessRule(contractCommand(), loan, decision));
         assertEquals(LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue(), loanState.get());
+        assertEquals(LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue(), decisionState.get());
     }
 
     @Test
-    void prepareAndSignStillRejectsWhenNeitherCopyIsPrepareAndSign() {
+    void prepareAndSignPutsAnUnsignedDecisionCopyBackOnTheLoanStage() {
+        final AtomicInteger loanState = new AtomicInteger(LoanDecisionState.IC_REVIEW_LEVEL_TWO.getValue());
+        final AtomicInteger decisionState = new AtomicInteger(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue());
+        final Loan loan = pendingLoan(loanState);
+        final LoanDecision decision = contractDecision(decisionState);
+
+        assertDoesNotThrow(() -> service.validatePrepareAndSignContractBusinessRule(contractCommand(), loan, decision));
+        assertEquals(LoanDecisionState.IC_REVIEW_LEVEL_TWO.getValue(), loanState.get());
+        assertEquals(LoanDecisionState.IC_REVIEW_LEVEL_TWO.getValue(), decisionState.get());
+    }
+
+    @Test
+    void approvalRestoresASignedContractToPrepareAndSignOnBothCopies() {
+        final AtomicInteger loanState = new AtomicInteger(LoanDecisionState.IC_REVIEW_LEVEL_TWO.getValue());
+        final AtomicInteger decisionState = new AtomicInteger(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue());
+        final Loan loan = pendingLoan(loanState);
+        when(loan.getId()).thenReturn(77L);
+        when(loan.getLoanType()).thenReturn(1);
+
+        final LoanDecision decision = contractDecision(decisionState);
+        when(decision.getPrepareAndSignContractSigned()).thenReturn(true);
+        when(decision.getReviewApplicationSigned()).thenReturn(true);
+        when(loanDecisionRepository.findLoanDecisionByLoanId(77L)).thenReturn(decision);
+
+        assertDoesNotThrow(() -> service.validateLoanAccountWithExtraLoanDecisionStagesConfiguredGlobally(loan, approvalCommand()));
+        assertEquals(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue(), loanState.get());
+        assertEquals(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue(), decisionState.get());
+    }
+
+    @Test
+    void prepareAndSignAlignsAnUnsignedMismatchToTheLoanStage() {
+        final AtomicInteger loanState = new AtomicInteger(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
+        final AtomicInteger decisionState = new AtomicInteger(LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue());
+        final Loan loan = pendingLoan(loanState);
+        final LoanDecision decision = contractDecision(decisionState);
+
+        assertDoesNotThrow(() -> service.validatePrepareAndSignContractBusinessRule(contractCommand(), loan, decision));
+        assertEquals(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue(), loanState.get());
+        assertEquals(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue(), decisionState.get());
+    }
+
+    @Test
+    void prepareAndSignStillRejectsWhenTheNextStageIsNotTheContract() {
         final AtomicInteger loanState = new AtomicInteger(LoanDecisionState.IC_REVIEW_LEVEL_ONE.getValue());
         final Loan loan = pendingLoan(loanState);
-        final LoanDecision decision = contractDecision(LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue());
+        final LoanDecision decision = contractDecision(new AtomicInteger(LoanDecisionState.IC_REVIEW_LEVEL_THREE.getValue()));
+        when(decision.getNextLoanIcReviewDecisionState()).thenReturn(LoanDecisionState.IC_REVIEW_LEVEL_TWO.getValue());
 
         final GeneralPlatformDomainRuleException exception = assertThrows(GeneralPlatformDomainRuleException.class,
                 () -> service.validatePrepareAndSignContractBusinessRule(contractCommand(), loan, decision));
@@ -144,13 +189,23 @@ class LoanDecisionStateUtilServicePrepareAndSignValidationTest {
         return loan;
     }
 
-    private static LoanDecision contractDecision(final Integer decisionState) {
+    private static LoanDecision contractDecision(final AtomicInteger decisionState) {
         final LoanDecision decision = mock(LoanDecision.class);
-        when(decision.getLoanDecisionState()).thenReturn(decisionState);
+        when(decision.getLoanDecisionState()).thenAnswer(invocation -> decisionState.get());
+        doAnswer(invocation -> {
+            decisionState.set(invocation.getArgument(0));
+            return null;
+        }).when(decision).setLoanDecisionState(any());
         when(decision.getNextLoanIcReviewDecisionState()).thenReturn(LoanDecisionState.PREPARE_AND_SIGN_CONTRACT.getValue());
         when(decision.getDueDiligenceOn()).thenReturn(LocalDate.of(2026, 10, 2));
         when(decision.getReviewApplicationOn()).thenReturn(LocalDate.of(2026, 10, 1));
         return decision;
+    }
+
+    private static JsonCommand approvalCommand() {
+        final String json = "{\"approvedOnDate\":\"27 November 2026\",\"dateFormat\":\"dd MMMM yyyy\",\"locale\":\"en\"}";
+        return JsonCommand.from(json, JsonParser.parseString(json), new FromJsonHelper(), null, null, null, null, null, null, null, null,
+                null, null, null, null);
     }
 
     private static JsonCommand contractCommand() {
