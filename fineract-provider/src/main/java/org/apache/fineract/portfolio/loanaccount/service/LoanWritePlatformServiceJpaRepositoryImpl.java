@@ -3513,6 +3513,13 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         if (CollectionUtils.isEmpty(overdueInstallments)) {
             return;
         }
+        // CGLT-852: the old flat late fees are not linked to an installment, so the "already charged this month" check below
+        // cannot see them. Charging such a loan before late-fee rectify adds the 2% fee next to the flat fee for the same
+        // month. Leave it alone until rectify has removed the flat fees.
+        if (this.loanChargeReadPlatformService.hasLateFeesAwaitingRectify(loanId)) {
+            LOG.warn("CGLT-852: loan {} still has flat late fees; no late fee added. Run rectifyLateFees on it first.", loanId);
+            return;
+        }
 
         Loan loan = null;
         final List<Long> existingTransactionIds = new ArrayList<>();
@@ -4108,6 +4115,11 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
     @Override
     public CommandProcessingResult runCloneJobForLoanPenalty(Long loanId) {
         Loan loan = this.loanAssembler.assembleFrom(loanId);
+        if (this.loanChargeReadPlatformService.hasLateFeesAwaitingRectify(loan.getId())) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.late.fees.awaiting.rectify",
+                    "Loan " + loan.getId() + " still has flat late fees from before CGLT-852. Run rectifyLateFees on this loan first.",
+                    loan.getId());
+        }
         addOverdueChargeToLoanAccountInArrears(loan.getId());
         return new CommandProcessingResultBuilder().withEntityId(loan.getId()) //
                 .withLoanId(loanId).build();

@@ -60,7 +60,11 @@
                 columnNames="loan_transaction_id, office_id, account_id" constraintName="uq_gl_reversal_integrity_txn_office_account"/>
     </changeSet>
 
+    <!-- Inserted switched off: Operations switch it on in Scheduler Jobs once they agree to run it (it only reads loan
+         reversals and writes m_gl_reversal_integrity_exception). The first version inserted it switched on; its checksum
+         stays valid so a server that already ran that version keeps its job as it is. -->
     <changeSet id="CGLT-797-3-gl-reversal-integrity-job" author="CBS remediation">
+        <validCheckSum>8:63e06ce2af093cdde591952f1633d167</validCheckSum>
         <preConditions onFail="MARK_RAN">
             <sqlCheck expectedResult="0">
                 SELECT COUNT(*) FROM job WHERE name = 'Check Loan GL Reversal Integrity'
@@ -74,7 +78,7 @@
             <column name="task_priority" valueNumeric="5"/>
             <column name="group_name"/>
             <column name="job_key" value="Check Loan GL Reversal Integrity _ DEFAULT"/>
-            <column name="is_active" valueBoolean="true"/>
+            <column name="is_active" valueBoolean="false"/>
             <column name="currently_running" valueBoolean="false"/>
             <column name="updates_allowed" valueBoolean="true"/>
             <column name="scheduler_group" valueNumeric="0"/>

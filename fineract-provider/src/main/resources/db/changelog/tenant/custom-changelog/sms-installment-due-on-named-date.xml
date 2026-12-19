@@ -52,4 +52,22 @@ WHERE message LIKE '%{{totalDue}}%'
             ]]>
         </sql>
     </changeSet>
+
+    <!--
+        The dated campaigns now quote {{currentInstallmentDue}}. Report 216 gave it as a plain number (100000.00) while
+        {{totalDue}} had a thousands separator (100,000.00). Give it the same format so the SMS reads as before.
+        Nothing else uses this column.
+    -->
+    <changeSet id="CGLT-739-sms-installment-due-amount-format" author="inkomoko">
+        <sql>
+            <![CDATA[
+UPDATE stretchy_report
+SET report_sql = REPLACE(report_sql,
+        'ROUND(s.currentDue, IFNULL(oc.decimal_places, 2)) AS `currentInstallmentDue`',
+        'FORMAT(s.currentDue, IFNULL(oc.decimal_places, 2)) AS `currentInstallmentDue`')
+WHERE id = 216
+  AND report_name = 'Loan Due in X days';
+            ]]>
+        </sql>
+    </changeSet>
 </databaseChangeLog>
