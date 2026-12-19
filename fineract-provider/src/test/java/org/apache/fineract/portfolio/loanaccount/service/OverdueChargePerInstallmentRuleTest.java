@@ -30,6 +30,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
@@ -53,8 +54,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 /**
  * CGLT-852, decision of 18 Dec 2026: the overdue penalty job charges 2% of each overdue installment's principal, per
- * installment, through {@code applyChargeToOverdueLoanInstallment}, and no longer the single flat monthly charge of
- * {@link LoanDailyLateFeeService}.
+ * installment, through {@code applyChargeToOverdueLoanInstallment}. The flat monthly charge is gone.
  */
 class OverdueChargePerInstallmentRuleTest {
 
@@ -98,8 +98,7 @@ class OverdueChargePerInstallmentRuleTest {
                 anyList(), anyList());
         verify(this.loanDailyLateFeeService).finalizeOverdueCharges(eq(this.loan), anyList(), anyList(), eq(true),
                 eq(LocalDate.of(2026, 10, 7)), eq(LocalDate.of(2026, 11, 7)));
-        verify(this.loanDailyLateFeeService, never()).applyOverdueChargesForLoan(anyLong(), any());
-        verify(this.loanDailyLateFeeService, never()).syncDailyLateFeesForLoan(anyLong(), any());
+        verifyNoMoreInteractions(this.loanDailyLateFeeService);
     }
 
     @Test

@@ -3560,18 +3560,6 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         return overdueLoanScheduleDatas;
     }
 
-    @Override
-    @Transactional
-    public void syncDailyLateFeesForLoan(final Long loanId, final LocalDate effectiveDate) {
-        this.loanDailyLateFeeService.syncDailyLateFeesForLoan(loanId, effectiveDate);
-    }
-
-    @Override
-    @Transactional
-    public void rebuildAndSyncDailyLateFeesForLoan(final Long loanId, final LocalDate rebuildFromDate, final LocalDate effectiveDate) {
-        this.loanDailyLateFeeService.rebuildAndSyncDailyLateFeesForLoan(loanId, rebuildFromDate, effectiveDate);
-    }
-
     public LoanOverdueDTO applyChargeToOverdueLoanInstallment(final Long loanId, final Long loanChargeId, final Integer periodNumber,
             final JsonCommand command, Loan loan, final List<Long> existingTransactionIds,
             final List<Long> existingReversedTransactionIds) {
