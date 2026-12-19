@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
@@ -3578,11 +3579,15 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
         Integer feeFrequency = chargeDefinition.feeFrequency();
         final ScheduledDateGenerator scheduledDateGenerator = new DefaultScheduledDateGenerator();
-        Map<Integer, LocalDate> scheduleDates = new HashMap<>();
+        // Earliest frequency first, so the disbursed-principal cap below trims the latest fee.
+        Map<Integer, LocalDate> scheduleDates = new TreeMap<>();
         final Long penaltyWaitPeriodValue = this.configurationDomainService.retrievePenaltyWaitPeriod();
         final LocalDate dueDate = command.localDateValueOfParameterNamed("dueDate");
-        // The due date plus the configured grace are free. The charge is dated the following day.
+        // The due date plus the configured grace are free; the fee first posts the day after. As production always has,
+        // the fee is dated penalty-wait + 1 - grace-on-penalty-posting days (at least 1) before that: due date + 5.
         LocalDate startDate = LoanLateFeeRectifyService.firstPenaltyDateAfterGrace(dueDate, penaltyWaitPeriodValue);
+        final long chargeDateOffset = LoanLateFeeRectifyService.penaltyChargeDateOffset(penaltyWaitPeriodValue,
+                this.configurationDomainService.retrieveGraceOnPenaltyPostingPeriod());
         Loan loanData = this.loanAssembler.assembleFrom(loanId);
         LocalDate endDate = DateUtils.getBusinessLocalDate();
         if (dueDate.isBefore(loanData.getExpectedMaturityDate())) {
@@ -3593,10 +3598,10 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         }
         Integer frequencyNunber = 1;
         if (feeFrequency == null) {
-            scheduleDates.put(frequencyNunber++, startDate);
+            scheduleDates.put(frequencyNunber++, startDate.minusDays(chargeDateOffset));
         } else {
             while (!startDate.isAfter(endDate) && !startDate.isEqual(endDate)) {
-                scheduleDates.put(frequencyNunber++, startDate);
+                scheduleDates.put(frequencyNunber++, startDate.minusDays(chargeDateOffset));
                 LocalDate scheduleDate = scheduledDateGenerator.getRepaymentPeriodDate(PeriodFrequencyType.fromInt(feeFrequency),
                         chargeDefinition.feeInterval(), startDate);
 
@@ -3638,11 +3643,25 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         if (loan != null) {
             businessEventNotifierService.notifyPreBusinessEvent(new LoanApplyOverdueChargeBusinessEvent(loan));
             for (Map.Entry<Integer, LocalDate> entry : scheduleDates.entrySet()) {
+                // CGLT-852: automatic late fees stop at the disbursed principal, as the daily engine and late-fee rectify do.
+                // The fee that crosses the cap is cut to what is left.
+                final BigDecimal remainingCap = this.loanDailyLateFeeService.remainingPenaltyCap(loan);
+                if (remainingCap.compareTo(BigDecimal.ZERO) <= 0) {
+                    LOG.info("CGLT-852: loan {} has reached the late-fee cap (disbursed principal); no further late fee added.",
+                            loanId);
+                    break;
+                }
 
                 final LoanCharge loanCharge = LoanCharge.createNewFromJson(loan, chargeDefinition, command, entry.getValue());
 
                 if (BigDecimal.ZERO.compareTo(loanCharge.amount()) == 0) {
                     continue;
+                }
+                if (loanCharge.amount().compareTo(remainingCap) > 0) {
+                    loanCharge.updateAmount(remainingCap.setScale(loan.getCurrency().getDigitsAfterDecimal(), RoundingMode.DOWN));
+                    if (BigDecimal.ZERO.compareTo(loanCharge.amount()) == 0) {
+                        break;
+                    }
                 }
                 LoanOverdueInstallmentCharge overdueInstallmentCharge = new LoanOverdueInstallmentCharge(loanCharge, installment,
                         entry.getKey());

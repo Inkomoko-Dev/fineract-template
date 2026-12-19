@@ -706,6 +706,8 @@ public class LoanLateFeeRectifyService {
                     ctx.loanId);
 
             final ScheduledDateGenerator scheduledDateGenerator = new DefaultScheduledDateGenerator();
+            final long chargeDateOffset = penaltyChargeDateOffset(ctx.gracePeriod,
+                    this.configurationDomainService.retrieveGraceOnPenaltyPostingPeriod());
 
             for (final Map<String, Object> installment : installments) {
                 if (cumulative.compareTo(cap) >= 0) {
@@ -734,7 +736,7 @@ public class LoanLateFeeRectifyService {
                 final BigDecimal principalBase = resolveGapFillPrincipalBase(ctx, scheduleId, principalAmount,
                         outstandingPrincipal);
                 final Map<Integer, LocalDate> scheduleDates = buildClassicOverdueScheduleDates(ctx, dueDate,
-                        scheduledDateGenerator);
+                        scheduledDateGenerator, chargeDateOffset);
                 final Set<Integer> existingFrequencies = new HashSet<>(retrieveExistingOverdueFrequencies(ctx.loanId,
                         ctx.chargeDefinitionId, periodNumber));
                 for (final Integer frequency : existingFrequencies) {
@@ -815,8 +817,9 @@ public class LoanLateFeeRectifyService {
      * recurrence continues through the business date while the installment is open.
      */
     /**
-     * The due date and the following {@code gracePeriod} days are free. The penalty is dated the next day.
-     * A due date of the 15th with a grace of 5 is free from the 16th through the 20th and is charged on the 21st.
+     * The first day a late fee can post: the due date and the following {@code gracePeriod} days are free. A due date of
+     * the 15th with a grace of 5 is free from the 16th through the 20th, so the fee first posts on the 21st. The date
+     * written on the fee is earlier, see {@link #penaltyChargeDateOffset}.
      */
     static LocalDate firstPenaltyDateAfterGrace(final LocalDate dueDate, final long gracePeriod) {
         if (dueDate == null) {
@@ -825,8 +828,18 @@ public class LoanLateFeeRectifyService {
         return dueDate.plusDays(gracePeriod + 1);
     }
 
+    /**
+     * Days between the day a late fee posts and the date written on it, as production has always dated them:
+     * {@code penalty-wait-period + 1 - grace-on-penalty-posting}, at least 1. With both settings at 5 the offset is 1, so
+     * a fee that posts on the 21st for an installment due on the 15th is dated the 20th (due date + 5). All 84,525
+     * first-month 2% fees on the 18 Dec 2026 snapshot are dated due date + 5.
+     */
+    static long penaltyChargeDateOffset(final long penaltyWaitPeriod, final long graceOnPenaltyPosting) {
+        return Math.max(1L, penaltyWaitPeriod + 1 - graceOnPenaltyPosting);
+    }
+
     private Map<Integer, LocalDate> buildClassicOverdueScheduleDates(final RectifyContext ctx, final LocalDate dueDate,
-            final ScheduledDateGenerator scheduledDateGenerator) {
+            final ScheduledDateGenerator scheduledDateGenerator, final long chargeDateOffset) {
         final Map<Integer, LocalDate> scheduleDates = new TreeMap<>();
         LocalDate startDate = firstPenaltyDateAfterGrace(dueDate, ctx.gracePeriod);
         LocalDate endDate = ctx.effectiveDate;
@@ -837,13 +850,14 @@ public class LoanLateFeeRectifyService {
                     startDate);
         }
         int frequencyNumber = 1;
+        // The loop decides on the posting day; the fee itself is dated chargeDateOffset days earlier.
         if (ctx.feeFrequency == null) {
-            scheduleDates.put(frequencyNumber, startDate);
+            scheduleDates.put(frequencyNumber, startDate.minusDays(chargeDateOffset));
             return scheduleDates;
         }
         final int interval = ctx.feeInterval == null ? 1 : Math.max(ctx.feeInterval, 1);
         while (!startDate.isAfter(endDate) && !startDate.isEqual(endDate)) {
-            scheduleDates.put(frequencyNumber++, startDate);
+            scheduleDates.put(frequencyNumber++, startDate.minusDays(chargeDateOffset));
             startDate = scheduledDateGenerator.getRepaymentPeriodDate(PeriodFrequencyType.fromInt(ctx.feeFrequency), interval,
                     startDate);
         }

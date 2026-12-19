@@ -19,6 +19,7 @@
 package org.apache.fineract.portfolio.loanaccount.service;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -138,6 +139,22 @@ class LoanDailyLateFeeServiceTest {
         withExistingPenalties(new BigDecimal("4980"));
 
         assertDoesNotThrow(() -> this.service.validatePenaltyChargeAgainstCap(this.loan, new BigDecimal("20")));
+    }
+
+    @Test
+    void penaltyJobCanAddOnlyWhatIsLeftUnderTheCap() {
+        withExistingPenalties(new BigDecimal("4980"));
+
+        assertEquals(0, new BigDecimal("20").compareTo(this.service.remainingPenaltyCap(this.loan)));
+    }
+
+    @Test
+    void penaltyJobCanAddNothingOnceTheCapIsReached() {
+        withExistingPenalties(new BigDecimal("5000"));
+        assertEquals(0, BigDecimal.ZERO.compareTo(this.service.remainingPenaltyCap(this.loan)));
+
+        withExistingPenalties(new BigDecimal("6200"));
+        assertEquals(0, BigDecimal.ZERO.compareTo(this.service.remainingPenaltyCap(this.loan)));
     }
 
     @Test
