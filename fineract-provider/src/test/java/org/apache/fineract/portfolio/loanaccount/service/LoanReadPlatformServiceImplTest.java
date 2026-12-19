@@ -36,6 +36,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
+import org.apache.fineract.portfolio.loanproduct.domain.LoanProduct;
 import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.infrastructure.core.service.database.DatabaseSpecificSQLGenerator;
@@ -215,6 +216,38 @@ class LoanReadPlatformServiceImplTest {
         when(first.principal()).thenReturn(new BigDecimal("600000"));
 
         assertAmount("600000", serviceWithoutCollaborators().resolveDisbursementPrincipalForTemplate(loan, first));
+    }
+
+    @Test
+    void disbursementTemplateKeepsASingleMultiDisburseTrancheBelowApprovedPrincipal() {
+        final Loan loan = mock(Loan.class);
+        final LoanProduct product = mock(LoanProduct.class);
+        final LoanDisbursementDetails detail = mock(LoanDisbursementDetails.class);
+        when(loan.getLoanProduct()).thenReturn(product);
+        when(product.isMultiDisburseLoan()).thenReturn(true);
+        when(loan.getRemainingUndisbursedPrincipal()).thenReturn(new BigDecimal("370000"));
+        when(loan.getApprovedPrincipal()).thenReturn(new BigDecimal("370000"));
+        when(loan.getDisbursementDetails()).thenReturn(List.of(detail));
+        when(detail.actualDisbursementDate()).thenReturn(null);
+        when(detail.principal()).thenReturn(new BigDecimal("215000"));
+
+        assertAmount("215000", serviceWithoutCollaborators().resolveDisbursementPrincipalForTemplate(loan, detail));
+    }
+
+    @Test
+    void disbursementTemplateUsesApprovedPrincipalWhenSingleDisburseDetailDiffers() {
+        final Loan loan = mock(Loan.class);
+        final LoanProduct product = mock(LoanProduct.class);
+        final LoanDisbursementDetails detail = mock(LoanDisbursementDetails.class);
+        when(loan.getLoanProduct()).thenReturn(product);
+        when(product.isMultiDisburseLoan()).thenReturn(false);
+        when(loan.getRemainingUndisbursedPrincipal()).thenReturn(new BigDecimal("250000"));
+        when(loan.getApprovedPrincipal()).thenReturn(new BigDecimal("250000"));
+        when(loan.getDisbursementDetails()).thenReturn(List.of(detail));
+        when(detail.actualDisbursementDate()).thenReturn(null);
+        when(detail.principal()).thenReturn(new BigDecimal("200000"));
+
+        assertAmount("250000", serviceWithoutCollaborators().resolveDisbursementPrincipalForTemplate(loan, detail));
     }
 
     private LoanReadPlatformServiceImpl serviceWithoutCollaborators() {

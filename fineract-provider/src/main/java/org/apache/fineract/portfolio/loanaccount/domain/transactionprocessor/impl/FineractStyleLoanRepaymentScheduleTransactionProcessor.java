@@ -62,7 +62,7 @@ public class FineractStyleLoanRepaymentScheduleTransactionProcessor extends Abst
         // CGLT-562: once a loan is past its maturity date nothing is genuinely "in advance" any more - every period
         // has run and its interest is fully earned. Replaying history (e.g. after a disbursement-charge edit) through
         // the prepayment handler would retro-forgo interest the borrower already paid, so use the on-time handler.
-        if (currentInstallment.isLoanPastMaturity()) {
+        if (currentInstallment.isLoanPastMaturityFor(loanTransaction)) {
             return handleTransactionThatIsOnTimePaymentOfInstallment(currentInstallment, loanTransaction, paymentInAdvance,
                     transactionMappings);
         }
@@ -103,7 +103,8 @@ public class FineractStyleLoanRepaymentScheduleTransactionProcessor extends Abst
         transactionAmountRemaining = transactionAmountRemaining.minus(feeChargesPortion);
 
         // Pay ONLY earned interest and cancel the unearned remainder for this installment
-        interestPortion = currentInstallment.payAccruedInterestComponentAndCancelUnearned(transactionDate, transactionAmountRemaining);
+        interestPortion = currentInstallment.payAccruedInterestComponentAndCancelUnearned(transactionDate,
+                loanTransaction.getEarlyPaymentInterestKnownOn(), transactionAmountRemaining);
         transactionAmountRemaining = transactionAmountRemaining.minus(interestPortion);
 
         // Pay principal with remaining amount
@@ -126,7 +127,7 @@ public class FineractStyleLoanRepaymentScheduleTransactionProcessor extends Abst
 
                     // For future installments, cancel all interest (none has accrued)
                     Money futureInterestCancelled = futureInstallment.payAccruedInterestComponentAndCancelUnearned(
-                            transactionDate, Money.zero(currency));
+                            transactionDate, loanTransaction.getEarlyPaymentInterestKnownOn(), Money.zero(currency));
 
                     // Pay principal from future installments
                     Money futurePrincipalPortion = futureInstallment.payPrincipalComponent(transactionDate, transactionAmountRemaining);

@@ -39,6 +39,7 @@ import javax.persistence.OneToMany;
 import javax.persistence.Table;
 import javax.persistence.UniqueConstraint;
 import org.apache.fineract.infrastructure.core.domain.AbstractAuditableWithUTCDateTimeCustom;
+import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.organisation.monetary.data.CurrencyData;
 import org.apache.fineract.organisation.monetary.domain.MonetaryCurrency;
@@ -47,6 +48,7 @@ import org.apache.fineract.organisation.office.domain.Office;
 import org.apache.fineract.portfolio.account.data.AccountTransferData;
 import org.apache.fineract.portfolio.loanaccount.data.LoanTransactionData;
 import org.apache.fineract.portfolio.loanaccount.data.LoanTransactionEnumData;
+import org.apache.fineract.portfolio.loanaccount.domain.transactionprocessor.EarlyPaymentInterestCancellationPolicy;
 import org.apache.fineract.portfolio.loanproduct.service.LoanEnumerations;
 import org.apache.fineract.portfolio.paymentdetail.data.PaymentDetailData;
 import org.apache.fineract.portfolio.paymentdetail.domain.PaymentDetail;
@@ -79,6 +81,11 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
 
     @Column(name = "submitted_on_date", nullable = false)
     private LocalDate submittedOnDate;
+
+    // CGLT-819: the day the payment was first entered. A replay saves a new copy dated today, so the copy carries the
+    // original's date. Null on a row that was never replayed: its own submitted date is the first one.
+    @Column(name = "first_submitted_on_date", nullable = true)
+    private LocalDate firstSubmittedOnDate;
 
     @Column(name = "amount", scale = 6, precision = 19, nullable = false)
     private BigDecimal amount;
@@ -195,7 +202,20 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
         LoanTransaction loanTransaction = new LoanTransaction(loan, office, LoanTransactionType.WAIVE_INTEREST, amount.getAmount(),
                 waiveDate, externalId);
         loanTransaction.updateInterestComponent(waived, unrecognizedPortion);
+        requireWaiverPartsToMatchAmount(amount, waived.plus(unrecognizedPortion));
         return loanTransaction;
+    }
+
+    // CGLT-797: a waiver's booked and unbooked parts must add up to its amount. A mismatch (such as amount 0 with interest
+    // above 0, from the old swapped arguments) is refused instead of saved, because its later reversal posts entries the
+    // waiver never booked.
+    private static void requireWaiverPartsToMatchAmount(final Money amount, final Money parts) {
+        if (amount.isLessThanZero() || parts.isLessThanZero() || parts.getAmount().compareTo(amount.getAmount()) != 0) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.waiver.parts.do.not.match.amount",
+                    "Waiver amount " + amount.getAmount().toPlainString() + " does not match its parts "
+                            + parts.getAmount().toPlainString(),
+                    amount.getAmount(), parts.getAmount());
+        }
     }
 
     // CGLT-658: zero-cash audit transaction recording future unaccrued interest cancelled on early settlement.
@@ -288,7 +308,31 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
         copy.originalTxnId = loanTransaction.originalTxnId;
         copy.reversalTransaction = loanTransaction.reversalTransaction;
         copy.correctionDate = loanTransaction.correctionDate;
+        copy.firstSubmittedOnDate = loanTransaction.getFirstSubmittedOnDate();
+        if (loanTransaction.isInterestWaiver()) {
+            copy.unrecognizedIncomePortion = impliedUnrecognizedInterest(loanTransaction);
+        }
         return copy;
+    }
+
+    /**
+     * CGLT-797: the replay re-derives an interest waiver's recognised interest as (interest waived - unrecognised).
+     * Without the unrecognised portion the copy books the whole waiver as recognised, the split no longer matches, and
+     * the waiver is reversed and re-posted, crediting interest receivable for interest that was never accrued.
+     * <p>
+     * Only the part implied by the stored split is carried: {@code amount - interestPortion}, capped at the stored
+     * unrecognised portion. Waivers saved before CGLT-797 have {@code amount == interestPortion} (the arguments were
+     * swapped), so they carry nothing and replay exactly as before.
+     */
+    private static BigDecimal impliedUnrecognizedInterest(final LoanTransaction loanTransaction) {
+        final BigDecimal stored = loanTransaction.unrecognizedIncomePortion;
+        if (stored == null || stored.signum() <= 0) {
+            return null;
+        }
+        final BigDecimal amount = loanTransaction.amount == null ? BigDecimal.ZERO : loanTransaction.amount;
+        final BigDecimal interest = loanTransaction.interestPortion == null ? BigDecimal.ZERO : loanTransaction.interestPortion;
+        final BigDecimal implied = amount.subtract(interest).min(stored);
+        return implied.signum() > 0 ? implied : null;
     }
 
     public static LoanTransaction reversal(final LoanTransaction originalTransaction, final LocalDate reversalDate,
@@ -374,6 +418,7 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
         final LoanTransaction waiver = new LoanTransaction(loan, office, LoanTransactionType.WAIVE_CHARGES, waived.getAmount(), waiveDate,
                 null);
         waiver.updateChargesComponents(feeChargesWaived, penaltyChargesWaived, unrecognizedCharge);
+        requireWaiverPartsToMatchAmount(waived, feeChargesWaived.plus(penaltyChargesWaived).plus(unrecognizedCharge));
 
         return waiver;
     }
@@ -420,6 +465,10 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
         this.externalId = externalId;
         this.office = office;
         this.submittedOnDate = DateUtils.getBusinessLocalDate();
+    }
+
+    public Office getOffice() {
+        return this.office;
     }
 
     public void reverse() {
@@ -802,6 +851,8 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
         thisTransactionData.put("officeId", this.office.getId());
         thisTransactionData.put("type", transactionType);
         thisTransactionData.put("reversed", Boolean.valueOf(isReversed() || isReversalTransaction()));
+        // GL reversal review: a reversal transaction undoes the original's booked entries, so the GL needs its id.
+        thisTransactionData.put("originalTransactionId", isReversalTransaction() ? this.originalTxnId : null);
         thisTransactionData.put("date", getTransactionDate());
         thisTransactionData.put("currency", currencyData);
         thisTransactionData.put("amount", this.amount);
@@ -1061,6 +1112,19 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
 
     public LocalDate getSubmittedOnDate() {
         return submittedOnDate;
+    }
+
+    /**
+     * CGLT-819: the day this payment was first entered, kept through replays. Early-payment interest earned is measured
+     * with the accruals booked by then, so a replay gives the discount the payment got when it was posted.
+     */
+    public LocalDate getFirstSubmittedOnDate() {
+        return this.firstSubmittedOnDate != null ? this.firstSubmittedOnDate : this.submittedOnDate;
+    }
+
+    /** CGLT-819: see {@link EarlyPaymentInterestCancellationPolicy#earnedInterestKnownOn}. */
+    public LocalDate getEarlyPaymentInterestKnownOn() {
+        return EarlyPaymentInterestCancellationPolicy.earnedInterestKnownOn(getFirstSubmittedOnDate());
     }
 
     public void updateTransactionDate(final LocalDate transactionDate) {

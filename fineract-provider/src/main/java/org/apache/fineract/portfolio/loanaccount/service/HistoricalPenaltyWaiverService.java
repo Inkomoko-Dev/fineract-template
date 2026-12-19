@@ -233,6 +233,11 @@ public class HistoricalPenaltyWaiverService {
             recordTouchedTransaction(waiver, replacement, LoanHistoricalPenaltyWaiverTxn.ROLE_REPLACEMENT, currency);
         }
 
+        // The domain replay reconciles while the replacements are still off the loan. Now that they are saved,
+        // point the cancelled-interest memo at the live receipt and keep it with the waiver.
+        loan.resyncFutureInterestCancellation();
+        this.loanRepositoryWrapper.saveAndFlush(loan);
+
         this.noteRepository.save(Note.loanTransactionNote(loan, waiveTransaction, waiver.getCorrectionReference() + ": "
                 + waiver.getReason()));
 

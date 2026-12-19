@@ -117,10 +117,6 @@ public interface LoanWritePlatformService {
 
     void applyOverdueChargesForLoan(Long loanId, Collection<OverdueLoanScheduleData> overdueLoanScheduleDatas);
 
-    void syncDailyLateFeesForLoan(Long loanId, LocalDate effectiveDate);
-
-    void rebuildAndSyncDailyLateFeesForLoan(Long loanId, LocalDate rebuildFromDate, LocalDate effectiveDate);
-
     void recalculateInterest(long loanId);
 
     CommandProcessingResult undoLastLoanDisbursal(Long loanId, JsonCommand command);

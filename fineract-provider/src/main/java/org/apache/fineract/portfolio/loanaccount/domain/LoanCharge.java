@@ -24,6 +24,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -398,8 +399,29 @@ public class LoanCharge extends AbstractPersistableCustom {
         this.amountOutstanding = BigDecimal.ZERO;
         this.paid = false;
         this.waived = true;
+        waiveInstallmentCharges(currency, amountWaived);
         return amountWaived;
 
+    }
+
+    /**
+     * CGLT-797: an overdue-installment penalty also keeps per-installment rows, and the schedule reads the waived amount
+     * from those rows ({@link LoanRepaymentScheduleProcessingWrapper}). Waiving only this parent charge left the penalty
+     * owing on the schedule and the loan summary. Spreads the waiver over the rows, earliest installment first.
+     */
+    private void waiveInstallmentCharges(final MonetaryCurrency currency, final Money amountWaived) {
+        if (isInstalmentFee() || this.loanInstallmentCharge.isEmpty()) {
+            return;
+        }
+        final List<LoanInstallmentCharge> rows = new ArrayList<>(this.loanInstallmentCharge);
+        rows.sort(Comparator.comparing(row -> row.getRepaymentInstallment().getInstallmentNumber()));
+        Money remaining = amountWaived;
+        for (final LoanInstallmentCharge row : rows) {
+            if (!remaining.isGreaterThanZero()) {
+                break;
+            }
+            remaining = remaining.minus(row.waiveUpTo(currency, remaining));
+        }
     }
 
     /**
@@ -431,6 +453,7 @@ public class LoanCharge extends AbstractPersistableCustom {
         this.amountOutstanding = outstanding.minus(requested).getAmount();
         this.paid = false;
         this.waived = BigDecimal.ZERO.compareTo(this.amountOutstanding) == 0;
+        waiveInstallmentCharges(currency, requested);
         return requested;
     }
 
