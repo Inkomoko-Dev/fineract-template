@@ -19,6 +19,7 @@
 package org.apache.fineract.infrastructure.core.service;
 
 import java.time.LocalDate;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
@@ -86,6 +87,8 @@ public final class ThreadLocalContextUtil {
     private static final ThreadLocal<Map<String, Object>> jobParams = new ThreadLocal<>();
     private static final ThreadLocal<String> jobTriggerType = new ThreadLocal<>();
     private static final ThreadLocal<Long> jobTriggeredByUserId = new ThreadLocal<>();
+    private static final ThreadLocal<String> jobName = new ThreadLocal<>();
+    private static final ThreadLocal<Date> jobStartedAt = new ThreadLocal<>();
 
     // Map is not serializable, but Hashmap is
     public static HashMap<BusinessDateType, LocalDate> getBusinessDates() {
@@ -120,7 +123,8 @@ public final class ThreadLocalContextUtil {
     }
 
     public static FineractContext getContext() {
-        return new FineractContext(getDataSourceContext(), getTenant(), getAuthToken(), getBusinessDates(), getActionContext());
+        return new FineractContext(getDataSourceContext(), getTenant(), getAuthToken(), getBusinessDates(), getActionContext(), getJobName(),
+                getJobStartedAt());
     }
 
     public static void init(final FineractContext fineractContext) {
@@ -130,6 +134,7 @@ public final class ThreadLocalContextUtil {
         setAuthToken(fineractContext.getAuthTokenContext());
         setBusinessDates(fineractContext.getBusinessDateContext());
         setActionContext(fineractContext.getActionContext());
+        setJobRun(fineractContext.getJobName(), fineractContext.getJobStartedAt());
     }
 
     public static void setJobParams(final Map<String, Object> params) {
@@ -145,6 +150,19 @@ public final class ThreadLocalContextUtil {
         jobTriggeredByUserId.set(triggeredByUserId);
     }
 
+    public static void setJobRun(final String jobName, final Date jobStartedAt) {
+        ThreadLocalContextUtil.jobName.set(jobName);
+        ThreadLocalContextUtil.jobStartedAt.set(jobStartedAt);
+    }
+
+    public static String getJobName() {
+        return jobName.get();
+    }
+
+    public static Date getJobStartedAt() {
+        return jobStartedAt.get();
+    }
+
     public static String getJobTriggerType() {
         return jobTriggerType.get();
     }
@@ -156,5 +174,7 @@ public final class ThreadLocalContextUtil {
     public static void clearJobTrigger() {
         jobTriggerType.remove();
         jobTriggeredByUserId.remove();
+        jobName.remove();
+        jobStartedAt.remove();
     }
 }

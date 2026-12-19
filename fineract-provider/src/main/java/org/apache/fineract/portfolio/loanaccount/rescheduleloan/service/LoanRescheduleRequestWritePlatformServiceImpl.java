@@ -101,6 +101,7 @@ import org.apache.fineract.portfolio.loanaccount.rescheduleloan.domain.LoanResch
 import org.apache.fineract.portfolio.loanaccount.rescheduleloan.exception.LoanRescheduleRequestNotFoundException;
 import org.apache.fineract.portfolio.loanaccount.service.LoanArrearsAgingService;
 import org.apache.fineract.portfolio.loanaccount.service.LoanAssembler;
+import org.apache.fineract.portfolio.loanaccount.service.LoanReplayNoteWriter;
 import org.apache.fineract.portfolio.loanaccount.service.LoanUtilService;
 import org.apache.fineract.portfolio.loanaccount.service.LoanWritePlatformService;
 import org.apache.fineract.portfolio.loanproduct.domain.InterestMethod;
@@ -153,6 +154,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
     private final LoanWritePlatformService loanWritePlatformService;
     private final FromJsonHelper fromApiJsonHelper;
     private final AprCalculator aprCalculator;
+    private final LoanReplayNoteWriter loanReplayNoteWriter;
 
     @PersistenceContext
     private EntityManager entityManager;
@@ -627,6 +629,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
                     loan.addLoanTransaction(mapEntry.getValue());
                     this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
                 }
+                this.loanReplayNoteWriter.record(loan, changedTransactionDetail, "loan reschedule approval");
             }
             prepareTransactionChargePaymentLinesForJournal(loan, existingTransactionIds, existingReversedTransactionIds,
                     calculation.chargePaymentSnapshots());
@@ -1012,6 +1015,7 @@ public class LoanRescheduleRequestWritePlatformServiceImpl implements LoanResche
                 loan.addLoanTransaction(mapEntry.getValue());
                 this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
+            this.loanReplayNoteWriter.record(loan, changedTransactionDetail, "loan reschedule rollback");
         }
         prepareTransactionChargePaymentLinesForJournal(loan, existingTransactionIds, existingReversedTransactionIds,
                 chargePaymentSnapshots);

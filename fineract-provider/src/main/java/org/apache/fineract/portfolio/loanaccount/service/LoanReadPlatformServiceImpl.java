@@ -1152,6 +1152,8 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
             final LoanTransactionData loanTransactionData = this.jdbcTemplate.queryForObject(sql, rm, loanId, transactionId); // NOSONAR
             final LoanTransaction loanTransaction = this.loanTransactionRepository.findById(transactionId)
                     .orElseThrow(() -> new LoanTransactionNotFoundException(transactionId));
+            attachTransactionNotes(loanTransactionData, transactionId);
+            attachPreviousAllocation(loanTransactionData, loanTransaction, loanId);
             if (loanTransaction.isRecoveryRepaymentType() || loanTransaction.isRepaymentAtDisbursement()
                     || loanTransaction.isDisbursementChargeAdjustment()) {
                 // Expose the closed-accounting-period correction window so the "Edit Insurance Payment" screen can warn
@@ -1162,6 +1164,45 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
             return loanTransactionData;
         } catch (final EmptyResultDataAccessException e) {
             throw new LoanTransactionNotFoundException(transactionId, e);
+        }
+    }
+
+    private void attachTransactionNotes(final LoanTransactionData loanTransactionData, final Long transactionId) {
+        final String sql = "select n.note as note, n.created_date as createdOn, u.username as createdByUsername "
+                + "from m_note n left join m_appuser u on u.id = n.createdby_id where n.loan_transaction_id = ? "
+                + "order by n.created_date desc";
+        final List<LoanTransactionData.LoanTransactionNoteData> notes = this.jdbcTemplate.query(sql,
+                (rs, rowNum) -> new LoanTransactionData.LoanTransactionNoteData(rs.getString("note"), rs.getString("createdByUsername"),
+                        rs.getString("createdOn")),
+                transactionId);
+        loanTransactionData.setTransactionNotes(notes);
+    }
+
+    private void attachPreviousAllocation(final LoanTransactionData loanTransactionData, final LoanTransaction transaction,
+            final Long loanId) {
+        Long sourceId = transaction.getOriginalTransactionId();
+        if (sourceId == null && transaction.getPaymentDetail() != null && transaction.getPaymentDetail().getId() != null) {
+            final List<Long> predecessors = this.jdbcTemplate.query(
+                    "select id from m_loan_transaction where loan_id = ? and payment_detail_id = ? and id < ? and is_reversed = 1 order by id desc limit 1",
+                    (rs, rowNum) -> rs.getLong("id"), loanId, transaction.getPaymentDetail().getId(), transaction.getId());
+            if (!predecessors.isEmpty()) {
+                sourceId = predecessors.get(0);
+            }
+        }
+        if (sourceId == null || sourceId.equals(transaction.getId())) {
+            return;
+        }
+        final Long previousTransactionId = sourceId;
+        final List<LoanTransactionData.LoanTransactionAllocationData> allocations = this.jdbcTemplate.query(
+                "select principal_portion_derived as principalPortion, interest_portion_derived as interestPortion, "
+                        + "fee_charges_portion_derived as feeChargesPortion, penalty_charges_portion_derived as penaltyChargesPortion, "
+                        + "overpayment_portion_derived as overpaymentPortion from m_loan_transaction where id = ?",
+                (rs, rowNum) -> new LoanTransactionData.LoanTransactionAllocationData(previousTransactionId, rs.getBigDecimal("principalPortion"),
+                        rs.getBigDecimal("interestPortion"), rs.getBigDecimal("feeChargesPortion"),
+                        rs.getBigDecimal("penaltyChargesPortion"), rs.getBigDecimal("overpaymentPortion")),
+                previousTransactionId);
+        if (!allocations.isEmpty()) {
+            loanTransactionData.setPreviousAllocation(allocations.get(0));
         }
     }
 

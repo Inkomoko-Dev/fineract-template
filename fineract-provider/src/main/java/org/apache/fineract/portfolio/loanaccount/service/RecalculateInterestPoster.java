@@ -22,6 +22,7 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Date;
 import java.util.List;
 import java.util.concurrent.Callable;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
@@ -42,6 +43,8 @@ public class RecalculateInterestPoster implements Callable<Void> {
 
     private Collection<Long> loanIds;
     private LoanWritePlatformService loanWritePlatformService;
+    private String jobName;
+    private Date jobStartedAt;
 
     public void setLoanIds(final Collection<Long> loanIds) {
         this.loanIds = loanIds;
@@ -51,10 +54,16 @@ public class RecalculateInterestPoster implements Callable<Void> {
         this.loanWritePlatformService = loanWritePlatformService;
     }
 
+    public void setJobRun(final String jobName, final Date jobStartedAt) {
+        this.jobName = jobName;
+        this.jobStartedAt = jobStartedAt;
+    }
+
     @Override
     @SuppressFBWarnings(value = {
             "DMI_RANDOM_USED_ONLY_ONCE" }, justification = "False positive for random object created and used only once")
     public Void call() throws JobExecutionException {
+        ThreadLocalContextUtil.setJobRun(this.jobName, this.jobStartedAt);
         Integer maxNumberOfRetries = ThreadLocalContextUtil.getTenant().getConnection().getMaxRetriesOnDeadlock();
         Integer maxIntervalBetweenRetries = ThreadLocalContextUtil.getTenant().getConnection().getMaxIntervalBetweenRetries();
 
