@@ -372,6 +372,7 @@ public class LoanSchedularServiceImpl implements LoanSchedularService {
             RecalculateInterestPoster poster = (RecalculateInterestPoster) this.applicationContext.getBean("recalculateInterestPoster");
             poster.setLoanIds(subList);
             poster.setLoanWritePlatformService(loanWritePlatformService);
+            poster.setJobRun(ThreadLocalContextUtil.getJobName(), ThreadLocalContextUtil.getJobStartedAt());
             posters.add(poster);
             if (lastBatch) {
                 break;

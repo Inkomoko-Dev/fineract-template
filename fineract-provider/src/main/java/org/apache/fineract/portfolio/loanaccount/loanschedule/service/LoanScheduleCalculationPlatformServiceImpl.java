@@ -70,6 +70,7 @@ import org.apache.fineract.portfolio.loanaccount.loanschedule.domain.LoanSchedul
 import org.apache.fineract.portfolio.loanaccount.serialization.CalculateLoanScheduleQueryFromApiJsonHelper;
 import org.apache.fineract.portfolio.loanaccount.serialization.LoanApplicationCommandFromApiJsonHelper;
 import org.apache.fineract.portfolio.loanaccount.service.LoanAssembler;
+import org.apache.fineract.portfolio.loanaccount.service.LoanReplayNoteWriter;
 import org.apache.fineract.portfolio.loanaccount.service.LoanReadPlatformService;
 import org.apache.fineract.portfolio.loanaccount.service.LoanUtilService;
 import org.apache.fineract.portfolio.loanproduct.LoanProductConstants;
@@ -110,6 +111,9 @@ public class LoanScheduleCalculationPlatformServiceImpl implements LoanScheduleC
 
     @Autowired
     private LoanTransactionReprocessRepository loanTransactionReprocessRepository;
+
+    @Autowired
+    private LoanReplayNoteWriter loanReplayNoteWriter;
 
     @Autowired
     public LoanScheduleCalculationPlatformServiceImpl(final CalculateLoanScheduleQueryFromApiJsonHelper fromApiJsonDeserializer,
@@ -469,8 +473,11 @@ public class LoanScheduleCalculationPlatformServiceImpl implements LoanScheduleC
                         final Loan loan = loanAssembler.assembleFrom(loanId);
                         // ScheduleGeneratorDTO scheduleGeneratorDTO = loanUtilService.buildScheduleGeneratorDTO(loan,
                         // null);
-                        loan.restoreLoanScheduleAndTransactions();
-                        loanRepository.save(loan);
+                        final org.apache.fineract.portfolio.loanaccount.domain.ChangedTransactionDetail replay = loan
+                                .restoreLoanScheduleAndTransactions();
+                        loanRepository.saveAndFlush(loan);
+                        loanReplayNoteWriter.record(loan, replay, "loan reprocessor");
+                        loan.takeLatestReplayDetail();
 
                     } catch (Exception e) {
                         LOG.error("Error occured while reprocessing loan with id " + reprocessId + " and exception is " + e.getMessage());

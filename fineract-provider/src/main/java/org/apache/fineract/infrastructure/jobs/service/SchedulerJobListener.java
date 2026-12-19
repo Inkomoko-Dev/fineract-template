@@ -79,6 +79,7 @@ public class SchedulerJobListener implements JobListener {
                 ? jobDataMap.getLongValue(SchedulerServiceConstants.TRIGGERED_BY_USER_ID)
                 : null;
         ThreadLocalContextUtil.setJobTrigger(triggerType, triggeredByUserId);
+        ThreadLocalContextUtil.setJobRun(currentJobName(context), context.getFireTime() == null ? new Date() : context.getFireTime());
         HashMap<BusinessDateType, LocalDate> businessDates = businessDateReadPlatformService.getBusinessDates();
         ThreadLocalContextUtil.setBusinessDates(businessDates);
     }
@@ -144,6 +145,20 @@ public class SchedulerJobListener implements JobListener {
 
         this.schedularService.saveOrUpdate(scheduledJobDetails, runHistory);
 
+    }
+
+    private String currentJobName(final JobExecutionContext context) {
+        try {
+            final JobKey key = context.getJobDetail().getKey();
+            final String jobKey = key.getName() + SchedulerServiceConstants.JOB_KEY_SEPERATOR + key.getGroup();
+            final ScheduledJobDetail scheduledJobDetails = this.schedularService.findByJobKey(jobKey);
+            if (scheduledJobDetails != null && StringUtils.isNotBlank(scheduledJobDetails.getJobName())) {
+                return scheduledJobDetails.getJobName();
+            }
+        } catch (RuntimeException ignored) {
+            return context.getJobDetail().getKey().getName();
+        }
+        return context.getJobDetail().getKey().getName();
     }
 
     private Throwable getCauseFromException(final Throwable exception) {

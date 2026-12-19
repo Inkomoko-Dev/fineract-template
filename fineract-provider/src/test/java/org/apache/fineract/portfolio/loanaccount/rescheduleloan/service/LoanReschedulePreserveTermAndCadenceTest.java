@@ -39,7 +39,7 @@ class LoanReschedulePreserveTermAndCadenceTest {
     void syncCadenceUpdatesLoanDetailFromRequestAndScheduleSize() {
         final LoanRescheduleRequestWritePlatformServiceImpl service = new LoanRescheduleRequestWritePlatformServiceImpl(null, null, null,
                 null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
-                null, null, null, null);
+                null, null, null, null, null);
 
         final Loan loan = mock(Loan.class);
         final LoanProductRelatedDetail detail = mock(LoanProductRelatedDetail.class);

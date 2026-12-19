@@ -184,6 +184,12 @@ public class LoanTransactionData {
     private String createdByUsername;
 
     @Setter
+    private List<LoanTransactionNoteData> transactionNotes;
+
+    @Setter
+    private LoanTransactionAllocationData previousAllocation;
+
+    @Setter
     private Long originalTransactionId;
 
     @Setter
@@ -322,6 +328,39 @@ public class LoanTransactionData {
         this.loanRepaymentScheduleInstallments = loanRepaymentScheduleInstallments;
     }
 
+    public static final class LoanTransactionAllocationData {
+
+        private final Long transactionId;
+        private final BigDecimal principalPortion;
+        private final BigDecimal interestPortion;
+        private final BigDecimal feeChargesPortion;
+        private final BigDecimal penaltyChargesPortion;
+        private final BigDecimal overpaymentPortion;
+
+        public LoanTransactionAllocationData(final Long transactionId, final BigDecimal principalPortion, final BigDecimal interestPortion,
+                final BigDecimal feeChargesPortion, final BigDecimal penaltyChargesPortion, final BigDecimal overpaymentPortion) {
+            this.transactionId = transactionId;
+            this.principalPortion = principalPortion;
+            this.interestPortion = interestPortion;
+            this.feeChargesPortion = feeChargesPortion;
+            this.penaltyChargesPortion = penaltyChargesPortion;
+            this.overpaymentPortion = overpaymentPortion;
+        }
+    }
+
+    public static final class LoanTransactionNoteData {
+
+        private final String note;
+        private final String createdByUsername;
+        private final String createdOn;
+
+        public LoanTransactionNoteData(final String note, final String createdByUsername, final String createdOn) {
+            this.note = note;
+            this.createdByUsername = createdByUsername;
+            this.createdOn = createdOn;
+        }
+    }
+
     public Long getAccountId() {
         return accountId;
     }
@@ -344,6 +383,9 @@ public class LoanTransactionData {
         templateOnTop.loanId = loanTransactionData.loanId;
         templateOnTop.loanExternalId = loanTransactionData.loanExternalId;
         templateOnTop.createdByUsername = loanTransactionData.createdByUsername;
+        templateOnTop.transactionNotes = loanTransactionData.transactionNotes;
+        templateOnTop.previousAllocation = loanTransactionData.previousAllocation;
+        templateOnTop.reversed = loanTransactionData.reversed;
         templateOnTop.originalTransactionId = loanTransactionData.originalTransactionId;
         templateOnTop.reversalTransaction = loanTransactionData.reversalTransaction;
         templateOnTop.correctionDate = loanTransactionData.correctionDate;

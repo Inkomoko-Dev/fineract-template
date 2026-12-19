@@ -182,6 +182,7 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
                     } else {
                         loanTransaction.reverse();
                         loanTransaction.updateExternalId(null);
+                        newLoanTransaction.setOriginalTransactionId(loanTransaction.getId());
                         changedTransactionDetail.getNewTransactionMappings().put(loanTransaction.getId(), newLoanTransaction);
                     }
                 }
