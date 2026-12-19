@@ -25,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.configuration.data.SMTPCredentialsData;
 import org.apache.fineract.infrastructure.configuration.service.ExternalServicesPropertiesReadPlatformService;
 import org.apache.fineract.infrastructure.core.domain.EmailDetail;
+import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.mail.javamail.JavaMailSenderImpl;
@@ -35,6 +36,12 @@ import org.springframework.stereotype.Service;
 @Slf4j
 public class GmailBackedPlatformEmailService implements PlatformEmailService {
 
+    /**
+     * The value application.properties ships for CBS_ENVIRONMENT_LINK. While it is still in place the environment has not
+     * been configured, and an invitation would send new users a link they cannot open.
+     */
+    static final String UNCONFIGURED_DEFAULT_LINK = "http://localhost:8443";
+
     private final ExternalServicesPropertiesReadPlatformService externalServicesReadPlatformService;
     private final String cbsEnvironmentLink;
 
@@ -43,6 +50,15 @@ public class GmailBackedPlatformEmailService implements PlatformEmailService {
             @Value("${CBS_ENVIRONMENT_LINK}") final String cbsEnvironmentLink) {
         this.externalServicesReadPlatformService = externalServicesReadPlatformService;
         this.cbsEnvironmentLink = cbsEnvironmentLink;
+        if (!isConfigured(cbsEnvironmentLink)) {
+            log.warn("CBS_ENVIRONMENT_LINK is not set (value '{}'). User invitations will be refused and hook e-mails will carry this"
+                    + " link until it is set to this environment's address.", cbsEnvironmentLink);
+        }
+    }
+
+    /** Whether the link is set to a real address: not blank and not the shipped default. */
+    static boolean isConfigured(final String link) {
+        return link != null && !link.isBlank() && !UNCONFIGURED_DEFAULT_LINK.equalsIgnoreCase(link.strip().replaceAll("/+$", ""));
     }
 
     @Override
@@ -59,8 +75,11 @@ public class GmailBackedPlatformEmailService implements PlatformEmailService {
      */
     public static String invitationHtml(final String contactName, final String username, final String unencodedPassword,
             final String accessLink) {
-        if (accessLink == null || accessLink.isBlank()) {
-            throw new IllegalStateException("CBS environment link is not configured");
+        if (!isConfigured(accessLink)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.cbs.environment.link.not.configured",
+                    "The invitation was not sent and the user was not created: CBS_ENVIRONMENT_LINK is not set to this environment's"
+                            + " address (current value '" + accessLink + "').",
+                    accessLink);
         }
         final StringBuilder builder = new StringBuilder();
         builder.append("<html>").append("<body>").append("<p>Dear <strong>").append(contactName).append("</strong>,</p>")
