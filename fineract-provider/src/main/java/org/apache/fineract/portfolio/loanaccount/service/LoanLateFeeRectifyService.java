@@ -53,6 +53,7 @@ import org.apache.fineract.portfolio.common.domain.PeriodFrequencyType;
 import org.apache.fineract.portfolio.loanaccount.data.LoanTransactionEnumData;
 import org.apache.fineract.portfolio.loanaccount.domain.ChangedTransactionDetail;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanCharge;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanChargePaidBy;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanRepaymentScheduleInstallment;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanRepositoryWrapper;
@@ -376,6 +377,17 @@ public class LoanLateFeeRectifyService {
         return reversed;
     }
 
+    private static LocalDate latestActivePenaltyDate(final Loan loan) {
+        LocalDate latest = null;
+        for (final LoanCharge charge : loan.charges()) {
+            if (charge.isActive() && charge.isPenaltyCharge() && !charge.isWaived() && charge.getDueLocalDate() != null
+                    && (latest == null || charge.getDueLocalDate().isAfter(latest))) {
+                latest = charge.getDueLocalDate();
+            }
+        }
+        return latest;
+    }
+
     private static BigDecimal nullIfZero(final BigDecimal value) {
         return value == null || value.signum() == 0 ? null : value;
     }
@@ -394,24 +406,45 @@ public class LoanLateFeeRectifyService {
     }
 
     /**
-     * Map a charge/posting date onto the overdue installment (due on or before that date), not the next one.
+     * The schedule row a charge dated {@code chargeDate} belongs to, the way the loan engine places it
+     * ({@code LoanRepaymentScheduleProcessingWrapper}): the row whose period, after the previous row's due date (the
+     * disbursement date for the first) up to and including its own due date, contains the date. Rows added for penalties
+     * after the last due date count too. Rectify used to take the row due on or before the date, so after rectify the
+     * schedule disagreed with the next replay, and an installment could show as completed with its penalty unpaid.
      */
-    private Long findScheduleId(final Long loanId, final LocalDate dueDate) {
-        if (dueDate == null) {
+    private Long findScheduleId(final Long loanId, final LocalDate chargeDate) {
+        if (chargeDate == null) {
             return null;
         }
-        final List<Long> scheduleIds = this.jdbcTemplate.queryForList(
-                "select id from m_loan_repayment_schedule where loan_id = ? and recalculated_interest_component = 0"
-                        + " and duedate <= ? order by duedate desc, installment desc limit 1",
-                Long.class, loanId, dueDate);
-        if (!scheduleIds.isEmpty()) {
-            return scheduleIds.get(0);
+        final LocalDate disbursedOn = this.jdbcTemplate.query(
+                "select coalesce(disbursedon_date, expected_disbursedon_date) as disbursed from m_loan where id = ?",
+                rs -> rs.next() ? JdbcSupport.getLocalDate(rs, "disbursed") : null, loanId);
+        final List<ScheduleRow> rows = this.jdbcTemplate.query(
+                "select id, duedate from m_loan_repayment_schedule where loan_id = ? order by installment",
+                (rs, rowNum) -> new ScheduleRow(rs.getLong("id"), JdbcSupport.getLocalDate(rs, "duedate")), loanId);
+        return scheduleRowForChargeDate(rows, disbursedOn, chargeDate);
+    }
+
+    record ScheduleRow(Long id, LocalDate dueDate) {}
+
+    /**
+     * Pure part of {@link #findScheduleId}. A date after the last due date falls on the last row, as before; the replay
+     * adds a row for it first (see {@link LoanDailyLateFeeService#addInstallmentIfPenaltyAppliedAfterLastDueDate}).
+     */
+    static Long scheduleRowForChargeDate(final List<ScheduleRow> rowsInInstallmentOrder, final LocalDate disbursedOn,
+            final LocalDate chargeDate) {
+        if (rowsInInstallmentOrder.isEmpty()) {
+            return null;
         }
-        final List<Long> fallback = this.jdbcTemplate.queryForList(
-                "select id from m_loan_repayment_schedule where loan_id = ? and recalculated_interest_component = 0"
-                        + " and duedate >= ? order by duedate, installment limit 1",
-                Long.class, loanId, dueDate);
-        return fallback.isEmpty() ? null : fallback.get(0);
+        LocalDate periodStart = disbursedOn;
+        for (final ScheduleRow row : rowsInInstallmentOrder) {
+            if ((periodStart == null || chargeDate.isAfter(periodStart)) && !chargeDate.isAfter(row.dueDate())) {
+                return row.id();
+            }
+            periodStart = row.dueDate();
+        }
+        return chargeDate.isAfter(periodStart) ? rowsInInstallmentOrder.get(rowsInInstallmentOrder.size() - 1).id()
+                : rowsInInstallmentOrder.get(0).id();
     }
 
     /**
@@ -599,6 +632,9 @@ public class LoanLateFeeRectifyService {
             // reach the GL. Before this, neither did.
             final List<Long> existingTransactionIds = new ArrayList<>(loan.findExistingTransactionIds());
             final List<Long> existingReversedTransactionIds = new ArrayList<>(loan.findExistingReversedTransactionIds());
+            // As the penalty job does: a penalty dated after the last due date gets a row of its own before the replay,
+            // or the replay leaves it off the schedule.
+            LoanDailyLateFeeService.addInstallmentIfPenaltyAppliedAfterLastDueDate(loan, latestActivePenaltyDate(loan));
             final ChangedTransactionDetail changedTransactionDetail = loan.reprocessTransactions();
             if (changedTransactionDetail != null) {
                 for (final Map.Entry<Long, LoanTransaction> mapEntry : changedTransactionDetail.getNewTransactionMappings()
