@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.junit.jupiter.api.Test;
 
 class GmailBackedPlatformEmailServiceTest {
@@ -37,7 +38,26 @@ class GmailBackedPlatformEmailServiceTest {
 
     @Test
     void invitationRefusesABlankLink() {
-        assertThrows(IllegalStateException.class,
+        assertThrows(GeneralPlatformDomainRuleException.class,
                 () -> GmailBackedPlatformEmailService.invitationHtml("Amina", "amina", "secret", " "));
+        assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> GmailBackedPlatformEmailService.invitationHtml("Amina", "amina", "secret", null));
+    }
+
+    /** The shipped default in application.properties means the environment was never configured. */
+    @Test
+    void invitationRefusesTheShippedLocalhostDefault() {
+        final GeneralPlatformDomainRuleException error = assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> GmailBackedPlatformEmailService.invitationHtml("Amina", "amina", "secret", "http://localhost:8443"));
+        assertTrue(error.getDefaultUserMessage().contains("CBS_ENVIRONMENT_LINK"));
+        assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> GmailBackedPlatformEmailService.invitationHtml("Amina", "amina", "secret", "HTTP://LOCALHOST:8443/"));
+    }
+
+    @Test
+    void aTestEnvironmentOnAnotherLocalAddressIsStillAllowed() {
+        assertTrue(GmailBackedPlatformEmailService.isConfigured("http://localhost:8082"));
+        assertTrue(GmailBackedPlatformEmailService.isConfigured("https://cbs.inkomoko.com"));
+        assertFalse(GmailBackedPlatformEmailService.isConfigured("http://localhost:8443"));
     }
 }
