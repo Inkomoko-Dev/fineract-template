@@ -19,6 +19,8 @@
 package org.apache.fineract.portfolio.loanaccount.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -42,6 +44,7 @@ import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
 import org.apache.fineract.infrastructure.configuration.domain.ConfigurationDomainService;
 import org.apache.fineract.infrastructure.core.api.JsonCommand;
 import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant;
+import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
@@ -65,6 +68,7 @@ class OverdueChargePerInstallmentRuleTest {
     private LoanWritePlatformServiceJpaRepositoryImpl service;
     private LoanReadPlatformService loanReadPlatformService;
     private LoanDailyLateFeeService loanDailyLateFeeService;
+    private LoanChargeReadPlatformService loanChargeReadPlatformService;
     private Loan loan;
 
     @BeforeEach
@@ -79,6 +83,9 @@ class OverdueChargePerInstallmentRuleTest {
         this.loan = mock(Loan.class);
         ReflectionTestUtils.setField(this.service, "loanReadPlatformService", this.loanReadPlatformService);
         ReflectionTestUtils.setField(this.service, "loanDailyLateFeeService", this.loanDailyLateFeeService);
+        // Rectified loan (no flat late fees left) unless a test says otherwise.
+        this.loanChargeReadPlatformService = mock(LoanChargeReadPlatformService.class);
+        ReflectionTestUtils.setField(this.service, "loanChargeReadPlatformService", this.loanChargeReadPlatformService);
         ReflectionTestUtils.setField(this.service, "configurationDomainService", configurationDomainService);
         ReflectionTestUtils.setField(this.service, "fromApiJsonHelper", new FromJsonHelper());
     }
@@ -161,6 +168,39 @@ class OverdueChargePerInstallmentRuleTest {
 
         verify(this.service, never()).applyChargeToOverdueLoanInstallment(anyLong(), anyLong(), eq(2), any(), any(), anyList(),
                 anyList());
+    }
+
+    /**
+     * D4 (loan 432919): the old flat fees have no installment link, so the per-installment check cannot see them. Charging
+     * before rectify added 133.33 next to the flat 400 for December. The job must leave such a loan alone.
+     */
+    @Test
+    void loanStillHoldingFlatLateFeesIsNotChargedUntilRectified() {
+        when(this.loanReadPlatformService.retrieveLoanAccountWithOverdueInstallments(5L, Boolean.TRUE, LOAN_ID))
+                .thenReturn(List.of(overdue(3, "2026-12-10", null)));
+        when(this.loanChargeReadPlatformService.hasLateFeesAwaitingRectify(LOAN_ID)).thenReturn(true);
+
+        this.service.applyOverdueChargesForLoan(LOAN_ID, null);
+
+        verify(this.service, never()).applyChargeToOverdueLoanInstallment(anyLong(), anyLong(), any(), any(), any(), anyList(),
+                anyList());
+        verifyNoInteractions(this.loanDailyLateFeeService);
+    }
+
+    @Test
+    void perLoanPenaltyRunRefusesALoanAwaitingRectifyWithAClearMessage() {
+        final LoanAssembler loanAssembler = mock(LoanAssembler.class);
+        when(loanAssembler.assembleFrom(LOAN_ID)).thenReturn(this.loan);
+        when(this.loan.getId()).thenReturn(LOAN_ID);
+        ReflectionTestUtils.setField(this.service, "loanAssembler", loanAssembler);
+        when(this.loanChargeReadPlatformService.hasLateFeesAwaitingRectify(LOAN_ID)).thenReturn(true);
+
+        final GeneralPlatformDomainRuleException error = assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> this.service.runCloneJobForLoanPenalty(LOAN_ID));
+
+        assertEquals("error.msg.loan.late.fees.awaiting.rectify", error.getGlobalisationMessageCode());
+        assertTrue(error.getDefaultUserMessage().contains("rectifyLateFees"));
+        verify(this.service, never()).applyOverdueChargesForLoan(anyLong(), any());
     }
 
     private void stubCharge(final int period, final LoanOverdueDTO result) {

@@ -54,6 +54,8 @@ class PenaltyGraceDateTest {
             assertTrue(xml.contains("interest_cancelled_derived"));
             assertTrue(xml.contains("REPLACE(message, '{{totalDue}}', '{{currentInstallmentDue}}')"));
             assertTrue(xml.contains("message LIKE '%{{paymentDueDate}}%'"));
+            // The quoted amount keeps the thousands separator {{totalDue}} had.
+            assertTrue(xml.contains("'FORMAT(s.currentDue, IFNULL(oc.decimal_places, 2)) AS `currentInstallmentDue`'"));
         }
     }
 }

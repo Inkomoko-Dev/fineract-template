@@ -24,6 +24,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.jobs.annotation.CronTarget;
 import org.apache.fineract.infrastructure.jobs.service.JobName;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -39,8 +40,8 @@ import org.springframework.transaction.annotation.Transactional;
 @RequiredArgsConstructor
 public class LoanGlReversalIntegrityCheckService {
 
-    /** Covers a missed or late run of a daily schedule. */
-    static final int LOOKBACK_DAYS = 3;
+    /** Default look-back: covers a missed or late run of a daily schedule. */
+    static final int DEFAULT_LOOKBACK_DAYS = 3;
 
     private static final String NET = "sum(case when j.type_enum = 2 then j.amount else -j.amount end)";
 
@@ -62,11 +63,19 @@ public class LoanGlReversalIntegrityCheckService {
 
     private final JdbcTemplate jdbcTemplate;
 
+    /** {@code fineract.loan.gl-reversal-check.lookback-days}; values below 1 fall back to the default. */
+    @Value("${fineract.loan.gl-reversal-check.lookback-days:" + DEFAULT_LOOKBACK_DAYS + "}")
+    private int lookbackDays = DEFAULT_LOOKBACK_DAYS;
+
     @CronTarget(jobName = JobName.CHECK_LOAN_GL_REVERSAL_INTEGRITY)
     @Transactional
     public void checkRecentReversals() {
-        final LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
-        final LocalDateTime since = now.minusDays(LOOKBACK_DAYS);
+        checkReversalsSince(LocalDateTime.now(ZoneOffset.UTC));
+    }
+
+    /** Checks reversals from {@code now} minus the look-back; package-private for tests. */
+    void checkReversalsSince(final LocalDateTime now) {
+        final LocalDateTime since = now.minusDays(effectiveLookbackDays());
         final int reversed = this.jdbcTemplate.update(REVERSED_SQL, now, since);
         final int pairs = this.jdbcTemplate.update(REVERSAL_PAIR_SQL, now, since);
         if (reversed + pairs > 0) {
@@ -75,5 +84,9 @@ public class LoanGlReversalIntegrityCheckService {
         } else {
             log.info("Loan GL reversal check: every loan reversal since {} nets to zero per office and account", since);
         }
+    }
+
+    int effectiveLookbackDays() {
+        return this.lookbackDays >= 1 ? this.lookbackDays : DEFAULT_LOOKBACK_DAYS;
     }
 }
