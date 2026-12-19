@@ -941,7 +941,8 @@ public class LoanCharge extends AbstractPersistableCustom {
 
     public void updateAmount(final BigDecimal amount) {
         this.amount = amount;
-        calculateOutstanding();
+        // Loan.addLoanCharge rebuilds an overdue-installment charge from its outstanding amount, so keep it in step.
+        this.amountOutstanding = calculateOutstanding();
     }
 
     public LoanInstallmentCharge getUnpaidInstallmentLoanCharge() {

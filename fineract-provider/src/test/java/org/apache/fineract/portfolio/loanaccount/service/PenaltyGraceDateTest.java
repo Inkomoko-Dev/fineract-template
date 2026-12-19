@@ -30,18 +30,37 @@ import org.junit.jupiter.api.Test;
 class PenaltyGraceDateTest {
 
     @Test
-    void dueOnThe15thWithFiveFreeDaysIsChargedOnThe21st() {
+    void dueOnThe15thWithFiveFreeDaysFirstPostsOnThe21st() {
         LocalDate due = LocalDate.of(2026, 11, 15);
         assertEquals(LocalDate.of(2026, 11, 21), LoanLateFeeRectifyService.firstPenaltyDateAfterGrace(due, 5));
     }
 
     @Test
-    void theFiveDaysAfterTheDueDateAreNotTheChargeDate() {
+    void theFiveFreeDaysAreNotThePostingDay() {
         LocalDate due = LocalDate.of(2026, 11, 15);
-        LocalDate chargeDate = LoanLateFeeRectifyService.firstPenaltyDateAfterGrace(due, 5);
+        LocalDate postingDay = LoanLateFeeRectifyService.firstPenaltyDateAfterGrace(due, 5);
         for (int day = 16; day <= 20; day++) {
-            assertNotEquals(LocalDate.of(2026, 11, day), chargeDate);
+            assertNotEquals(LocalDate.of(2026, 11, day), postingDay);
         }
+    }
+
+    @Test
+    void feeIsDatedDueDatePlusFiveLikeTheChargesAlreadyStored() {
+        // Production settings: penalty-wait-period 5, grace-on-penalty-posting 5. Loan 405324 installment 1 was due
+        // 2025-05-04 and its 2% fee is dated 2025-05-09; every first-month 2% fee on the snapshot is dated due + 5.
+        LocalDate due = LocalDate.of(2025, 5, 4);
+        long offset = LoanLateFeeRectifyService.penaltyChargeDateOffset(5, 5);
+        assertEquals(1L, offset);
+        assertEquals(LocalDate.of(2025, 5, 9), LoanLateFeeRectifyService.firstPenaltyDateAfterGrace(due, 5).minusDays(offset));
+    }
+
+    @Test
+    void chargeDateOffsetFollowsTheProductionFormula() {
+        // penalty-wait + 1 - grace-on-penalty-posting, never below 1 (inkomoko-prod-bkp21092026).
+        assertEquals(6L, LoanLateFeeRectifyService.penaltyChargeDateOffset(5, 0));
+        assertEquals(3L, LoanLateFeeRectifyService.penaltyChargeDateOffset(5, 3));
+        assertEquals(1L, LoanLateFeeRectifyService.penaltyChargeDateOffset(0, 5));
+        assertEquals(1L, LoanLateFeeRectifyService.penaltyChargeDateOffset(5, 10));
     }
 
     @Test

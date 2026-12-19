@@ -144,6 +144,14 @@ public class LoanDailyLateFeeService {
         }
     }
 
+    /**
+     * How much more automatic late fee the loan can take: the disbursed principal less every active penalty already on
+     * the loan, never below zero. Used by the overdue penalty job (CGLT-852), which keeps the cap the daily engine had.
+     */
+    public BigDecimal remainingPenaltyCap(final Loan loan) {
+        return penaltyCap(loan).subtract(calculateTotalActivePenaltyChargesCharged(loan)).max(BigDecimal.ZERO);
+    }
+
     private BigDecimal penaltyCap(final Loan loan) {
         BigDecimal disbursedPrincipal = loan.getDisbursedAmount();
         if (disbursedPrincipal == null || disbursedPrincipal.compareTo(BigDecimal.ZERO) <= 0) {
