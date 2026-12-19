@@ -37,6 +37,7 @@ import org.springframework.stereotype.Component;
 public class EarlyPaymentInterestCancellationPolicyInitializer {
 
     static final String PROPERTY = "fineract.loan.early-payment.proportional-cancellation-from";
+    static final String KEEP_FIRST_DISCOUNT_PROPERTY = "fineract.loan.early-payment.keep-first-discount-from";
 
     private final Environment environment;
 
@@ -47,16 +48,25 @@ public class EarlyPaymentInterestCancellationPolicyInitializer {
         log.info("CGLT-819 proportional early-payment interest cancellation applies from: {}",
                 EarlyPaymentInterestCancellationPolicy.getProportionalCancellationFrom() == null ? "not configured (off)"
                         : EarlyPaymentInterestCancellationPolicy.getProportionalCancellationFrom());
+        EarlyPaymentInterestCancellationPolicy.setKeepFirstDiscountFrom(parse(KEEP_FIRST_DISCOUNT_PROPERTY,
+                environment.getProperty(KEEP_FIRST_DISCOUNT_PROPERTY)));
+        log.info("CGLT-819 replays keep the early-payment discount of payments first entered from: {}",
+                EarlyPaymentInterestCancellationPolicy.getKeepFirstDiscountFrom() == null ? "not configured (off)"
+                        : EarlyPaymentInterestCancellationPolicy.getKeepFirstDiscountFrom());
     }
 
     static LocalDate parse(final String value) {
+        return parse(PROPERTY, value);
+    }
+
+    static LocalDate parse(final String property, final String value) {
         if (StringUtils.isBlank(value)) {
             return null;
         }
         try {
             return LocalDate.parse(value.trim());
         } catch (DateTimeParseException e) {
-            log.error("Ignoring {}='{}': expected an ISO date such as 2027-01-01. The new rule stays off.", PROPERTY, value);
+            log.error("Ignoring {}='{}': expected an ISO date such as 2027-01-01. The rule stays off.", property, value);
             return null;
         }
     }

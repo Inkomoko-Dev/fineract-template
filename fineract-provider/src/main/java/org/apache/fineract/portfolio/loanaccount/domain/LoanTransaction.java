@@ -48,6 +48,7 @@ import org.apache.fineract.organisation.office.domain.Office;
 import org.apache.fineract.portfolio.account.data.AccountTransferData;
 import org.apache.fineract.portfolio.loanaccount.data.LoanTransactionData;
 import org.apache.fineract.portfolio.loanaccount.data.LoanTransactionEnumData;
+import org.apache.fineract.portfolio.loanaccount.domain.transactionprocessor.EarlyPaymentInterestCancellationPolicy;
 import org.apache.fineract.portfolio.loanproduct.service.LoanEnumerations;
 import org.apache.fineract.portfolio.paymentdetail.data.PaymentDetailData;
 import org.apache.fineract.portfolio.paymentdetail.domain.PaymentDetail;
@@ -80,6 +81,11 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
 
     @Column(name = "submitted_on_date", nullable = false)
     private LocalDate submittedOnDate;
+
+    // CGLT-819: the day the payment was first entered. A replay saves a new copy dated today, so the copy carries the
+    // original's date. Null on a row that was never replayed: its own submitted date is the first one.
+    @Column(name = "first_submitted_on_date", nullable = true)
+    private LocalDate firstSubmittedOnDate;
 
     @Column(name = "amount", scale = 6, precision = 19, nullable = false)
     private BigDecimal amount;
@@ -302,6 +308,7 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
         copy.originalTxnId = loanTransaction.originalTxnId;
         copy.reversalTransaction = loanTransaction.reversalTransaction;
         copy.correctionDate = loanTransaction.correctionDate;
+        copy.firstSubmittedOnDate = loanTransaction.getFirstSubmittedOnDate();
         if (loanTransaction.isInterestWaiver()) {
             copy.unrecognizedIncomePortion = impliedUnrecognizedInterest(loanTransaction);
         }
@@ -1105,6 +1112,19 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
 
     public LocalDate getSubmittedOnDate() {
         return submittedOnDate;
+    }
+
+    /**
+     * CGLT-819: the day this payment was first entered, kept through replays. Early-payment interest earned is measured
+     * with the accruals booked by then, so a replay gives the discount the payment got when it was posted.
+     */
+    public LocalDate getFirstSubmittedOnDate() {
+        return this.firstSubmittedOnDate != null ? this.firstSubmittedOnDate : this.submittedOnDate;
+    }
+
+    /** CGLT-819: see {@link EarlyPaymentInterestCancellationPolicy#earnedInterestKnownOn}. */
+    public LocalDate getEarlyPaymentInterestKnownOn() {
+        return EarlyPaymentInterestCancellationPolicy.earnedInterestKnownOn(getFirstSubmittedOnDate());
     }
 
     public void updateTransactionDate(final LocalDate transactionDate) {

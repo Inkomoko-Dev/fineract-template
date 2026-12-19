@@ -380,7 +380,7 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
                         // CGLT-819: from the configured cutoff, save only the unearned interest on the share paid early.
                         // Waivers, charge payments and loans past maturity keep the existing advance handler.
                         if (loanTransaction.isNotWaiver() && !loanTransaction.isChargePayment()
-                                && !currentInstallment.isLoanPastMaturity()
+                                && !currentInstallment.isLoanPastMaturityFor(loanTransaction)
                                 && EarlyPaymentInterestCancellationPolicy.isProportionalCancellation(transactionDate)) {
                             transactionAmountUnprocessed = handleProportionalEarlyPayment(currentInstallment, installments,
                                     loanTransaction, transactionAmountUnprocessed, transactionMappings);

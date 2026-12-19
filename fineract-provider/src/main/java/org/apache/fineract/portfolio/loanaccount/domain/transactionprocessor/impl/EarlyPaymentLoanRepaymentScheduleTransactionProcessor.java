@@ -48,7 +48,7 @@ public class EarlyPaymentLoanRepaymentScheduleTransactionProcessor extends Abstr
         // CGLT-562: once a loan is past its maturity date nothing is genuinely "in advance" any more - every period
         // has run and its interest is fully earned. Replaying history (e.g. after a disbursement-charge edit) through
         // the prepayment handler would retro-forgo interest the borrower already paid, so use the on-time handler.
-        if (currentInstallment.isLoanPastMaturity()) {
+        if (currentInstallment.isLoanPastMaturityFor(loanTransaction)) {
             return handleTransactionThatIsOnTimePaymentOfInstallment(currentInstallment, loanTransaction, paymentInAdvance,
                     transactionMappings);
         }
@@ -92,7 +92,8 @@ public class EarlyPaymentLoanRepaymentScheduleTransactionProcessor extends Abstr
             feeChargesPortion = currentInstallment.payFeeChargesComponent(transactionDate, transactionAmountRemaining);
             transactionAmountRemaining = transactionAmountRemaining.minus(feeChargesPortion);
 
-            interestPortion = currentInstallment.payAccruedInterestComponentAndCancelUnearned(transactionDate, transactionAmountRemaining);
+            interestPortion = currentInstallment.payAccruedInterestComponentAndCancelUnearned(transactionDate,
+                    loanTransaction.getEarlyPaymentInterestKnownOn(), transactionAmountRemaining);
             transactionAmountRemaining = transactionAmountRemaining.minus(interestPortion);
 
             principalPortion = currentInstallment.payPrincipalComponent(transactionDate, transactionAmountRemaining);
@@ -114,7 +115,8 @@ public class EarlyPaymentLoanRepaymentScheduleTransactionProcessor extends Abstr
                             && transactionAmountRemaining.isGreaterThanZero()) {
 
                         // For future installments, cancel all interest (none has accrued)
-                        futureInstallment.payAccruedInterestComponentAndCancelUnearned(transactionDate, Money.zero(currency));
+                        futureInstallment.payAccruedInterestComponentAndCancelUnearned(transactionDate,
+                                loanTransaction.getEarlyPaymentInterestKnownOn(), Money.zero(currency));
 
                         // Pay principal from future installments
                         Money futurePrincipalPortion = futureInstallment.payPrincipalComponent(transactionDate, transactionAmountRemaining);

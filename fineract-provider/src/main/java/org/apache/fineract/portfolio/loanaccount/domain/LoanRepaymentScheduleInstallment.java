@@ -229,6 +229,25 @@ public final class LoanRepaymentScheduleInstallment extends AbstractAuditableCus
         return maturityDate != null && DateUtils.getBusinessLocalDate().isAfter(maturityDate);
     }
 
+    /**
+     * CGLT-819: {@link #isLoanPastMaturity()} for one payment. A payment that keeps the discount it got when first
+     * entered (see {@code EarlyPaymentInterestCancellationPolicy.earnedInterestKnownOn}) cannot have interest
+     * retro-written-off by a replay, so for it the loan is past maturity only if the payment itself is dated after
+     * maturity. Without this, replaying a matured loan took away every discount its early payments had been given.
+     */
+    public boolean isLoanPastMaturityFor(final LoanTransaction loanTransaction) {
+        if (loanTransaction == null || loanTransaction.getEarlyPaymentInterestKnownOn() == null) {
+            return isLoanPastMaturity();
+        }
+        final Loan owningLoan = getLoan();
+        if (owningLoan == null) {
+            return false;
+        }
+        final LocalDate maturityDate = owningLoan.getMaturityDate() != null ? owningLoan.getMaturityDate()
+                : owningLoan.getExpectedMaturityDate();
+        return maturityDate != null && loanTransaction.getTransactionDate().isAfter(maturityDate);
+    }
+
     public Integer getInstallmentNumber() {
         return this.installmentNumber;
     }
@@ -502,12 +521,22 @@ public final class LoanRepaymentScheduleInstallment extends AbstractAuditableCus
 
     // CGLT-658: pay only interest earned to date; cancel the future unaccrued remainder (no GL impact).
     public Money payAccruedInterestComponentAndCancelUnearned(final LocalDate transactionDate, final Money transactionAmountRemaining) {
+        return payAccruedInterestComponentAndCancelUnearned(transactionDate, null, transactionAmountRemaining);
+    }
+
+    /**
+     * CGLT-819: as above, counting as already recognised only the accruals dated on or before {@code firstSubmittedOn},
+     * the day the payment was first entered. A replay then gives an early payment the discount it got when posted; the
+     * accruals booked later, up to the due date, no longer count as earned. Null keeps the installment's accrued total.
+     */
+    public Money payAccruedInterestComponentAndCancelUnearned(final LocalDate transactionDate, final LocalDate firstSubmittedOn,
+            final Money transactionAmountRemaining) {
 
         final MonetaryCurrency currency = transactionAmountRemaining.getCurrency();
         Money interestPortionOfTransaction = Money.zero(currency);
 
-        final Money interestPayable = getInterestPayableOnEarlySettlement(currency, transactionDate);
-        final Money cancellableInterest = getCancellableFutureInterest(currency, transactionDate);
+        final Money interestPayable = getInterestPayableOnEarlySettlement(currency, transactionDate, firstSubmittedOn);
+        final Money cancellableInterest = interestOutstandingLess(currency, interestPayable);
 
         if (transactionAmountRemaining.isGreaterThanOrEqualTo(interestPayable)) {
             this.interestPaid = getInterestPaid(currency).plus(interestPayable).getAmount();
@@ -535,9 +564,15 @@ public final class LoanRepaymentScheduleInstallment extends AbstractAuditableCus
     // Interest payable on early settlement: greater of pro-rata earned and interest already accrued to the GL.
     // Left as is for repayments before the CGLT-819 cutoff, so replaying them gives the result they have today.
     public Money getInterestPayableOnEarlySettlement(final MonetaryCurrency currency, final LocalDate asOfDate) {
+        return getInterestPayableOnEarlySettlement(currency, asOfDate, null);
+    }
+
+    private Money getInterestPayableOnEarlySettlement(final MonetaryCurrency currency, final LocalDate asOfDate,
+            final LocalDate recognisedBy) {
         final Money interestOutstanding = getInterestOutstanding(currency);
         final Money proRataEarned = calculateAccruedInterestToDate(currency, asOfDate);
-        final Money recognisedInGl = getAccruedInterestOutstanding(currency);
+        final Money recognisedInGl = recognisedBy == null ? getAccruedInterestOutstanding(currency)
+                : getAccruedInterestOutstandingAsOf(currency, recognisedBy);
         final Money payable = recognisedInGl.isGreaterThan(proRataEarned) ? recognisedInGl : proRataEarned;
         if (payable.isLessThanZero()) {
             return Money.zero(currency);
@@ -546,7 +581,11 @@ public final class LoanRepaymentScheduleInstallment extends AbstractAuditableCus
     }
 
     public Money getCancellableFutureInterest(final MonetaryCurrency currency, final LocalDate asOfDate) {
-        final Money cancellable = getInterestOutstanding(currency).minus(getInterestPayableOnEarlySettlement(currency, asOfDate));
+        return interestOutstandingLess(currency, getInterestPayableOnEarlySettlement(currency, asOfDate));
+    }
+
+    private Money interestOutstandingLess(final MonetaryCurrency currency, final Money interestPayable) {
+        final Money cancellable = getInterestOutstanding(currency).minus(interestPayable);
         return cancellable.isLessThanZero() ? Money.zero(currency) : cancellable;
     }
 
