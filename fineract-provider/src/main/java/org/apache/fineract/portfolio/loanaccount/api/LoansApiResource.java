@@ -1078,9 +1078,6 @@ public class LoansApiResource {
         } else if (is(commandParam, "rectifyLateFees")) {
             final CommandWrapper commandRequest = builder.rectifyLateFees(loanId).build();
             result = this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
-        } else if (is(commandParam, "replayHistory")) {
-            final CommandWrapper commandRequest = builder.replayLoanHistory(loanId).build();
-            result = this.commandsSourceWritePlatformService.logCommandSource(commandRequest);
         }
 
         else if (is(commandParam, "withdrawalFromRedraw")) {

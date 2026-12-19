@@ -31,17 +31,10 @@ import java.time.LocalDate;
  * <p>
  * Repayment processors are created with {@code new} in many places, so the cutoff is held here and set once at
  * start-up from {@code fineract.loan.early-payment.proportional-cancellation-from}.
- * <p>
- * Past discounts: under the earlier rule, a replay counted interest accrued after a payment as already earned and
- * shrank the discount the payment had been given. A payment first entered on or after
- * {@code fineract.loan.early-payment.keep-first-discount-from} (the day early-payment cancellation went live on
- * production, 8 Oct 2026) keeps on replay the discount it got when entered: only accruals dated by then count. A payment
- * entered earlier got no discount when it was entered and replays as before, so no discount is created for it.
  */
 public final class EarlyPaymentInterestCancellationPolicy {
 
     private static volatile LocalDate proportionalCancellationFrom;
-    private static volatile LocalDate keepFirstDiscountFrom;
 
     private EarlyPaymentInterestCancellationPolicy() {}
 
@@ -56,23 +49,5 @@ public final class EarlyPaymentInterestCancellationPolicy {
 
     public static void setProportionalCancellationFrom(final LocalDate cutoff) {
         proportionalCancellationFrom = cutoff;
-    }
-
-    /**
-     * The date whose accruals count as already earned when the earlier rule replays a payment first entered on
-     * {@code firstSubmittedOn}: that date itself from {@link #getKeepFirstDiscountFrom()} on, otherwise null (every
-     * accrual counts, as before).
-     */
-    public static LocalDate earnedInterestKnownOn(final LocalDate firstSubmittedOn) {
-        final LocalDate from = keepFirstDiscountFrom;
-        return from != null && firstSubmittedOn != null && !firstSubmittedOn.isBefore(from) ? firstSubmittedOn : null;
-    }
-
-    public static LocalDate getKeepFirstDiscountFrom() {
-        return keepFirstDiscountFrom;
-    }
-
-    public static void setKeepFirstDiscountFrom(final LocalDate from) {
-        keepFirstDiscountFrom = from;
     }
 }

@@ -67,7 +67,7 @@ public class CreocoreLoanRepaymentScheduleTransactionProcessor extends AbstractL
         // CGLT-562: once a loan is past its maturity date nothing is genuinely "in advance" any more - every period
         // has run and its interest is fully earned. Replaying history (e.g. after a disbursement-charge edit) through
         // the prepayment handler would retro-forgo interest the borrower already paid, so use the on-time handler.
-        if (currentInstallment.isLoanPastMaturityFor(loanTransaction)) {
+        if (currentInstallment.isLoanPastMaturity()) {
             return handleTransactionThatIsOnTimePaymentOfInstallment(currentInstallment, loanTransaction, paymentInAdvance,
                     transactionMappings);
         }
@@ -108,8 +108,7 @@ public class CreocoreLoanRepaymentScheduleTransactionProcessor extends AbstractL
         transactionAmountRemaining = transactionAmountRemaining.minus(feeChargesPortion);
 
         // Pay ONLY earned interest and cancel the unearned remainder for this installment
-        interestPortion = currentInstallment.payAccruedInterestComponentAndCancelUnearned(transactionDate,
-                loanTransaction.getEarlyPaymentInterestKnownOn(), transactionAmountRemaining);
+        interestPortion = currentInstallment.payAccruedInterestComponentAndCancelUnearned(transactionDate, transactionAmountRemaining);
         transactionAmountRemaining = transactionAmountRemaining.minus(interestPortion);
 
         // Pay principal with remaining amount
@@ -131,8 +130,7 @@ public class CreocoreLoanRepaymentScheduleTransactionProcessor extends AbstractL
                         && transactionAmountRemaining.isGreaterThanZero()) {
 
                     // For future installments, cancel all interest (none has accrued)
-                    futureInstallment.payAccruedInterestComponentAndCancelUnearned(transactionDate,
-                            loanTransaction.getEarlyPaymentInterestKnownOn(), Money.zero(currency));
+                    futureInstallment.payAccruedInterestComponentAndCancelUnearned(transactionDate, Money.zero(currency));
 
                     // Pay principal from future installments
                     Money futurePrincipalPortion = futureInstallment.payPrincipalComponent(transactionDate, transactionAmountRemaining);

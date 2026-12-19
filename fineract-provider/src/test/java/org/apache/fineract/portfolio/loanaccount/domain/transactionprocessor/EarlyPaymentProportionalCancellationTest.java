@@ -65,7 +65,6 @@ class EarlyPaymentProportionalCancellationTest {
     private RoundingMode originalRoundingMode;
     private MathContext originalMathContext;
     private LocalDate originalCutoff;
-    private LocalDate originalKeepFrom;
 
     @BeforeEach
     void setUp() {
@@ -76,14 +75,12 @@ class EarlyPaymentProportionalCancellationTest {
         ThreadLocalContextUtil.setTenant(new FineractPlatformTenant(1L, "default", "Default", "Africa/Kigali", null));
         ThreadLocalContextUtil.setBusinessDates(new HashMap<>(Map.of(BusinessDateType.BUSINESS_DATE, FOUR_DAYS_EARLY)));
         originalCutoff = EarlyPaymentInterestCancellationPolicy.getProportionalCancellationFrom();
-        originalKeepFrom = EarlyPaymentInterestCancellationPolicy.getKeepFirstDiscountFrom();
         EarlyPaymentInterestCancellationPolicy.setProportionalCancellationFrom(LocalDate.of(2026, 9, 1));
     }
 
     @AfterEach
     void tearDown() {
         EarlyPaymentInterestCancellationPolicy.setProportionalCancellationFrom(originalCutoff);
-        EarlyPaymentInterestCancellationPolicy.setKeepFirstDiscountFrom(originalKeepFrom);
         ReflectionTestUtils.setField(MoneyHelper.class, "roundingMode", originalRoundingMode);
         ReflectionTestUtils.setField(MoneyHelper.class, "mathContext", originalMathContext);
         ThreadLocalContextUtil.clearTenant();
@@ -221,11 +218,9 @@ class EarlyPaymentProportionalCancellationTest {
     }
 
     @Test
-    void repaymentsBeforeTheCutoffKeepTheDiscountTheyWereFirstGivenOnReplay() {
-        // The earlier rule counts only accruals dated by the day the payment was first entered (10 Oct), so the 14 Oct
-        // accrual no longer undoes the cancellation it got then.
+    void repaymentsBeforeTheCutoffReplayAsTheyDoToday() {
+        // The earlier rule still treats the later accrual as recognised, exactly as production replays it now.
         EarlyPaymentInterestCancellationPolicy.setProportionalCancellationFrom(LocalDate.of(2026, 11, 1));
-        EarlyPaymentInterestCancellationPolicy.setKeepFirstDiscountFrom(LocalDate.of(2026, 10, 8));
         final Loan loan = mock(Loan.class);
         when(loan.getInterestAccruedBetween(any(), any())).thenReturn(Money.zero(RWF));
         final List<LoanRepaymentScheduleInstallment> schedule = schedule(loan);
@@ -233,7 +228,7 @@ class EarlyPaymentProportionalCancellationTest {
 
         pay(principalFirst(), schedule, "82500", FOUR_DAYS_EARLY);
 
-        assertAmount("1000", schedule.get(0).getInterestCancelled(RWF));
+        assertAmount("0", schedule.get(0).getInterestCancelled(RWF));
         assertAmount("0", schedule.get(0).getTotalOutstanding(RWF));
     }
 

@@ -3921,15 +3921,6 @@ public class CommandWrapperBuilder {
         return this;
     }
 
-    public CommandWrapperBuilder replayLoanHistory(final Long loanId) {
-        this.actionName = "REPLAYHISTORY";
-        this.entityName = "LOAN";
-        this.entityId = loanId;
-        this.loanId = loanId;
-        this.href = "/loans/" + loanId + "?command=replayHistory";
-        return this;
-    }
-
     public CommandWrapperBuilder applyStoredInstallmentPenalty() {
         this.actionName = "APPLYSTOREDPENALTY";
         this.entityName = "LOAN";
