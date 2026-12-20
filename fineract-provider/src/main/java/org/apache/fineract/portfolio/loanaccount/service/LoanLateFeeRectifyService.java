@@ -777,6 +777,7 @@ public class LoanLateFeeRectifyService {
     /**
      * Prefer the principal base already used by original (non-gap-fill) Overdue Fees on this installment; otherwise the
      * scheduled installment principal. Avoids using today's reduced outstanding, which understates historical fills.
+     * Each installment is charged on its own principal: the base of another installment's fee is never borrowed.
      */
     private BigDecimal resolveGapFillPrincipalBase(final RectifyContext ctx, final Long scheduleId,
             final BigDecimal principalAmount, final BigDecimal outstandingPrincipal) {
@@ -790,20 +791,17 @@ public class LoanLateFeeRectifyService {
                         + " order by lc.due_for_collection_as_of_date desc, lc.id desc",
                 BigDecimal.class, scheduleId, ctx.chargeDefinitionId, CHARGE_CALC_PERCENT_OF_AMOUNT,
                 GAP_FILL_EXTERNAL_ID_PREFIX + "%");
-        if (!existingBases.isEmpty() && existingBases.get(0) != null) {
-            return existingBases.get(0);
-        }
-        final List<BigDecimal> loanLevelBases = this.jdbcTemplate.queryForList(
-                "select lc.calculation_on_amount from m_loan_charge lc"
-                        + " where lc.loan_id = ? and lc.charge_id = ? and lc.is_active = 1 and lc.waived = 0"
-                        + " and lc.charge_calculation_enum = ? and lc.charge_time_enum = ?"
-                        + " and (lc.external_id is null or lc.external_id not like ?)"
-                        + " and coalesce(lc.calculation_on_amount, 0) > 0"
-                        + " order by lc.due_for_collection_as_of_date desc, lc.id desc limit 1",
-                BigDecimal.class, ctx.loanId, ctx.chargeDefinitionId, CHARGE_CALC_PERCENT_OF_AMOUNT, OVERDUE_INSTALLMENT,
-                GAP_FILL_EXTERNAL_ID_PREFIX + "%");
-        if (!loanLevelBases.isEmpty() && loanLevelBases.get(0) != null) {
-            return loanLevelBases.get(0);
+        return gapFillPrincipalBase(existingBases.isEmpty() ? null : existingBases.get(0), principalAmount, outstandingPrincipal);
+    }
+
+    /**
+     * The base for one installment's gap-fill fee, from that installment's own figures only: the base of its own earlier
+     * fee, else its scheduled principal, else its outstanding principal.
+     */
+    static BigDecimal gapFillPrincipalBase(final BigDecimal ownEarlierFeeBase, final BigDecimal principalAmount,
+            final BigDecimal outstandingPrincipal) {
+        if (ownEarlierFeeBase != null) {
+            return ownEarlierFeeBase;
         }
         if (principalAmount.compareTo(BigDecimal.ZERO) > 0) {
             return principalAmount;
