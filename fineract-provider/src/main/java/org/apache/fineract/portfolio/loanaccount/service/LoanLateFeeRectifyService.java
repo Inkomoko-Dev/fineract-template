@@ -498,17 +498,7 @@ public class LoanLateFeeRectifyService {
                         + " where loan_id = ?",
                 loanId);
 
-        final List<Map<String, Object>> activePenalties = this.jdbcTemplate.queryForList(
-                "select coalesce(lc.amount, 0) as amount,"
-                        + " coalesce(lc.amount_paid_derived, 0) as amount_paid,"
-                        + " coalesce(lc.amount_waived_derived, 0) as amount_waived,"
-                        + " coalesce(lc.amount_writtenoff_derived, 0) as amount_writtenoff,"
-                        + " lc.due_for_collection_as_of_date as due_date"
-                        + " from m_loan_charge lc"
-                        + " where lc.loan_id = ? and lc.is_penalty = 1 and lc.is_active = 1 and lc.waived = 0",
-                loanId);
-
-        for (final Map<String, Object> charge : activePenalties) {
+        for (final Map<String, Object> charge : loadActivePenaltyCharges(loanId)) {
             Long scheduleId = findScheduleId(loanId, toLocalDate(charge.get("due_date")));
             if (scheduleId == null) {
                 scheduleId = findLastScheduleId(loanId);
@@ -516,10 +506,11 @@ public class LoanLateFeeRectifyService {
             if (scheduleId == null) {
                 continue;
             }
-            final BigDecimal amount = nullToZero(toBigDecimal(charge.get("amount")));
-            final BigDecimal paid = nullToZero(toBigDecimal(charge.get("amount_paid")));
-            final BigDecimal waived = nullToZero(toBigDecimal(charge.get("amount_waived")));
-            final BigDecimal writtenOff = nullToZero(toBigDecimal(charge.get("amount_writtenoff")));
+            final PenaltyFigures figures = penaltyFigures(charge);
+            final BigDecimal amount = figures.amount();
+            final BigDecimal paid = figures.paid();
+            final BigDecimal waived = figures.waived();
+            final BigDecimal writtenOff = figures.writtenOff();
             this.jdbcTemplate.update(
                     "update m_loan_repayment_schedule set"
                             + " penalty_charges_amount = coalesce(penalty_charges_amount, 0) + ?,"
@@ -540,23 +531,63 @@ public class LoanLateFeeRectifyService {
     }
 
     /**
+     * Active penalty charges, fully waived ones included: a waived fee was still charged, so it stays in the loan's
+     * Original and Waived totals (CGLT-852). Leaving waived fees out dropped them from the Summary and Schedule.
+     */
+    private List<Map<String, Object>> loadActivePenaltyCharges(final Long loanId) {
+        return this.jdbcTemplate.queryForList(
+                "select coalesce(lc.amount, 0) as amount,"
+                        + " coalesce(lc.amount_paid_derived, 0) as amount_paid,"
+                        + " coalesce(lc.amount_waived_derived, 0) as amount_waived,"
+                        + " coalesce(lc.amount_writtenoff_derived, 0) as amount_writtenoff,"
+                        + " coalesce(lc.amount_outstanding_derived, 0) as amount_outstanding,"
+                        + " lc.waived as waived_flag,"
+                        + " lc.due_for_collection_as_of_date as due_date"
+                        + " from m_loan_charge lc"
+                        + " where lc.loan_id = ? and lc.is_penalty = 1 and lc.is_active = 1",
+                loanId);
+    }
+
+    record PenaltyFigures(BigDecimal amount, BigDecimal paid, BigDecimal waived, BigDecimal writtenOff, BigDecimal outstanding) {
+    }
+
+    private static PenaltyFigures penaltyFigures(final Map<String, Object> charge) {
+        return penaltyFigures(nullToZero(toBigDecimal(charge.get("amount"))), nullToZero(toBigDecimal(charge.get("amount_paid"))),
+                nullToZero(toBigDecimal(charge.get("amount_waived"))), nullToZero(toBigDecimal(charge.get("amount_writtenoff"))),
+                nullToZero(toBigDecimal(charge.get("amount_outstanding"))), flag(charge.get("waived_flag")));
+    }
+
+    /**
+     * Figures one penalty charge contributes to the Schedule and Summary. A fee flagged waived owes nothing: whatever
+     * was not paid or written off counts as waived, so the fee always balances (amount = paid + waived + written off)
+     * even where the stored waived figure is short or over. Other fees use their normalized stored figures.
+     */
+    static PenaltyFigures penaltyFigures(final BigDecimal amount, final BigDecimal paid, final BigDecimal storedWaived,
+            final BigDecimal writtenOff, final BigDecimal outstanding, final boolean waivedFlag) {
+        if (!waivedFlag) {
+            return new PenaltyFigures(amount, paid, storedWaived, writtenOff, outstanding);
+        }
+        final BigDecimal waived = amount.subtract(paid).subtract(writtenOff).max(BigDecimal.ZERO);
+        return new PenaltyFigures(amount, paid, waived, writtenOff, BigDecimal.ZERO);
+    }
+
+    /**
      * Write loan summary penalty columns from active charges (not only schedule), so Summary always matches Charges.
      */
     private Map<String, BigDecimal> writeLoanPenaltySummaryFromActiveCharges(final Long loanId) {
-        final Map<String, Object> sums = this.jdbcTemplate.queryForMap(
-                "select coalesce(sum(lc.amount), 0) as charged,"
-                        + " coalesce(sum(lc.amount_paid_derived), 0) as paid,"
-                        + " coalesce(sum(lc.amount_waived_derived), 0) as waived,"
-                        + " coalesce(sum(lc.amount_writtenoff_derived), 0) as writtenoff,"
-                        + " coalesce(sum(lc.amount_outstanding_derived), 0) as outstanding"
-                        + " from m_loan_charge lc"
-                        + " where lc.loan_id = ? and lc.is_penalty = 1 and lc.is_active = 1 and lc.waived = 0",
-                loanId);
-        final BigDecimal charged = nullToZero(toBigDecimal(sums.get("charged")));
-        final BigDecimal paid = nullToZero(toBigDecimal(sums.get("paid")));
-        final BigDecimal waived = nullToZero(toBigDecimal(sums.get("waived")));
-        final BigDecimal writtenOff = nullToZero(toBigDecimal(sums.get("writtenoff")));
-        final BigDecimal outstanding = nullToZero(toBigDecimal(sums.get("outstanding")));
+        BigDecimal charged = BigDecimal.ZERO;
+        BigDecimal paid = BigDecimal.ZERO;
+        BigDecimal waived = BigDecimal.ZERO;
+        BigDecimal writtenOff = BigDecimal.ZERO;
+        BigDecimal outstanding = BigDecimal.ZERO;
+        for (final Map<String, Object> charge : loadActivePenaltyCharges(loanId)) {
+            final PenaltyFigures figures = penaltyFigures(charge);
+            charged = charged.add(figures.amount());
+            paid = paid.add(figures.paid());
+            waived = waived.add(figures.waived());
+            writtenOff = writtenOff.add(figures.writtenOff());
+            outstanding = outstanding.add(figures.outstanding());
+        }
 
         this.jdbcTemplate.update(
                 "update m_loan set"
