@@ -3560,12 +3560,13 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         if (CollectionUtils.isEmpty(overdueLoanScheduleDatas)) {
             return overdueLoanScheduleDatas;
         }
-        final OverdueLoanScheduleData firstElement = overdueLoanScheduleDatas.iterator().next();
-        final Integer maxOccurrence = firstElement.getMaxOccurrenceTillChargeApplies();
-        if (maxOccurrence != null && maxOccurrence > 0 && maxOccurrence < overdueLoanScheduleDatas.size()) {
-            return overdueLoanScheduleDatas.stream().filter(data -> data.getPeriodNumber() <= maxOccurrence).collect(Collectors.toList());
-        }
-        return overdueLoanScheduleDatas;
+        // CGLT-852: a charge with a maximum occurrence applies only to installments up to that number, checked for each
+        // installment as late-fee rectify does. It used to be checked only when the limit was below the number of overdue
+        // installments, so a lone overdue installment past the limit was still charged.
+        return overdueLoanScheduleDatas.stream().filter(data -> {
+            final Integer maxOccurrence = data.getMaxOccurrenceTillChargeApplies();
+            return maxOccurrence == null || maxOccurrence <= 0 || data.getPeriodNumber() <= maxOccurrence;
+        }).collect(Collectors.toList());
     }
 
     public LoanOverdueDTO applyChargeToOverdueLoanInstallment(final Long loanId, final Long loanChargeId, final Integer periodNumber,

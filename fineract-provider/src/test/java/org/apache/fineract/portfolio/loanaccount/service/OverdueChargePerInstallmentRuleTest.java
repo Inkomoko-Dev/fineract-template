@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -167,6 +168,33 @@ class OverdueChargePerInstallmentRuleTest {
         this.service.applyOverdueChargesForLoan(LOAN_ID, null);
 
         verify(this.service, never()).applyChargeToOverdueLoanInstallment(anyLong(), anyLong(), eq(2), any(), any(), anyList(),
+                anyList());
+    }
+
+    @Test
+    void aLoneOverdueInstallmentPastTheMaximumOccurrenceIsNotCharged() {
+        // Limit 1, only installment 2 overdue: the limit used to be checked only when it was below the number of overdue rows.
+        when(this.loanReadPlatformService.retrieveLoanAccountWithOverdueInstallments(5L, Boolean.TRUE, LOAN_ID))
+                .thenReturn(List.of(overdue(2, "2026-11-01", 1)));
+
+        this.service.applyOverdueChargesForLoan(LOAN_ID, null);
+
+        verify(this.service, never()).applyChargeToOverdueLoanInstallment(anyLong(), anyLong(), anyInt(), any(), any(), anyList(),
+                anyList());
+    }
+
+    @Test
+    void installmentsWithinTheMaximumOccurrenceAreStillCharged() {
+        when(this.loanReadPlatformService.retrieveLoanAccountWithOverdueInstallments(5L, Boolean.TRUE, LOAN_ID))
+                .thenReturn(List.of(overdue(2, "2026-10-01", 3), overdue(3, "2026-11-01", 3), overdue(4, "2026-12-01", 3)));
+        stubCharge(2, new LoanOverdueDTO(this.loan, false, LocalDate.of(2026, 10, 7), LocalDate.of(2026, 10, 7)));
+        stubCharge(3, new LoanOverdueDTO(this.loan, false, LocalDate.of(2026, 11, 7), LocalDate.of(2026, 11, 7)));
+
+        this.service.applyOverdueChargesForLoan(LOAN_ID, null);
+
+        verify(this.service).applyChargeToOverdueLoanInstallment(eq(LOAN_ID), eq(CHARGE_ID), eq(2), any(), any(), anyList(), anyList());
+        verify(this.service).applyChargeToOverdueLoanInstallment(eq(LOAN_ID), eq(CHARGE_ID), eq(3), any(), any(), anyList(), anyList());
+        verify(this.service, never()).applyChargeToOverdueLoanInstallment(anyLong(), anyLong(), eq(4), any(), any(), anyList(),
                 anyList());
     }
 
