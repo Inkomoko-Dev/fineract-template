@@ -839,11 +839,7 @@ public class OdooServiceImpl implements OdooService {
             }
 
         } else if ("NOT_FOUND".equals(responseCode)) {
-            for (JournalEntry je : journalEntries) {
-                je.setOddoPosted(true);
-                je.setOdooResponse(responseCode + ": " + responseMessage);
-                toSave.add(je);
-            }
+            toSave.addAll(applyNotFound(journalEntries, transactionId, responseCode + ": " + responseMessage));
         } else {
             LOG.debug("Loan Transaction Not Posted to Odoo - Code:{} - Message: {}", responseCode, responseMessage);
             for (JournalEntry je : journalEntries) {
@@ -860,6 +856,43 @@ public class OdooServiceImpl implements OdooService {
         response.addProperty("message", "Successful");
         response.addProperty("ack", true);
         return response;
+    }
+
+    /**
+     * Moved-loan replay fix (KE/KC double booking): Odoo answers NOT_FOUND when it cannot find the entry a reversal should undo. That is only harmless when
+     * nothing for this transaction ever reached Odoo: then there is nothing to undo and the pending lines are closed as
+     * before. When an earlier posting of the transaction is in Odoo, the reversal went to the wrong place (typically the
+     * wrong entity after a loan moved office), and marking it posted left the original standing in Odoo with no trace. Those
+     * lines now stay unposted, keep the response for follow-up, and are logged as an error.
+     * <p>
+     * Lines Odoo already acknowledged are left untouched in both cases (their response and journal id used to be
+     * overwritten with NOT_FOUND).
+     *
+     * @return the lines to save
+     */
+    public static List<JournalEntry> applyNotFound(final List<JournalEntry> journalEntries, final String transactionId,
+            final String response) {
+        final List<JournalEntry> pending = new ArrayList<>();
+        final List<String> postedJournals = new ArrayList<>();
+        for (final JournalEntry je : journalEntries) {
+            if (je.isOddoPosted()) {
+                if (je.getOdooJournalId() != null && !postedJournals.contains(je.getOdooJournalId())) {
+                    postedJournals.add(je.getOdooJournalId());
+                }
+            } else {
+                pending.add(je);
+            }
+        }
+        final boolean somethingToUndo = !postedJournals.isEmpty();
+        for (final JournalEntry je : pending) {
+            je.setOdooResponse(response);
+            je.setOddoPosted(!somethingToUndo);
+        }
+        if (somethingToUndo && !pending.isEmpty()) {
+            LOG.error("Odoo could not find the entry to reverse for CBS transaction L{} although Odoo journal(s) {} hold it. "
+                    + "{} line(s) left unposted for follow-up: {}", transactionId, postedJournals, pending.size(), response);
+        }
+        return pending;
     }
 
     private JsonObject updateProvisionBatchJournalOdooStatus(final JsonObject odooRequest, final String responseCode,
