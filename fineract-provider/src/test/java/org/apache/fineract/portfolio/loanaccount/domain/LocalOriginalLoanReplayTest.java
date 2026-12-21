@@ -47,6 +47,7 @@ import org.apache.fineract.organisation.monetary.domain.ApplicationCurrencyRepos
 import org.apache.fineract.portfolio.account.service.AccountTransfersWritePlatformService;
 import org.apache.fineract.portfolio.loanaccount.service.LoanAssembler;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -62,6 +63,8 @@ import org.apache.fineract.infrastructure.core.boot.AbstractApplicationConfigura
 @SpringBootTest(classes = LocalOriginalLoanReplayTest.ReplayConfiguration.class, webEnvironment = WebEnvironment.RANDOM_PORT, properties = { "spring.liquibase.enabled=false",
         "fineract.mode.batch-manager-enabled=false", "fineract.mode.batch-worker-enabled=false", "fineract.mode.batch-enabled=false",
         "server.port=0" })
+// Skipped before Spring starts unless FINERACT_LOCAL_REPLAY=1: the context needs a live tenant database.
+@EnabledIfEnvironmentVariable(named = "FINERACT_LOCAL_REPLAY", matches = "1")
 public class LocalOriginalLoanReplayTest {
 
     @SpringBootConfiguration
