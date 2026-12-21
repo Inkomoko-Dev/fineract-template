@@ -93,6 +93,7 @@ public class LoanReprocessorTask implements Callable<String> {
             reprocess.setProcessed(true);
             reprocess.setProcessedOnDate(DateUtils.getLocalDateTimeOfTenant());
             this.loanTransactionReprocessRepository.save(reprocess);
+            ThreadLocalContextUtil.clearJobTrigger();
         }
 
         return "Successfull reprocessing of loan with id " + reprocessId + " and loan id " + loanId + " and exception is "

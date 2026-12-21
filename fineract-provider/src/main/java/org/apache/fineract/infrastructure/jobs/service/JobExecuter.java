@@ -143,7 +143,11 @@ public class JobExecuter {
             if (this.auth != null) {
                 SecurityContextHolder.getContext().setAuthentication(this.auth);
             }
-            this.jobRunner.runJob(this.jobDetail, this.sb);
+            try {
+                this.jobRunner.runJob(this.jobDetail, this.sb);
+            } finally {
+                ThreadLocalContextUtil.clearJobTrigger();
+            }
         }
 
     }

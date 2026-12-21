@@ -64,6 +64,14 @@ public class RecalculateInterestPoster implements Callable<Void> {
             "DMI_RANDOM_USED_ONLY_ONCE" }, justification = "False positive for random object created and used only once")
     public Void call() throws JobExecutionException {
         ThreadLocalContextUtil.setJobRun(this.jobName, this.jobStartedAt);
+        try {
+            return recalculateLoans();
+        } finally {
+            ThreadLocalContextUtil.clearJobTrigger();
+        }
+    }
+
+    private Void recalculateLoans() throws JobExecutionException {
         Integer maxNumberOfRetries = ThreadLocalContextUtil.getTenant().getConnection().getMaxRetriesOnDeadlock();
         Integer maxIntervalBetweenRetries = ThreadLocalContextUtil.getTenant().getConnection().getMaxIntervalBetweenRetries();
 

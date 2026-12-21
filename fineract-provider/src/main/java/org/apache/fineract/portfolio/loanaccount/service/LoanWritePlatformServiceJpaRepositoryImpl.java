@@ -66,6 +66,7 @@ import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResultBuilder;
 import org.apache.fineract.infrastructure.core.data.DataValidatorBuilder;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
+import org.apache.fineract.infrastructure.core.exception.InvalidJsonException;
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
 import org.apache.fineract.infrastructure.core.exception.PlatformServiceUnavailableException;
 import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
@@ -1269,6 +1270,12 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                     "Undo loan foreclosure is not allowed for this loan because transaction does not exist");
         }
 
+        if (command == null || StringUtils.isBlank(command.json())) {
+            throw new InvalidJsonException();
+        }
+        this.loanEventApiJsonValidator.validateRequiredTransactionNote(command.json());
+        final String note = command.stringValueOfParameterNamed("note");
+
         Long transactionId = matchingTransaction.getId();
 
         final LocalDate transactionDate = matchingTransaction.getTransactionDate();
@@ -1285,6 +1292,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         }
         jsonObject.addProperty("locale", "en");
         jsonObject.addProperty("dateFormat", "yyyy-MM-dd");
+        jsonObject.addProperty("note", note);
 
         final String jsonBody = jsonObject.toString();
 
@@ -1654,6 +1662,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             if (paymentDetail != null) {
                 this.paymentDetailWritePlatformService.persistPaymentDetail(paymentDetail);
             }
+            newTransactionDetail.setOriginalTransactionId(transactionToAdjust.getId());
             this.loanTransactionRepository.saveAndFlush(newTransactionDetail);
         }
 

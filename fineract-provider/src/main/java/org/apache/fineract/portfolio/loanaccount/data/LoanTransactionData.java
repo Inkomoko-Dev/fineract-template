@@ -190,6 +190,9 @@ public class LoanTransactionData {
     private LoanTransactionAllocationData previousAllocation;
 
     @Setter
+    private Long reallocatedToTransactionId;
+
+    @Setter
     private Long originalTransactionId;
 
     @Setter
@@ -385,6 +388,7 @@ public class LoanTransactionData {
         templateOnTop.createdByUsername = loanTransactionData.createdByUsername;
         templateOnTop.transactionNotes = loanTransactionData.transactionNotes;
         templateOnTop.previousAllocation = loanTransactionData.previousAllocation;
+        templateOnTop.reallocatedToTransactionId = loanTransactionData.reallocatedToTransactionId;
         templateOnTop.reversed = loanTransactionData.reversed;
         templateOnTop.originalTransactionId = loanTransactionData.originalTransactionId;
         templateOnTop.reversalTransaction = loanTransactionData.reversalTransaction;
