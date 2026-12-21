@@ -606,6 +606,15 @@ public class AccountTransfersWritePlatformServiceImpl implements AccountTransfer
             transferTransaction.updateToLoanTransaction(newLoanTransaction);
             this.accountTransferRepository.save(transferTransaction);
         }
+        if (newLoanTransaction.getId() != null && newLoanTransaction.getLoan() != null
+                && (newLoanTransaction.isRepaymentType() || newLoanTransaction.isPayoff())) {
+            for (final LoanTransaction cancellation : this.loanTransactionRepository.findActiveLinkedToReplacedTransaction(
+                    newLoanTransaction.getLoan().getId(), LoanTransactionType.FUTURE_INTEREST_CANCELLATION, loanTransactionId,
+                    newLoanTransaction.getTransactionDate())) {
+                cancellation.setOriginalTransactionId(newLoanTransaction.getId());
+                this.loanTransactionRepository.save(cancellation);
+            }
+        }
     }
 
     private boolean isLoanToSavingsAccountTransfer(final PortfolioAccountType fromAccountType, final PortfolioAccountType toAccountType) {
