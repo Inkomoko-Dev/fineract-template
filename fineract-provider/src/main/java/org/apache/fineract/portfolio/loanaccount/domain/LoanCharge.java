@@ -425,6 +425,27 @@ public class LoanCharge extends AbstractPersistableCustom {
     }
 
     /**
+     * Waivers made before CGLT-797 updated only this parent charge, so its per-installment rows still show the fee as
+     * owing. The replay reads the schedule's penalty from those rows, and a repayment then paid the "owing" fee, found no
+     * unpaid charge to attach it to and parked the money as overpayment (seen after a late-fee rectify). Brings the rows
+     * up to the parent's waived amount, earliest installment first. Rows that already carry the waiver are left as they
+     * are, so this changes nothing for waivers recorded since CGLT-797 and nothing on a second replay.
+     */
+    public void reconcileInstallmentChargeWaivers(final MonetaryCurrency currency) {
+        if (!isActive() || isInstalmentFee() || this.loanInstallmentCharge.isEmpty()) {
+            return;
+        }
+        Money waivedOnRows = Money.zero(currency);
+        for (final LoanInstallmentCharge row : this.loanInstallmentCharge) {
+            waivedOnRows = waivedOnRows.plus(row.getAmountWaived(currency));
+        }
+        final Money waivedOnCharge = getAmountWaived(currency);
+        if (waivedOnCharge.isGreaterThan(waivedOnRows)) {
+            waiveInstallmentCharges(currency, waivedOnCharge.minus(waivedOnRows));
+        }
+    }
+
+    /**
      * Waives part of the outstanding balance rather than all of it. Unlike {@link #waive(MonetaryCurrency, Integer)},
      * {@code waived} is set only once nothing remains outstanding, so a partially waived charge is not mistaken for a
      * CGLT-624 residual penalty ({@code isWaived() && amountOutstanding > 0}).
