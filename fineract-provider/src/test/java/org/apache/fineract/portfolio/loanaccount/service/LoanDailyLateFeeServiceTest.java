@@ -515,7 +515,7 @@ class LoanDailyLateFeeServiceTest {
                 applicationCurrencyRepository, mock(JournalEntryWritePlatformService.class), this.configurationDomainService,
                 mock(AccountAssociationsReadPlatformService.class), mock(AccountTransferRepository.class),
                 this.businessEventNotifierService, mock(LoanUtilService.class), mock(LoanScheduleHistoryWritePlatformService.class),
-                mock(LoanAccountDomainService.class), this.jdbcTemplate);
+                mock(LoanAccountDomainService.class), this.jdbcTemplate, mock(LoanReplayNoteWriter.class));
     }
 
     /**
@@ -604,6 +604,7 @@ class LoanDailyLateFeeServiceTest {
                 mock(ChargeRepositoryWrapper.class), applicationCurrencyRepository, mock(JournalEntryWritePlatformService.class),
                 this.configurationDomainService, mock(AccountAssociationsReadPlatformService.class),
                 mock(AccountTransferRepository.class), this.businessEventNotifierService, mock(LoanUtilService.class),
-                mock(LoanScheduleHistoryWritePlatformService.class), mock(LoanAccountDomainService.class), this.jdbcTemplate);
+                mock(LoanScheduleHistoryWritePlatformService.class), mock(LoanAccountDomainService.class), this.jdbcTemplate,
+                mock(LoanReplayNoteWriter.class));
     }
 }

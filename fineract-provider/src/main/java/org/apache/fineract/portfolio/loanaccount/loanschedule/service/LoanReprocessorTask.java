@@ -32,6 +32,7 @@ import org.apache.fineract.portfolio.loanaccount.domain.LoanRepository;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionReprocess;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionReprocessRepository;
 import org.apache.fineract.portfolio.loanaccount.service.LoanAssembler;
+import org.apache.fineract.portfolio.loanaccount.service.LoanReplayNoteWriter;
 import org.apache.fineract.portfolio.loanaccount.service.LoanUtilService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -42,21 +43,28 @@ public class LoanReprocessorTask implements Callable<String> {
     private static final Logger LOG = LoggerFactory.getLogger(LoanReprocessorTask.class);
     final HashMap<BusinessDateType, LocalDate> businessDates;
     final FineractPlatformTenant tenant;
+    final String jobName;
+    final java.util.Date jobStartedAt;
     Pair<Long, Long> loanPair;
     final LoanRepository loanRepository2;
     final LoanUtilService loanUtilService2;
     final LoanTransactionReprocessRepository loanTransactionReprocessRepository;
 
     final LoanAssembler loanAssembler;
+    final LoanReplayNoteWriter loanReplayNoteWriter;
 
     LoanReprocessorTask(Pair<Long, Long> incoming, final LoanRepository loanRepository, final LoanUtilService loanUtilService,
-            final LoanTransactionReprocessRepository loanTransactionReprocessRepository, final LoanAssembler loanAssembler) {
+            final LoanTransactionReprocessRepository loanTransactionReprocessRepository, final LoanAssembler loanAssembler,
+            final LoanReplayNoteWriter loanReplayNoteWriter) {
         this.loanRepository2 = loanRepository;
         this.loanUtilService2 = loanUtilService;
         loanPair = incoming;
         businessDates = ThreadLocalContextUtil.getBusinessDates();
         tenant = ThreadLocalContextUtil.getTenant();
+        jobName = ThreadLocalContextUtil.getJobName();
+        jobStartedAt = ThreadLocalContextUtil.getJobStartedAt();
         this.loanAssembler = loanAssembler;
+        this.loanReplayNoteWriter = loanReplayNoteWriter;
         this.loanTransactionReprocessRepository = loanTransactionReprocessRepository;
     }
 
@@ -64,6 +72,7 @@ public class LoanReprocessorTask implements Callable<String> {
     public String call() {
         ThreadLocalContextUtil.setBusinessDates(businessDates);
         ThreadLocalContextUtil.setTenant(tenant);
+        ThreadLocalContextUtil.setJobRun(jobName, jobStartedAt);
         final Long startTime = System.currentTimeMillis();
         final Long loanId = loanPair.getRight();
         final Long reprocessId = loanPair.getLeft();
@@ -84,6 +93,7 @@ public class LoanReprocessorTask implements Callable<String> {
             reprocess.setProcessed(true);
             reprocess.setProcessedOnDate(DateUtils.getLocalDateTimeOfTenant());
             this.loanTransactionReprocessRepository.save(reprocess);
+            ThreadLocalContextUtil.clearJobTrigger();
         }
 
         return "Successfull reprocessing of loan with id " + reprocessId + " and loan id " + loanId + " and exception is "
@@ -94,7 +104,12 @@ public class LoanReprocessorTask implements Callable<String> {
     @Transactional
     private void handleLoan(Long loanId) {
         final Loan loan = loanAssembler.assembleFrom(loanId);
-        loan.restoreLoanScheduleAndTransactions();
+        final org.apache.fineract.portfolio.loanaccount.domain.ChangedTransactionDetail replay = loan
+                .restoreLoanScheduleAndTransactions();
         this.loanRepository2.saveAndFlush(loan);
+        if (this.loanReplayNoteWriter != null) {
+            this.loanReplayNoteWriter.record(loan, replay, "loan reprocessor");
+            loan.takeLatestReplayDetail();
+        }
     }
 }

@@ -66,6 +66,7 @@ import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResultBuilder;
 import org.apache.fineract.infrastructure.core.data.DataValidatorBuilder;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
+import org.apache.fineract.infrastructure.core.exception.InvalidJsonException;
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
 import org.apache.fineract.infrastructure.core.exception.PlatformServiceUnavailableException;
 import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
@@ -341,6 +342,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
     private final ResidualLoanAdjustmentAuditRepository residualLoanAdjustmentAuditRepository;
     private final ClientAddressLocationValidator clientAddressLocationValidator;
     private final ExcessRefundDirectCbrGuard excessRefundDirectCbrGuard;
+    private final LoanReplayNoteWriter loanReplayNoteWriter;
 
     @Autowired
     private ActiveMqNotificationDomainServiceImpl activeMqNotificationDomainService;
@@ -622,6 +624,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                     this.loanTransactionRepository.save(mapEntry.getValue());
                     this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
                 }
+                recordReplay(loan, changedTransactionDetail, "loan disbursement");
             }
 
             // auto create standing instruction
@@ -938,6 +941,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                         this.loanTransactionRepository.save(mapEntry.getValue());
                         this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
                     }
+                    recordReplay(loan, changedTransactionDetail, "GLIM loan disbursement");
                 }
                 postJournalEntries(loan, existingTransactionIds, existingReversedTransactionIds);
             }
@@ -1127,13 +1131,15 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
         // Rebuild the loan from its remaining transactions. Accrual rows are kept: they are already posted to the
         // ledger and the FK on acc_gl_journal_entry.loan_transaction_id forbids deleting them.
-        toppedUpLoan.restoreLoanScheduleAndTransactionsPreservingAccruals();
+        final ChangedTransactionDetail reopenedReplay = toppedUpLoan.restoreLoanScheduleAndTransactionsPreservingAccruals();
         final boolean reopened = !toppedUpLoan.status().isClosed();
         if (wasClosed && reopened && toppedUpLoan.getLoanSubStatus() != null) {
             // the loan is active again, so it is no longer foreclosed or pending disbursement
             toppedUpLoan.setLoanSubStatus(null);
         }
         saveAndFlushLoanWithDataIntegrityViolationChecks(toppedUpLoan);
+        recordReplay(toppedUpLoan, reopenedReplay, "reopen topped-up loan");
+        toppedUpLoan.takeLatestReplayDetail();
 
         final ApplicationCurrency toppedUpLoanCurrency = this.applicationCurrencyRepository
                 .findOneWithNotFoundDetection(toppedUpLoan.getCurrency());
@@ -1264,6 +1270,12 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                     "Undo loan foreclosure is not allowed for this loan because transaction does not exist");
         }
 
+        if (command == null || StringUtils.isBlank(command.json())) {
+            throw new InvalidJsonException();
+        }
+        this.loanEventApiJsonValidator.validateRequiredTransactionNote(command.json());
+        final String note = command.stringValueOfParameterNamed("note");
+
         Long transactionId = matchingTransaction.getId();
 
         final LocalDate transactionDate = matchingTransaction.getTransactionDate();
@@ -1280,6 +1292,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         }
         jsonObject.addProperty("locale", "en");
         jsonObject.addProperty("dateFormat", "yyyy-MM-dd");
+        jsonObject.addProperty("note", note);
 
         final String jsonBody = jsonObject.toString();
 
@@ -1578,6 +1591,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         if (transactionToAdjust.isRepaymentType() || transactionToAdjust.isRecoveryRepayment()) {
             this.loanEventApiJsonValidator.validateRepaymentAdjustment(command.json());
         }
+        this.loanEventApiJsonValidator.validateRequiredTransactionNote(command.json());
         businessEventNotifierService.notifyPreBusinessEvent(
                 new LoanAdjustTransactionBusinessEvent(new LoanAdjustTransactionBusinessEvent.Data(transactionToAdjust)));
         if (this.accountTransfersReadPlatformService.isAccountTransfer(transactionId, PortfolioAccountType.LOAN)) {
@@ -1648,6 +1662,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             if (paymentDetail != null) {
                 this.paymentDetailWritePlatformService.persistPaymentDetail(paymentDetail);
             }
+            newTransactionDetail.setOriginalTransactionId(transactionToAdjust.getId());
             this.loanTransactionRepository.saveAndFlush(newTransactionDetail);
         }
 
@@ -1665,6 +1680,12 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
         }
+
+        final boolean transactionWasUndone = !newTransactionDetail.isGreaterThanZero(loan.getPrincpal().getCurrency());
+        final String adjustmentAction = transactionWasUndone ? "undo" : "update";
+        final String adjustmentReason = StringUtils.defaultIfBlank(command.stringValueOfParameterNamed("note"), "unknown");
+        recordReplay(loan, changedTransactionDetail,
+                adjustmentAction + " of transaction " + transactionId + ". Reason: " + adjustmentReason);
 
         final LoanTransaction settlingTransaction = newTransactionDetail.isGreaterThanZero(loan.getPrincpal().getCurrency())
                 ? newTransactionDetail
@@ -1701,10 +1722,16 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
              **/
             if (newTransactionDetail.isGreaterThanZero(loan.getPrincpal().getCurrency())) {
                 note = Note.loanTransactionNote(loan, newTransactionDetail, enhancedNoteText);
-            } else {
-                note = Note.loanTransactionNote(loan, transactionToAdjust, enhancedNoteText);
+                this.noteRepository.save(note);
             }
-            this.noteRepository.save(note);
+            final String actor = currentUser == null || StringUtils.isBlank(currentUser.getDisplayName()) ? "unknown"
+                    : currentUser.getDisplayName();
+            final String replacementRef = transactionWasUndone || newTransactionDetail.getId() == null ? "unknown"
+                    : newTransactionDetail.getId().toString();
+            final String reversalNote = fitTransactionNote("Reversed by " + adjustmentAction + ". Trigger: " + adjustmentAction
+                    + " of this transaction. Reason: " + enhancedNoteText + ". Performed by: " + actor + ". Replacement transaction: "
+                    + replacementRef + ".");
+            this.noteRepository.save(Note.loanTransactionNote(loan, transactionToAdjust, reversalNote));
         }
 
         Collection<Long> transactionIds = new ArrayList<>();
@@ -1955,6 +1982,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 loan.addLoanTransaction(mapEntry.getValue());
                 this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
+            recordReplay(loan, changedTransactionDetail, "interest waiver");
         }
 
         final String noteText = command.stringValueOfParameterNamed("note");
@@ -2025,6 +2053,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             this.loanTransactionRepository.save(mapEntry.getValue());
             this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
         }
+        recordReplay(loan, changedTransactionDetail, "loan write-off");
         saveLoanWithDataIntegrityViolationChecks(loan);
         final String noteText = command.stringValueOfParameterNamed("note");
         if (StringUtils.isNotBlank(noteText)) {
@@ -2175,6 +2204,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             this.loanTransactionRepository.save(mapEntry.getValue());
             this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
         }
+        recordReplay(loan, changedTransactionDetail, "loan closure");
         saveLoanWithDataIntegrityViolationChecks(loan);
 
         final String noteText = command.stringValueOfParameterNamed("note");
@@ -2372,6 +2402,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                     loan.addLoanTransaction(mapEntry.getValue());
                     this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
                 }
+                recordReplay(loan, changedTransactionDetail, "add loan charge");
             }
             saveLoanWithDataIntegrityViolationChecks(loan);
         }
@@ -2433,6 +2464,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                     loan.addLoanTransaction(mapEntry.getValue());
                     this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
                 }
+                recordReplay(loan, changedTransactionDetail, "schedule recalculation");
             }
 
         }
@@ -2743,6 +2775,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 this.loanTransactionRepository.saveAndFlush(mapEntry.getValue());
                 loan.addLoanTransaction(mapEntry.getValue());
             }
+            recordReplay(loan, changedTransactionDetail, "waive loan charge");
         }
         if (residualPenaltyWaiver) {
             changes.put("residualPenaltyWaiver", true);
@@ -3803,6 +3836,9 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
     @Override
     public CommandProcessingResult undoWriteOff(Long loanId, JsonCommand command) {
         final AppUser currentUser = getAppUserIfPresent();
+        if (command != null) {
+            this.loanEventApiJsonValidator.validateRequiredTransactionNote(command.json());
+        }
 
         final Loan loan = this.loanAssembler.assembleFrom(loanId);
         checkClientOrGroupActive(loan);
@@ -3827,6 +3863,9 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
         }
+        final String undoWriteOffReason = command == null ? "unknown"
+                : StringUtils.defaultIfBlank(command.stringValueOfParameterNamed("note"), "unknown");
+        recordReplay(loan, changedTransactionDetail, "undo write-off. Reason: " + undoWriteOffReason);
         LoanTransaction writeOffReversal = loan.findWriteOffReversalOf(writeOffTransaction);
         if (writeOffReversal != null) {
             writeOffReversal = this.loanTransactionRepository.saveAndFlush(writeOffReversal);
@@ -3847,6 +3886,13 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         if (StringUtils.isNotBlank(noteText) && writeOffReversal != null) {
             changes.put("note", noteText);
             this.noteRepository.save(Note.loanTransactionNote(loan, writeOffReversal, noteText));
+        }
+        if (writeOffTransaction != null) {
+            final String actor = currentUser == null || StringUtils.isBlank(currentUser.getDisplayName()) ? "unknown"
+                    : currentUser.getDisplayName();
+            this.noteRepository.save(Note.loanTransactionNote(loan, writeOffTransaction, fitTransactionNote(
+                    "Reversed by undo write-off. Trigger: undo write-off. Reason: " + StringUtils.defaultIfBlank(noteText, "unknown")
+                            + ". Performed by: " + actor + ".")));
         }
 
         postJournalEntries(loan, existingTransactionIds, existingReversedTransactionIds);
@@ -4003,6 +4049,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             for (Map.Entry<Long, LoanTransaction> mapEntry : changedTransactionDetail.getNewTransactionMappings().entrySet()) {
                 updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
+            recordReplay(loan, changedTransactionDetail, "disbursement detail update");
         }
         if (loan.repaymentScheduleDetail().isInterestRecalculationEnabled()) {
             createLoanScheduleArchive(loan, scheduleGeneratorDTO);
@@ -4169,6 +4216,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 loan.addLoanTransaction(mapEntry.getValue());
                 this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
+            recordReplay(loan, changedTransactionDetail, "interest recalculation");
         }
         postJournalEntries(loan, existingTransactionIds, existingReversedTransactionIds);
         loanAccountDomainService.recalculateAccruals(loan);
@@ -4317,6 +4365,19 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             }
             throw new InvalidPaidInAdvanceAmountException(overpaid.toPlainString());
         }
+    }
+
+    private void recordReplay(final Loan loan, final ChangedTransactionDetail detail, final String trigger) {
+        if (this.loanReplayNoteWriter != null) {
+            this.loanReplayNoteWriter.record(loan, detail, trigger);
+        }
+    }
+
+    private String fitTransactionNote(final String note) {
+        if (StringUtils.isBlank(note)) {
+            return "unknown";
+        }
+        return note.length() <= 1000 ? note : note.substring(0, 997) + "...";
     }
 
     private AppUser getAppUserIfPresent() {
@@ -5659,6 +5720,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 loan.addLoanTransaction(mapEntry.getValue());
                 this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
+            recordReplay(loan, changedTransactionDetail, "disbursement charge adjustment");
         }
         loan.updateLoanSummarAndStatus();
         saveAndFlushLoanWithDataIntegrityViolationChecks(loan);

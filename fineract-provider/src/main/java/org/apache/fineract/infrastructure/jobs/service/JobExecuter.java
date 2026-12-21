@@ -19,6 +19,7 @@
 package org.apache.fineract.infrastructure.jobs.service;
 
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.SortedMap;
@@ -118,9 +119,13 @@ public class JobExecuter {
         final JobRunner<T> jobRunner;
         final StringBuilder sb;
         final Authentication auth;
+        final String jobName;
+        final Date jobStartedAt;
 
         public JobRunnerThread(final JobRunner<T> jobRunner, final T jobDetail, final StringBuilder sb) {
             this.tenant = ThreadLocalContextUtil.getTenant();
+            this.jobName = ThreadLocalContextUtil.getJobName();
+            this.jobStartedAt = ThreadLocalContextUtil.getJobStartedAt();
             this.jobRunner = jobRunner;
             this.jobDetail = jobDetail;
             this.sb = sb;
@@ -134,10 +139,15 @@ public class JobExecuter {
         @Override
         public void run() {
             ThreadLocalContextUtil.setTenant(tenant);
+            ThreadLocalContextUtil.setJobRun(this.jobName, this.jobStartedAt);
             if (this.auth != null) {
                 SecurityContextHolder.getContext().setAuthentication(this.auth);
             }
-            this.jobRunner.runJob(this.jobDetail, this.sb);
+            try {
+                this.jobRunner.runJob(this.jobDetail, this.sb);
+            } finally {
+                ThreadLocalContextUtil.clearJobTrigger();
+            }
         }
 
     }

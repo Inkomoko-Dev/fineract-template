@@ -343,6 +343,9 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
     @Transient
     private LoanSummaryWrapper loanSummaryWrapper;
 
+    @Transient
+    private ChangedTransactionDetail latestReplayDetail;
+
     @Column(name = "principal_amount_proposed", scale = 6, precision = 19, nullable = false)
     private BigDecimal proposedPrincipal;
 
@@ -8303,8 +8306,14 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
         restoreLoanScheduleAndTransactions();
     }
 
-    public void restoreLoanScheduleAndTransactions() {
-        restoreLoanScheduleAndTransactions(true);
+    public ChangedTransactionDetail takeLatestReplayDetail() {
+        final ChangedTransactionDetail detail = this.latestReplayDetail;
+        this.latestReplayDetail = null;
+        return detail;
+    }
+
+    public ChangedTransactionDetail restoreLoanScheduleAndTransactions() {
+        return restoreLoanScheduleAndTransactions(true);
     }
 
     /**
@@ -8316,11 +8325,11 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
      * the same installments, summary and status either way. Used when a closed loan is reopened after the transaction
      * that settled it has been reversed.
      */
-    public void restoreLoanScheduleAndTransactionsPreservingAccruals() {
-        restoreLoanScheduleAndTransactions(false);
+    public ChangedTransactionDetail restoreLoanScheduleAndTransactionsPreservingAccruals() {
+        return restoreLoanScheduleAndTransactions(false);
     }
 
-    private void restoreLoanScheduleAndTransactions(final boolean removeAccrualTransactions) {
+    private ChangedTransactionDetail restoreLoanScheduleAndTransactions(final boolean removeAccrualTransactions) {
 
         Collection<LoanTransaction> retainTransactions = new ArrayList<>();
         for (final LoanTransaction transaction : this.loanTransactions) {
@@ -8367,6 +8376,8 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
         if (settlingTransaction != null) {
             reconcileFutureInterestCancellation(settlingTransaction, settlingTransaction.getTransactionDate());
         }
+        this.latestReplayDetail = changedTransactionDetail;
+        return changedTransactionDetail;
     }
 
     public LoanTransaction getLatestLivePayment() {

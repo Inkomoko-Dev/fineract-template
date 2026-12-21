@@ -20,12 +20,11 @@ package org.apache.fineract.infrastructure.core.domain;
 
 import java.io.Serializable;
 import java.time.LocalDate;
+import java.util.Date;
 import java.util.HashMap;
-import lombok.AllArgsConstructor;
 import lombok.Getter;
 import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
 
-@AllArgsConstructor
 @Getter
 public class FineractContext implements Serializable {
 
@@ -34,4 +33,23 @@ public class FineractContext implements Serializable {
     private final String authTokenContext;
     private final HashMap<BusinessDateType, LocalDate> businessDateContext;
     private final ActionContext actionContext;
+    private final String jobName;
+    private final Date jobStartedAt;
+
+    public FineractContext(final String contextHolder, final FineractPlatformTenant tenantContext, final String authTokenContext,
+            final HashMap<BusinessDateType, LocalDate> businessDateContext, final ActionContext actionContext) {
+        this(contextHolder, tenantContext, authTokenContext, businessDateContext, actionContext, null, null);
+    }
+
+    public FineractContext(final String contextHolder, final FineractPlatformTenant tenantContext, final String authTokenContext,
+            final HashMap<BusinessDateType, LocalDate> businessDateContext, final ActionContext actionContext, final String jobName,
+            final Date jobStartedAt) {
+        this.contextHolder = contextHolder;
+        this.tenantContext = tenantContext;
+        this.authTokenContext = authTokenContext;
+        this.businessDateContext = businessDateContext;
+        this.actionContext = actionContext;
+        this.jobName = jobName;
+        this.jobStartedAt = jobStartedAt;
+    }
 }

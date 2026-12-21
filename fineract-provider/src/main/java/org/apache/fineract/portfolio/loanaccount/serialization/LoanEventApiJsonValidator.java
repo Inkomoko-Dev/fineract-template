@@ -230,6 +230,18 @@ public final class LoanEventApiJsonValidator {
         throwExceptionIfValidationWarningsExist(dataValidationErrors);
     }
 
+    public void validateRequiredTransactionNote(final String json) {
+        if (StringUtils.isBlank(json)) {
+            throw new InvalidJsonException();
+        }
+        final List<ApiParameterError> dataValidationErrors = new ArrayList<>();
+        final DataValidatorBuilder baseDataValidator = new DataValidatorBuilder(dataValidationErrors).resource("loan.transaction");
+        final JsonElement element = this.fromApiJsonHelper.parse(json);
+        final String note = this.fromApiJsonHelper.extractStringNamed("note", element);
+        baseDataValidator.reset().parameter("note").value(note).notBlank().notExceedingLengthOf(1000);
+        throwExceptionIfValidationWarningsExist(dataValidationErrors);
+    }
+
     public void validateNewRepaymentTransaction(final String json) {
         validateNewRepaymentTransaction(json, true);
     }

@@ -182,6 +182,14 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
                     } else {
                         loanTransaction.reverse();
                         loanTransaction.updateExternalId(null);
+                        // original_transaction_id already links reversals, interest cancellations, recovery
+                        // corrections and partner events. A replayed repayment is tied to the payment it
+                        // replaced by the shared payment detail, so that field stays clear here.
+                        if (loanTransaction.isRecoveryRepayment()) {
+                            newLoanTransaction.setOriginalTransactionId(loanTransaction.getId());
+                        } else {
+                            newLoanTransaction.setOriginalTransactionId(null);
+                        }
                         changedTransactionDetail.getNewTransactionMappings().put(loanTransaction.getId(), newLoanTransaction);
                     }
                 }
