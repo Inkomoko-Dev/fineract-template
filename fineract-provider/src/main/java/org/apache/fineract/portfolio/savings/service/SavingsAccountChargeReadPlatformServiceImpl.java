@@ -253,7 +253,8 @@ public class SavingsAccountChargeReadPlatformServiceImpl implements SavingsAccou
     public Collection<SavingsAccountAnnualFeeData> retrieveChargesWithAnnualFeeDue() {
         final String sql = "select " + this.chargeDueMapper.schema()
                 + " where sac.charge_due_date is not null and sac.charge_time_enum = ? " + " and sac.charge_due_date <= "
-                + sqlGenerator.currentBusinessDate() + " and sa.status_enum = ? ";
+                + sqlGenerator.currentBusinessDate()
+                + " and sac.waived = false and sac.is_paid_derived = false and sac.is_active = true and sa.status_enum = ? ";
 
         return this.jdbcTemplate.query(sql, this.chargeDueMapper, // NOSONAR
                 new Object[] { ChargeTimeType.ANNUAL_FEE.getValue(), SavingsAccountStatusType.ACTIVE.getValue() });

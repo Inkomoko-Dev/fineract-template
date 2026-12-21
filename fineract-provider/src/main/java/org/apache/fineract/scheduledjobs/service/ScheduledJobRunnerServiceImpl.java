@@ -124,27 +124,35 @@ public class ScheduledJobRunnerServiceImpl implements ScheduledJobRunnerService 
 
     @Override
     @CronTarget(jobName = JobName.APPLY_ANNUAL_FEE_FOR_SAVINGS)
-    public void applyAnnualFeeForSavings() {
+    public void applyAnnualFeeForSavings() throws JobExecutionException {
 
         final Collection<SavingsAccountAnnualFeeData> annualFeeData = this.savingsAccountChargeReadPlatformService
                 .retrieveChargesWithAnnualFeeDue();
+        final List<Throwable> exceptions = new ArrayList<>();
+        int applied = 0;
 
         for (final SavingsAccountAnnualFeeData savingsAccountReference : annualFeeData) {
             try {
                 this.savingsAccountWritePlatformService.applyAnnualFee(savingsAccountReference.getId(),
                         savingsAccountReference.getAccountId());
+                applied++;
             } catch (final PlatformApiDataValidationException e) {
+                exceptions.add(e);
                 final List<ApiParameterError> errors = e.getErrors();
                 for (final ApiParameterError error : errors) {
                     LOG.error("Apply annual fee failed for account: {} with message {}", savingsAccountReference.getAccountNo(), error);
                 }
             } catch (final Exception ex) {
+                exceptions.add(ex);
                 LOG.error("Apply annual fee failed for account: {}", savingsAccountReference.getAccountNo(), ex);
             }
         }
 
-        LOG.info("{}: Records affected by applyAnnualFeeForSavings: {}", ThreadLocalContextUtil.getTenant().getName(),
-                annualFeeData.size());
+        LOG.info("{}: Annual fees applied: {}, failed: {}, selected: {}", ThreadLocalContextUtil.getTenant().getName(), applied,
+                exceptions.size(), annualFeeData.size());
+        if (!exceptions.isEmpty()) {
+            throw new JobExecutionException(exceptions);
+        }
     }
 
     @Override

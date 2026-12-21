@@ -594,7 +594,7 @@ public class SavingsAccountWritePlatformServiceJpaRepositoryImpl implements Savi
         final LocalDate todaysDate = DateUtils.getBusinessLocalDate();
         final DateTimeFormatter fmt = DateTimeFormatter.ofPattern("dd MM yyyy").withZone(DateUtils.getDateTimeZoneOfTenant());
 
-        while (todaysDate.isAfter(savingsAccountCharge.getDueLocalDate())) {
+        while (!todaysDate.isBefore(savingsAccountCharge.getDueLocalDate())) {
             this.payCharge(savingsAccountCharge, savingsAccountCharge.getDueLocalDate(), savingsAccountCharge.amount(), fmt, user, false);
         }
 
