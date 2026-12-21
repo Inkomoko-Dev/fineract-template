@@ -157,7 +157,7 @@ public class LoanHistoricalPenaltyWaiverTest {
 
         assertNotNull(recreated);
         assertTrue(staleMemo.isReversed());
-        // CGLT-819: the replay's own cancellations depend on the early-payment rule in force, so compare with the schedule.
+        // The replay's own cancellations depend on the early-payment rule in force, so compare with the schedule.
         final String scheduleCancelled = fixture.loan.getTotalInterestCancelled().getAmount().toPlainString();
         assertAmount(scheduleCancelled, recreated.getInterestPortion(KES).getAmount());
         assertAmount(scheduleCancelled, activeCancellation(fixture.loan));
