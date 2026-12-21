@@ -267,6 +267,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.orm.jpa.JpaSystemException;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -279,6 +280,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatformService {
 
     private static final Logger LOG = LoggerFactory.getLogger(LoanWritePlatformServiceJpaRepositoryImpl.class);
+    private static final int HOLIDAY_LOAN_PAGE_SIZE = 200;
     private final PlatformSecurityContext context;
     private final ThirdPartySupplierDisbursementGuard thirdPartySupplierDisbursementGuard;
     private final SupplierDisbursementAuditService supplierDisbursementAuditService;
@@ -3517,7 +3519,6 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         this.loanRepositoryWrapper.save(loansToUpdate);
     }
 
-    @Transactional
     @Override
     @CronTarget(jobName = JobName.APPLY_HOLIDAYS_TO_LOANS)
     public void applyHolidaysToLoans() {
@@ -3528,37 +3529,42 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             return;
         }
 
-        final Collection<Integer> loanStatuses = new ArrayList<>(Arrays.asList(LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue(),
-                LoanStatus.APPROVED.getValue(), LoanStatus.ACTIVE.getValue()));
-        // Get all Holidays which are active and not processed
-        final List<Holiday> holidays = this.holidayRepository.findUnprocessed();
+        final Collection<Integer> loanStatuses = List.of(LoanStatus.SUBMITTED_AND_PENDING_APPROVAL.getValue(), LoanStatus.APPROVED.getValue(),
+                LoanStatus.ACTIVE.getValue());
+        final TransactionTemplate holidayTx = new TransactionTemplate(this.transactionManager);
 
-        // Loop through all holidays
-        for (final Holiday holiday : holidays) {
-            // All offices to which holiday is applied
-            final Set<Office> offices = holiday.getOffices();
-            final Collection<Long> officeIds = new ArrayList<>(offices.size());
-            for (final Office office : offices) {
-                officeIds.add(office.getId());
+        for (final Holiday unprocessedHoliday : this.holidayRepository.findUnprocessed()) {
+            final Long holidayId = unprocessedHoliday.getId();
+            holidayTx.executeWithoutResult(status -> applyHolidayToCandidateLoans(holidayId, loanStatuses));
+        }
+    }
+
+    private void applyHolidayToCandidateLoans(final Long holidayId, final Collection<Integer> loanStatuses) {
+        final Holiday holiday = this.holidayRepository.findOneWithNotFoundDetection(holidayId);
+        final List<Long> officeIds = holiday.getOffices().stream().map(Office::getId).toList();
+        if (officeIds.isEmpty()) {
+            return;
+        }
+
+        long afterId = 0L;
+        while (true) {
+            final List<Long> loanIds = this.loanRepository.findHolidayCandidateLoanIds(officeIds, loanStatuses, holiday.getFromDateLocalDate(),
+                    afterId, PageRequest.of(0, HOLIDAY_LOAN_PAGE_SIZE));
+            if (loanIds.isEmpty()) {
+                break;
             }
-
-            // get all loans
-            final List<Loan> loans = new ArrayList<>();
-            // get all individual and jlg loans
-            loans.addAll(this.loanRepositoryWrapper.findByClientOfficeIdsAndLoanStatus(officeIds, loanStatuses));
-            // FIXME: AA optimize to get all client and group loans belongs to a
-            // office id
-            // get all group loans
-            loans.addAll(this.loanRepositoryWrapper.findByGroupOfficeIdsAndLoanStatus(officeIds, loanStatuses));
-
+            final List<Loan> loans = this.loanRepositoryWrapper.findByIdsWithRepaymentSchedule(loanIds);
             for (final Loan loan : loans) {
-                // apply holiday
                 loan.applyHolidayToRepaymentScheduleDates(holiday, this.loanUtilService);
             }
             this.loanRepositoryWrapper.save(loans);
-            holiday.processed();
+            this.loanRepositoryWrapper.flushAndClear();
+            afterId = loanIds.get(loanIds.size() - 1);
         }
-        this.holidayRepository.save(holidays);
+
+        final Holiday processedHoliday = this.holidayRepository.findOneWithNotFoundDetection(holidayId);
+        processedHoliday.processed();
+        this.holidayRepository.save(processedHoliday);
     }
 
     @CronTarget(jobName = JobName.PROCESS_RESIDUAL_LOAN_CLOSURES)

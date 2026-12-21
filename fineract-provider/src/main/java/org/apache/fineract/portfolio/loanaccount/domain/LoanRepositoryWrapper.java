@@ -25,6 +25,8 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import javax.persistence.EntityManager;
+import javax.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
@@ -52,6 +54,9 @@ public class LoanRepositoryWrapper {
     private final LoanRedrawAccountRepository loanRedrawAccountRepository;
     private final LoanTransactionRepository loanTransactionRepository;
     private final LoanExcessRefundRepository loanExcessRefundRepository;
+
+    @PersistenceContext
+    private EntityManager entityManager;
 
     @Transactional(readOnly = true)
     public Loan findOneWithNotFoundDetection(final Long id) {
@@ -96,6 +101,11 @@ public class LoanRepositoryWrapper {
 
     public void flush() {
         this.repository.flush();
+    }
+
+    public void flushAndClear() {
+        this.entityManager.flush();
+        this.entityManager.clear();
     }
 
     public void delete(final Long loanId) {
@@ -229,6 +239,19 @@ public class LoanRepositoryWrapper {
         List<Loan> loans = this.repository.findByGroupOfficeIdsAndLoanStatus(officeIds, loanStatuses);
         if (loans != null && loans.size() > 0) {
             for (Loan loan : loans) {
+                loan.initializeRepaymentSchedule();
+            }
+        }
+        return loans;
+    }
+
+    public List<Loan> findByIdsWithRepaymentSchedule(final Collection<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return new ArrayList<>();
+        }
+        final List<Loan> loans = this.repository.findByIds(ids);
+        if (loans != null && !loans.isEmpty()) {
+            for (final Loan loan : loans) {
                 loan.initializeRepaymentSchedule();
             }
         }

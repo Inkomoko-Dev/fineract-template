@@ -149,6 +149,18 @@ public interface LoanRepository extends JpaRepository<Loan, Long>, JpaSpecificat
     List<Loan> findByGroupOfficeIdsAndLoanStatus(@Param("officeIds") Collection<Long> officeIds,
             @Param("loanStatuses") Collection<Integer> loanStatuses);
 
+    @Query("select distinct loan.id from Loan loan join loan.repaymentScheduleInstallments installment "
+            + "where loan.loanStatus in :loanStatuses and loan.id > :afterId "
+            + "and installment.dueDate >= :holidayFromDate "
+            + "and ((loan.client is not null and loan.client.office.id in :officeIds) "
+            + "or (loan.group is not null and loan.group.office.id in :officeIds)) " + "order by loan.id asc")
+    List<Long> findHolidayCandidateLoanIds(@Param("officeIds") Collection<Long> officeIds,
+            @Param("loanStatuses") Collection<Integer> loanStatuses, @Param("holidayFromDate") LocalDate holidayFromDate,
+            @Param("afterId") long afterId, Pageable pageable);
+
+    @Query("select loan from Loan loan where loan.id in :ids order by loan.id asc")
+    List<Loan> findByIds(@Param("ids") Collection<Long> ids);
+
     /*** FIXME: Add more appropriate names for the query ***/
     @Query(FIND_ACTIVE_LOANS_PRODUCT_IDS_BY_CLIENT)
     List<Long> findActiveLoansLoanProductIdsByClient(@Param("clientId") Long clientId, @Param("loanStatus") Integer loanStatus);
