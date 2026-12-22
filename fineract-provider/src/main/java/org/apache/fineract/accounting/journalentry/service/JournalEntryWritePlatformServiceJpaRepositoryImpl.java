@@ -107,6 +107,7 @@ import java.time.LocalDate;
 import java.util.Set;
 import java.util.Map;
 import java.util.List;
+import java.util.LinkedHashSet;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Collection;
@@ -556,7 +557,6 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
         for (final LoanTransactionDTO loanTransactionDTO : loanDTO.getNewLoanTransactions()) {
             final LocalDate transactionDate = loanTransactionDTO.getTransactionDate();
             final String transactionId = loanTransactionDTO.getTransactionId();
-            final Office office = this.helper.getOfficeById(loanTransactionDTO.getOfficeId());
             final LoanTransactionEnumData paymentTypeId = loanTransactionDTO.getTransactionType();
             final Long loanId = loanDTO.getLoanId();
             Long fundSource = loanDTO.getFundId();
@@ -573,6 +573,14 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
                 continue;
 
             if(Objects.equals(journalEntries.get(0).getCurrencyCode(), "ETB"))
+                continue;
+
+            // Moved-loan replay fix (KE/KC double booking): Odoo picks the entity from officeId, so send the office the GL lines were booked in, as the daily
+            // sync does (OdooServiceImpl.createJournalEntryToOddo). The transaction's office can differ from its lines'
+            // office for a loan moved between offices, and a reversal sent to the wrong entity comes back NOT_FOUND.
+            final Office office = webhookOfficeFor(journalEntries, loanTransactionDTO, loanDTO,
+                    this.helper.getOfficeById(loanTransactionDTO.getOfficeId()));
+            if (office == null)
                 continue;
 
             JournalItemData journalItemData;
@@ -641,6 +649,27 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
             postWebHook(payload,currentUser);
 
         }
+    }
+
+    /**
+     * The office of the GL lines being sent; {@code transactionOffice} only when no line carries one. When the lines span
+     * several offices the hook sends nothing and logs it; the daily sync still picks the lines up, so nothing is lost.
+     */
+    static Office webhookOfficeFor(final List<JournalEntry> journalEntries, final LoanTransactionDTO loanTransactionDTO,
+            final LoanDTO loanDTO, final Office transactionOffice) {
+        final Set<Long> officeIds = new LinkedHashSet<>();
+        Office office = null;
+        for (final JournalEntry entry : journalEntries) {
+            if (entry.getOffice() != null && officeIds.add(entry.getOffice().getId())) {
+                office = entry.getOffice();
+            }
+        }
+        if (officeIds.size() > 1) {
+            log.warn("Loan {} transaction L{}: GL lines are booked in offices {}; not sent by the webhook, the daily Odoo sync "
+                    + "will post them", loanDTO.getLoanId(), loanTransactionDTO.getTransactionId(), officeIds);
+            return null;
+        }
+        return office != null ? office : transactionOffice;
     }
 
     private void applyEntityDisbursementDefaultsToOdooJournal(final JournalData journalData, final Long loanId,

@@ -66,4 +66,19 @@ class ExcessRefundCreditBalanceRefundContractTest {
         verify(this.loanAccountDomainService).creditBalanceRefund(loanId, date, amount, "note", null);
         verifyNoMoreInteractions(this.loanAccountDomainService);
     }
+
+    @Test
+    void excessIsNotPostedAsASavingsDeposit() {
+        final Long loanId = 42L;
+        final LocalDate date = LocalDate.of(2026, 9, 30);
+        final BigDecimal amount = new BigDecimal("100.00");
+        when(this.loanAccountDomainService.creditBalanceRefund(eq(loanId), eq(date), eq(amount), eq("Closed-Overpaid refund"), isNull()))
+                .thenReturn(new CommandProcessingResultBuilder().withEntityId(100L));
+
+        final Long transactionId = this.glPoster.post(loanId, date, amount, "Closed-Overpaid refund", null);
+
+        assertThat(transactionId).isEqualTo(100L);
+        verify(this.loanAccountDomainService).creditBalanceRefund(loanId, date, amount, "Closed-Overpaid refund", null);
+        verifyNoMoreInteractions(this.loanAccountDomainService);
+    }
 }

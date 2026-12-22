@@ -61,6 +61,10 @@ public class LoanTransactionDTO {
     @Setter
     private boolean isLoanToLoanTransfer;
 
+    /** For a reversal transaction (e.g. write-off reversal): the transaction whose booked entries it undoes. */
+    @Setter
+    private Long originalTransactionId;
+
     public BigDecimal getFeeCharges() {
         return this.fees;
     }

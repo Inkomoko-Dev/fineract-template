@@ -47,6 +47,8 @@ import org.apache.fineract.portfolio.charge.domain.Charge;
 import org.apache.fineract.portfolio.charge.domain.ChargeCalculationType;
 import org.apache.fineract.portfolio.charge.domain.ChargePaymentMode;
 import org.apache.fineract.portfolio.charge.domain.ChargeTimeType;
+import org.apache.fineract.portfolio.loanaccount.data.HolidayDetailDTO;
+import org.apache.fineract.portfolio.loanaccount.data.ScheduleGeneratorDTO;
 import org.apache.fineract.portfolio.loanproduct.domain.LoanProductRelatedDetail;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -134,6 +136,107 @@ public class LoanHistoricalPenaltyWaiverTest {
     }
 
     @Test
+    @DisplayName("a waiver replay brings the cancelled-interest memo back in line with the schedule")
+    public void waiverReplayKeepsTheCancellationMemoWithTheSchedule() {
+        final Fixture fixture = new Fixture();
+        final LoanTransaction staleMemo = LoanTransaction.futureInterestCancellation(fixture.loan, fixture.loan.getOffice(),
+                Money.of(KES, new BigDecimal("100.00")), JANUARY_DUE, fixture.january);
+        ReflectionTestUtils.setField(staleMemo, "id", 900L);
+        fixture.loan.addLoanTransaction(staleMemo);
+        assertAmount("0.00", fixture.loan.getTotalInterestCancelled().getAmount());
+
+        final HistoricalPenaltyWaiverResult result = fixture.loan.waiveLoanChargeHistorically(fixture.penalty, new LinkedHashMap<>(),
+                new ArrayList<>(), new ArrayList<>(), null, null, JANUARY_DUE, Money.zero(KES));
+
+        assertTrue(staleMemo.isReversed(), "a memo the schedule no longer carries is reversed with the waiver");
+        assertAmount(fixture.loan.getTotalInterestCancelled().getAmount().toPlainString(), activeCancellation(fixture.loan));
+
+        adoptReplacements(fixture.loan, result);
+        ReflectionTestUtils.setField(fixture.loan.getRepaymentScheduleInstallments().get(0), "interestCancelled",
+                new BigDecimal("25.00"));
+
+        final LoanTransaction recreated = fixture.loan.resyncFutureInterestCancellation();
+
+        assertNotNull(recreated);
+        assertTrue(staleMemo.isReversed());
+        // The replay's own cancellations depend on the early-payment rule in force, so compare with the schedule.
+        final String scheduleCancelled = fixture.loan.getTotalInterestCancelled().getAmount().toPlainString();
+        assertAmount(scheduleCancelled, recreated.getInterestPortion(KES).getAmount());
+        assertAmount(scheduleCancelled, activeCancellation(fixture.loan));
+        final LoanTransaction linked = transactionById(fixture.loan, recreated.getOriginalTransactionId());
+        assertNotNull(linked);
+        assertTrue(linked.isRepayment() && linked.isNotReversed(),
+                "the memo links to the live receipt, not the receipt the waiver reversed");
+        assertTrue(fixture.january.isReversed());
+        assertFalse(fixture.january.getId().equals(recreated.getOriginalTransactionId()));
+    }
+
+    @Test
+    @DisplayName("a waiver that cancels interest links the memo to the reversed receipt, then moves it to the live one")
+    public void waiverMovesTheCancellationMemoFromTheReversedReceiptToTheLiveOne() {
+        final Loan loan = new Loan();
+        final LoanProductRelatedDetail scheduleDetail = mock(LoanProductRelatedDetail.class);
+        when(scheduleDetail.getCurrency()).thenReturn(KES);
+        when(scheduleDetail.isInterestRecalculationEnabled()).thenReturn(false);
+        final org.apache.fineract.portfolio.loanproduct.domain.LoanProduct loanProduct = mock(
+                org.apache.fineract.portfolio.loanproduct.domain.LoanProduct.class);
+        when(loanProduct.isPeriodicAccrualAccountingEnabled()).thenReturn(false);
+        final org.apache.fineract.portfolio.client.domain.Client client = mock(org.apache.fineract.portfolio.client.domain.Client.class);
+        when(client.getOffice()).thenReturn(mock(Office.class));
+
+        final LoanCharge penalty = penaltyDue(loan, DISBURSEMENT_DATE.plusDays(1), "500.00");
+        final LoanRepaymentScheduleInstallment period = installment(1, DISBURSEMENT_DATE, JANUARY_DUE);
+        ReflectionTestUtils.setField(period, "principal", new BigDecimal("10000.00"));
+        ReflectionTestUtils.setField(period, "interestCharged", new BigDecimal("1000.00"));
+        final List<LoanRepaymentScheduleInstallment> installments = new ArrayList<>(List.of(period));
+
+        ReflectionTestUtils.setField(loan, "client", client);
+        ReflectionTestUtils.setField(loan, "actualDisbursementDate", DISBURSEMENT_DATE);
+        ReflectionTestUtils.setField(loan, "expectedDisbursementDate", DISBURSEMENT_DATE);
+        ReflectionTestUtils.setField(loan, "loanProduct", loanProduct);
+        ReflectionTestUtils.setField(loan, "loanRepaymentScheduleDetail", scheduleDetail);
+        ReflectionTestUtils.setField(loan, "charges", new LinkedHashSet<>(List.of(penalty)));
+        ReflectionTestUtils.setField(loan, "repaymentScheduleInstallments", installments);
+        ReflectionTestUtils.setField(loan, "transactionProcessorFactory", new LoanRepaymentScheduleTransactionProcessorFactory());
+        ReflectionTestUtils.setField(loan, "summary", new LoanSummary());
+
+        final LoanTransaction payoff = repayment(40L, DISBURSEMENT_DATE, "10500.00");
+        final ChangedTransactionDetail settled = new LoanRepaymentScheduleTransactionProcessorFactory().determineProcessor(null)
+                .handleTransaction(DISBURSEMENT_DATE, new ArrayList<>(List.of(payoff)), KES, installments, Set.of(penalty));
+        final LoanTransaction persistedPayoff = settled.getNewTransactionMappings().get(40L) == null ? payoff
+                : settled.getNewTransactionMappings().get(40L);
+        ReflectionTestUtils.setField(persistedPayoff, "id", 40L);
+        ReflectionTestUtils.setField(loan, "loanTransactions", new ArrayList<>(List.of(persistedPayoff)));
+        assertTrue(loan.getTotalInterestCancelled().isGreaterThanZero(),
+                "the early receipt must cancel interest before the waiver, otherwise the memo is never created");
+
+        final HistoricalPenaltyWaiverResult result = loan.waiveLoanChargeHistorically(penalty, new LinkedHashMap<>(), new ArrayList<>(),
+                new ArrayList<>(), null, null, DISBURSEMENT_DATE, Money.zero(KES));
+
+        final LoanTransaction memoOnReversedReceipt = activeCancellationTransaction(loan);
+        assertNotNull(memoOnReversedReceipt, "the waiver must write the memo while the replacement is still off the loan");
+        assertTrue(persistedPayoff.isReversed());
+        assertEquals(persistedPayoff.getId(), memoOnReversedReceipt.getOriginalTransactionId(),
+                "before the replacement is saved, the memo is tied to the receipt the waiver reversed");
+        assertAmount(loan.getTotalInterestCancelled().getAmount().toPlainString(),
+                memoOnReversedReceipt.getInterestPortion(KES).getAmount());
+
+        adoptReplacements(loan, result);
+        final LoanTransaction liveReceipt = result.getChangedTransactionDetail().getNewTransactionMappings()
+                .get(persistedPayoff.getId());
+        assertNotNull(liveReceipt);
+
+        loan.resyncFutureInterestCancellation();
+
+        final LoanTransaction memoOnLiveReceipt = activeCancellationTransaction(loan);
+        assertNotNull(memoOnLiveReceipt);
+        assertEquals(liveReceipt.getId(), memoOnLiveReceipt.getOriginalTransactionId(),
+                "once the replacement is saved, the memo must leave the reversed receipt");
+        assertTrue(liveReceipt.isNotReversed());
+        assertAmount(loan.getTotalInterestCancelled().getAmount().toPlainString(), activeCancellation(loan));
+    }
+
+    @Test
     @DisplayName("waives only the requested portion when a partial waiver amount is supplied")
     public void waivesOnlyTheRequestedPortion() {
         final Fixture fixture = new Fixture();
@@ -201,6 +304,71 @@ public class LoanHistoricalPenaltyWaiverTest {
                     .add(transaction.getOverPaymentPortion(KES).getAmount());
             assertAmount(transaction.getAmount(KES).getAmount().toPlainString(), split);
         }
+    }
+
+    @Test
+    @DisplayName("undoing the waiver reverses it and makes the penalty owed again, so the repayments settle it as before")
+    public void undoingTheWaiverMakesThePenaltyOwedAgain() {
+        final Fixture fixture = new Fixture();
+        final HistoricalPenaltyWaiverResult result = fixture.loan.waiveLoanChargeHistorically(fixture.penalty, new LinkedHashMap<>(),
+                new ArrayList<>(), new ArrayList<>(), null, null, JANUARY_DUE, Money.zero(KES));
+        adoptReplacements(fixture.loan, result);
+        final LoanTransaction waiver = result.getWaiveTransaction();
+        assertAmount("0.00", penaltyPortionOfEveryLiveRepayment(fixture.loan));
+        ReflectionTestUtils.setField(fixture.loan, "loanStatus", LoanStatus.ACTIVE.getValue());
+        final HolidayDetailDTO holidays = mock(HolidayDetailDTO.class);
+        when(holidays.isAllowTransactionsOnHoliday()).thenReturn(true);
+        when(holidays.isAllowTransactionsOnNonWorkingDay()).thenReturn(true);
+        final ScheduleGeneratorDTO schedule = mock(ScheduleGeneratorDTO.class);
+        when(schedule.getHolidayDetailDTO()).thenReturn(holidays);
+        final LoanTransaction nothing = LoanTransaction.repayment(fixture.loan.getOffice(), Money.zero(KES), null,
+                waiver.getTransactionDate(), null);
+
+        final LoanLifecycleStateMachine lifecycle = mock(LoanLifecycleStateMachine.class, call -> LoanStatus.ACTIVE);
+        fixture.loan.adjustExistingTransaction(nothing, lifecycle, waiver, new ArrayList<>(), new ArrayList<>(), schedule, false);
+
+        assertTrue(waiver.isReversed());
+        assertAmount("0.00", fixture.penalty.getAmountWaived(KES).getAmount());
+        assertFalse(fixture.penalty.isWaived());
+        assertAmount("5000.00", fixture.penalty.getAmountPaid(KES).add(fixture.penalty.getAmountOutstanding(KES)).getAmount());
+    }
+
+    private LoanTransaction activeCancellationTransaction(final Loan loan) {
+        LoanTransaction active = null;
+        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
+            if (transaction.isFutureInterestCancellation()) {
+                active = transaction;
+            }
+        }
+        return active;
+    }
+
+    private LoanCharge penaltyDue(final Loan loan, final LocalDate dueDate, final String amount) {
+        final Charge definition = mock(Charge.class);
+        when(definition.isPenalty()).thenReturn(true);
+        when(definition.getChargeTimeType()).thenReturn(ChargeTimeType.SPECIFIED_DUE_DATE.getValue());
+        final BigDecimal value = new BigDecimal(amount);
+        return new LoanCharge(loan, definition, value, value, ChargeTimeType.SPECIFIED_DUE_DATE, ChargeCalculationType.FLAT, dueDate,
+                ChargePaymentMode.REGULAR, 1, value);
+    }
+
+    private LoanTransaction transactionById(final Loan loan, final Long id) {
+        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
+            if (id != null && id.equals(transaction.getId())) {
+                return transaction;
+            }
+        }
+        return null;
+    }
+
+    private BigDecimal activeCancellation(final Loan loan) {
+        BigDecimal total = BigDecimal.ZERO;
+        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
+            if (transaction.isFutureInterestCancellation()) {
+                total = total.add(transaction.getInterestPortion(KES).getAmount());
+            }
+        }
+        return total;
     }
 
     private BigDecimal penaltyPortionOfEveryLiveRepayment(final Loan loan) {

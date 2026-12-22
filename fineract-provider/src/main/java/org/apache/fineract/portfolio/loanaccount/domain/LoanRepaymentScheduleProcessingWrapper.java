@@ -33,6 +33,12 @@ public class LoanRepaymentScheduleProcessingWrapper {
     public void reprocess(final MonetaryCurrency currency, final LocalDate disbursementDate,
             final List<LoanRepaymentScheduleInstallment> repaymentPeriods, final Set<LoanCharge> loanCharges) {
 
+        // The penalty waived per installment is read from the charges' installment rows below; bring rows left behind by
+        // a waiver recorded before CGLT-797 up to their charge first.
+        for (final LoanCharge loanCharge : loanCharges) {
+            loanCharge.reconcileInstallmentChargeWaivers(currency);
+        }
+
         Money totalInterest = Money.zero(currency);
         Money totalPrincipal = Money.zero(currency);
         for (final LoanRepaymentScheduleInstallment installment : repaymentPeriods) {

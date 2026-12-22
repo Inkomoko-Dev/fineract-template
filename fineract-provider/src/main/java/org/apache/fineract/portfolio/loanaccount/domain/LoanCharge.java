@@ -24,6 +24,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -398,8 +399,91 @@ public class LoanCharge extends AbstractPersistableCustom {
         this.amountOutstanding = BigDecimal.ZERO;
         this.paid = false;
         this.waived = true;
+        waiveInstallmentCharges(currency, amountWaived);
         return amountWaived;
 
+    }
+
+    /**
+     * CGLT-797: an overdue-installment penalty also keeps per-installment rows, and the schedule reads the waived amount
+     * from those rows ({@link LoanRepaymentScheduleProcessingWrapper}). Waiving only this parent charge left the penalty
+     * owing on the schedule and the loan summary. Spreads the waiver over the rows, earliest installment first.
+     */
+    private void waiveInstallmentCharges(final MonetaryCurrency currency, final Money amountWaived) {
+        if (isInstalmentFee() || this.loanInstallmentCharge.isEmpty()) {
+            return;
+        }
+        final List<LoanInstallmentCharge> rows = new ArrayList<>(this.loanInstallmentCharge);
+        rows.sort(Comparator.comparing(row -> row.getRepaymentInstallment().getInstallmentNumber()));
+        Money remaining = amountWaived;
+        for (final LoanInstallmentCharge row : rows) {
+            if (!remaining.isGreaterThanZero()) {
+                break;
+            }
+            remaining = remaining.minus(row.waiveUpTo(currency, remaining));
+        }
+    }
+
+    /**
+     * Waivers made before CGLT-797 updated only this parent charge, so its per-installment rows still show the fee as
+     * owing. The replay reads the schedule's penalty from those rows, and a repayment then paid the "owing" fee, found no
+     * unpaid charge to attach it to and parked the money as overpayment (seen after a late-fee rectify). Brings the rows
+     * up to the parent's waived amount, earliest installment first. Rows that already carry the waiver are left as they
+     * are, so this changes nothing for waivers recorded since CGLT-797 and nothing on a second replay.
+     */
+    public void reconcileInstallmentChargeWaivers(final MonetaryCurrency currency) {
+        if (!isActive() || isInstalmentFee() || this.loanInstallmentCharge.isEmpty()) {
+            return;
+        }
+        Money waivedOnRows = Money.zero(currency);
+        for (final LoanInstallmentCharge row : this.loanInstallmentCharge) {
+            waivedOnRows = waivedOnRows.plus(row.getAmountWaived(currency));
+        }
+        final Money waivedOnCharge = getAmountWaived(currency);
+        if (waivedOnCharge.isGreaterThan(waivedOnRows)) {
+            waiveInstallmentCharges(currency, waivedOnCharge.minus(waivedOnRows));
+        }
+    }
+
+    /**
+     * CGLT-797: takes back a waiver of {@code amountToRestore}, so that part of the charge is owed again on the charge and
+     * on its per-installment rows. Rows are brought down to the charge's remaining waived amount, latest installment first
+     * (the reverse of {@link #waiveInstallmentCharges}), which also holds for rows a waiver recorded before CGLT-797 never
+     * reached. An instalment fee is waived one installment at a time, so only that installment's row is restored.
+     */
+    public Money undoWaiver(final MonetaryCurrency currency, final Money amountToRestore, final Integer loanInstallmentNumber) {
+        final Money waivedSoFar = getAmountWaived(currency);
+        final Money restored = amountToRestore.isGreaterThan(waivedSoFar) ? waivedSoFar : amountToRestore;
+        if (!isActive() || !restored.isGreaterThanZero()) {
+            return Money.zero(currency);
+        }
+        this.amountWaived = waivedSoFar.minus(restored).getAmount();
+        this.amountOutstanding = calculateOutstanding();
+        this.paid = false;
+        this.waived = false;
+
+        if (isInstalmentFee()) {
+            final LoanInstallmentCharge row = loanInstallmentNumber == null ? null : getInstallmentLoanCharge(loanInstallmentNumber);
+            if (row != null) {
+                row.undoWaiverUpTo(currency, restored);
+            }
+            return restored;
+        }
+
+        final List<LoanInstallmentCharge> rows = new ArrayList<>(this.loanInstallmentCharge);
+        rows.sort(Comparator.comparing((LoanInstallmentCharge row) -> row.getRepaymentInstallment().getInstallmentNumber()).reversed());
+        Money waivedOnRows = Money.zero(currency);
+        for (final LoanInstallmentCharge row : rows) {
+            waivedOnRows = waivedOnRows.plus(row.getAmountWaived(currency));
+        }
+        Money excess = waivedOnRows.minus(getAmountWaived(currency));
+        for (final LoanInstallmentCharge row : rows) {
+            if (!excess.isGreaterThanZero()) {
+                break;
+            }
+            excess = excess.minus(row.undoWaiverUpTo(currency, excess));
+        }
+        return restored;
     }
 
     /**
@@ -431,6 +515,7 @@ public class LoanCharge extends AbstractPersistableCustom {
         this.amountOutstanding = outstanding.minus(requested).getAmount();
         this.paid = false;
         this.waived = BigDecimal.ZERO.compareTo(this.amountOutstanding) == 0;
+        waiveInstallmentCharges(currency, requested);
         return requested;
     }
 
@@ -918,7 +1003,8 @@ public class LoanCharge extends AbstractPersistableCustom {
 
     public void updateAmount(final BigDecimal amount) {
         this.amount = amount;
-        calculateOutstanding();
+        // Loan.addLoanCharge rebuilds an overdue-installment charge from its outstanding amount, so keep it in step.
+        this.amountOutstanding = calculateOutstanding();
     }
 
     public LoanInstallmentCharge getUnpaidInstallmentLoanCharge() {

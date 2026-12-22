@@ -39,6 +39,12 @@ public interface LoanChargeReadPlatformService {
 
     Collection<Integer> retrieveOverdueInstallmentChargeFrequencyNumber(Long loanId, Long chargeId, Integer periodNumber);
 
+    /**
+     * CGLT-852: whether the loan still has the flat late fees that late-fee rectify removes (active, unwaived, flat rows of a
+     * percentage overdue-installment late fee). Such a loan must be rectified before the penalty job charges it.
+     */
+    boolean hasLateFeesAwaitingRectify(Long loanId);
+
     Collection<LoanChargeData> retrieveLoanChargesForAccural(Long loanId);
 
     Collection<LoanChargePaidByData> retriveLoanChargesPaidBy(Long chargeId, LoanTransactionType transactionType,

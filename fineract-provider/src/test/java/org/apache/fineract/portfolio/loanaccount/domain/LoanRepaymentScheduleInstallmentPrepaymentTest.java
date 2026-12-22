@@ -19,6 +19,7 @@
 package org.apache.fineract.portfolio.loanaccount.domain;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -149,6 +150,23 @@ class LoanRepaymentScheduleInstallmentPrepaymentTest {
         // But obligationsMetOnDate should still be null
         assertNull(installment.getObligationsMetOnDate(),
                 "obligationsMetOnDate should not be set during disbursement even when outstanding is zero");
+    }
+
+    @Test
+    void updateDerivedFieldsClearsObligationsMetWhenAPenaltyIsStillOutstanding() {
+        final LoanRepaymentScheduleInstallment installment = installmentWithInterest("0.00", "0.00");
+        installment.updateDerivedFields(KES, FROM_DATE);
+        assertTrue(installment.isObligationsMet());
+
+        installment.updateChargePortion(Money.of(KES, BigDecimal.ZERO), Money.of(KES, BigDecimal.ZERO), Money.of(KES, BigDecimal.ZERO),
+                Money.of(KES, new BigDecimal("20.00")), Money.of(KES, BigDecimal.ZERO), Money.of(KES, BigDecimal.ZERO));
+        ReflectionTestUtils.setField(installment, "obligationsMet", true);
+        ReflectionTestUtils.setField(installment, "obligationsMetOnDate", DUE_DATE);
+
+        installment.updateDerivedFields(KES, FROM_DATE);
+
+        assertFalse(installment.isObligationsMet());
+        assertNull(installment.getObligationsMetOnDate());
     }
 
     private static LoanRepaymentScheduleInstallment installmentWithInterest(final String principal, final String interest) {

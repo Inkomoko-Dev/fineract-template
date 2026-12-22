@@ -1147,7 +1147,7 @@ public class LoanApplicationWritePlatformServiceJpaRepositoryImpl implements Loa
 
                 final LoanScheduleModel loanSchedule = this.calculationPlatformService.calculateLoanSchedule(query, false);
                 existingLoanApplication.updateLoanSchedule(loanSchedule);
-                existingLoanApplication.recalculateAllCharges();
+                existingLoanApplication.recalculateAllCharges(penaltyWaitDays());
             }
 
             // Changes to modify loan rates.
@@ -1678,7 +1678,7 @@ public class LoanApplicationWritePlatformServiceJpaRepositoryImpl implements Loa
 
         final Map<String, Object> changes = loan.loanApplicationApproval(currentUser, command, disbursementDataArray,
                 defaultLoanLifecycleStateMachine(), isBnplEquityContributionLoan, amountToDisburseForBnplEquityContributionLoan,
-                isExtendLoanLifeCycleConfig);
+                isExtendLoanLifeCycleConfig, penaltyWaitDays());
         loan.validateTrancheDisbursementDatesAreNotAfterMaturity();
 
         if (disbursementDataArray != null
@@ -3154,6 +3154,11 @@ public class LoanApplicationWritePlatformServiceJpaRepositoryImpl implements Loa
             throw new GeneralPlatformDomainRuleException("error.msg.cashflow.expects.only.one.Purchases",
                     "There should be exactly one Purchases type in the cash flow data.");
         }
+    }
+
+    private int penaltyWaitDays() {
+        final Long penaltyWaitPeriod = this.configurationDomainService.retrievePenaltyWaitPeriod();
+        return penaltyWaitPeriod == null ? 0 : penaltyWaitPeriod.intValue();
     }
 
 }

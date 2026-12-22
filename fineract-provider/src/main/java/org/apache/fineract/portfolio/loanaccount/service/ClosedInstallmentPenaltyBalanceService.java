@@ -56,9 +56,10 @@ import org.springframework.transaction.support.TransactionTemplate;
  * <ol>
  * <li>Selects installments that are complete, have penalty paid of zero, and still have penalty outstanding.
  * <li>Sums penalty on non-reversed repayment mappings for that installment.
- * <li>Applies that sum to active unpaid penalty charges for the installment, oldest due date first, capped at the
- * charge outstanding. A charge is placed by {@code m_loan_overdue_installment_charge}, or, when it has no link, only on
- * the installment whose due date is on or before the charge date. A charge that does not match is left unchanged.
+ * <li>Applies that sum to active penalty charges that still have a balance, oldest due date first, capped at the charge
+ * outstanding. A charge marked waived is included while that residual balance remains. A charge is placed by
+ * {@code m_loan_overdue_installment_charge}, or, when it has no link, only on the installment whose due date is on or
+ * before the charge date. A charge that does not match is left unchanged.
  * <li>Rebuilds schedule penalty columns for installments that received a matched charge. An unmatched charge keeps the
  * schedule penalty already stored for it.
  * <li>Leaves the installment complete when its penalty outstanding is then zero, and clears {@code completed_derived}
@@ -210,7 +211,7 @@ public class ClosedInstallmentPenaltyBalanceService {
             final List<ChargeRow> mine = new ArrayList<>();
             for (final ChargeRow charge : charges) {
                 final Long placed = place(charge, installments);
-                if (!charge.waived && placed != null && placed.longValue() == installment.id) {
+                if (placed != null && placed.longValue() == installment.id && charge.acceptsStoredPenalty()) {
                     mine.add(charge);
                 }
             }
@@ -539,6 +540,14 @@ public class ClosedInstallmentPenaltyBalanceService {
 
         private BigDecimal outstanding() {
             return this.amount.subtract(this.paid).subtract(this.waivedAmount).subtract(this.writtenOff).max(BigDecimal.ZERO);
+        }
+
+        /**
+         * A waived charge with nothing left outstanding is already settled. A waived charge that still has a balance is
+         * the residual the next repayment would take, so the stored penalty is applied to that balance.
+         */
+        private boolean acceptsStoredPenalty() {
+            return !this.waived || this.outstanding().signum() > 0;
         }
     }
 

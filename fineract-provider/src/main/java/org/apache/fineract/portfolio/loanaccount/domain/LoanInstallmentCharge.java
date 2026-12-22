@@ -99,6 +99,40 @@ public class LoanInstallmentCharge extends AbstractPersistableCustom implements 
         return amountWaived;
     }
 
+    /**
+     * CGLT-797: waives at most {@code maxAmount} of this row's outstanding balance and returns what was waived.
+     * {@code waived} is set only once nothing remains outstanding.
+     */
+    public Money waiveUpTo(final MonetaryCurrency currency, final Money maxAmount) {
+        final Money outstanding = Money.of(currency, this.amountOutstanding);
+        final Money amountWaived = maxAmount.isGreaterThan(outstanding) ? outstanding : maxAmount;
+        if (!amountWaived.isGreaterThanZero()) {
+            return Money.zero(currency);
+        }
+        this.amountWaived = getAmountWaived(currency).plus(amountWaived).getAmount();
+        this.amountOutstanding = outstanding.minus(amountWaived).getAmount();
+        this.paid = false;
+        this.waived = BigDecimal.ZERO.compareTo(this.amountOutstanding) == 0;
+        return amountWaived;
+    }
+
+    /**
+     * CGLT-797: takes back at most {@code maxAmount} of what was waived on this row, so it is owed again, and returns what
+     * was taken back.
+     */
+    public Money undoWaiverUpTo(final MonetaryCurrency currency, final Money maxAmount) {
+        final Money waivedSoFar = getAmountWaived(currency);
+        final Money restored = maxAmount.isGreaterThan(waivedSoFar) ? waivedSoFar : maxAmount;
+        if (!restored.isGreaterThanZero()) {
+            return Money.zero(currency);
+        }
+        this.amountWaived = waivedSoFar.minus(restored).getAmount();
+        this.amountOutstanding = calculateOutstanding();
+        this.paid = false;
+        this.waived = false;
+        return restored;
+    }
+
     public Money getAmountWaived(final MonetaryCurrency currency) {
         return Money.of(currency, this.amountWaived);
     }

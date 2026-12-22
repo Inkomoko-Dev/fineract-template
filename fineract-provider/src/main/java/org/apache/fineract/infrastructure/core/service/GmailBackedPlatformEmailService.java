@@ -25,7 +25,9 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.configuration.data.SMTPCredentialsData;
 import org.apache.fineract.infrastructure.configuration.service.ExternalServicesPropertiesReadPlatformService;
 import org.apache.fineract.infrastructure.core.domain.EmailDetail;
+import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.mail.javamail.JavaMailSenderImpl;
 import org.springframework.mail.javamail.MimeMessageHelper;
 import org.springframework.stereotype.Service;
@@ -34,31 +36,62 @@ import org.springframework.stereotype.Service;
 @Slf4j
 public class GmailBackedPlatformEmailService implements PlatformEmailService {
 
+    /**
+     * The value application.properties ships for CBS_ENVIRONMENT_LINK. While it is still in place the environment has not
+     * been configured, and an invitation would send new users a link they cannot open.
+     */
+    static final String UNCONFIGURED_DEFAULT_LINK = "http://localhost:8443";
+
     private final ExternalServicesPropertiesReadPlatformService externalServicesReadPlatformService;
+    private final String cbsEnvironmentLink;
 
     @Autowired
-    public GmailBackedPlatformEmailService(final ExternalServicesPropertiesReadPlatformService externalServicesReadPlatformService) {
+    public GmailBackedPlatformEmailService(final ExternalServicesPropertiesReadPlatformService externalServicesReadPlatformService,
+            @Value("${CBS_ENVIRONMENT_LINK}") final String cbsEnvironmentLink) {
         this.externalServicesReadPlatformService = externalServicesReadPlatformService;
+        this.cbsEnvironmentLink = cbsEnvironmentLink;
+        if (!isConfigured(cbsEnvironmentLink)) {
+            log.warn("CBS_ENVIRONMENT_LINK is not set (value '{}'). User invitations will be refused and hook e-mails will carry this"
+                    + " link until it is set to this environment's address.", cbsEnvironmentLink);
+        }
+    }
+
+    /** Whether the link is set to a real address: not blank and not the shipped default. */
+    static boolean isConfigured(final String link) {
+        return link != null && !link.isBlank() && !UNCONFIGURED_DEFAULT_LINK.equalsIgnoreCase(link.strip().replaceAll("/+$", ""));
     }
 
     @Override
     public void sendToUserAccount(String organisationName, String contactName, String address, String username, String unencodedPassword) {
-
         final String subject = "Welcome to Inkomoko Core Banking System";
+        final EmailDetail emailDetail = new EmailDetail(subject,
+                invitationHtml(contactName, username, unencodedPassword, this.cbsEnvironmentLink), address, contactName);
+        sendDefinedEmail(emailDetail);
+    }
 
-        final StringBuilder builder = new StringBuilder(10);
+    /**
+     * Invitation body for a new CBS user. The access link is the configured environment link, the same value hook
+     * mail already uses, so a change of address does not require another hardcoded URL.
+     */
+    public static String invitationHtml(final String contactName, final String username, final String unencodedPassword,
+            final String accessLink) {
+        if (!isConfigured(accessLink)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.cbs.environment.link.not.configured",
+                    "The invitation was not sent and the user was not created: CBS_ENVIRONMENT_LINK is not set to this environment's"
+                            + " address (current value '" + accessLink + "').",
+                    accessLink);
+        }
+        final StringBuilder builder = new StringBuilder();
         builder.append("<html>").append("<body>").append("<p>Dear <strong>").append(contactName).append("</strong>,</p>")
                 .append("<p>Your CBS account has been created. Below are your access credentials:</p>")
-                .append("<ul><li><strong>System access link:</strong> <a href=\"https://www.cbs.inkomoko.com\">https://www.cbs.inkomoko.com</a></li>")
-                .append("<li><strong>Username:</strong> <em>").append(username).append("</em></li><li><strong>Password:</strong> <em>")
-                .append(unencodedPassword).append("</em></li>").append("</ul>").append("<p>Please log in and change your password.</p>")
+                .append("<ul><li><strong>System access link:</strong> <a href=\"").append(accessLink).append("\">").append(accessLink)
+                .append("</a></li>").append("<li><strong>Username:</strong> <em>").append(username)
+                .append("</em></li><li><strong>Password:</strong> <em>").append(unencodedPassword).append("</em></li>").append("</ul>")
+                .append("<p>Please log in and change your password.</p>")
                 .append("<p><strong>Note:</strong> Your password has to include uppercase letters, lowercase letters, numbers, and special characters.</p>")
                 .append("<p>If you have any questions, kindly reach out to our <a href=\"https://inkomoko.freshservice.com/support/tickets/new\">support team</a></p>")
                 .append("<p>Best regards,<br>Inkomoko Team</p>").append("</body>").append("</html>");
-
-        final EmailDetail emailDetail = new EmailDetail(subject, builder.toString(), address, contactName);
-        sendDefinedEmail(emailDetail);
-
+        return builder.toString();
     }
 
     @Override

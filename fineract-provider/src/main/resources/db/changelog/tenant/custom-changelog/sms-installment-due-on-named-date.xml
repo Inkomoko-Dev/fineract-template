@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+
+    Licensed to the Apache Software Foundation (ASF) under one
+    or more contributor license agreements. See the NOTICE file
+    distributed with this work for additional information
+    regarding copyright ownership. The ASF licenses this file
+    to you under the Apache License, Version 2.0 (the
+    "License"); you may not use this file except in compliance
+    with the License. You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing,
+    software distributed under the License is distributed on an
+    "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+    KIND, either express or implied. See the License for the
+    specific language governing permissions and limitations
+    under the License.
+
+-->
+<databaseChangeLog xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.1.xsd">
+
+    <!--
+        A message that names a due date states the installment due on that date.
+        The report already keeps a row only when an installment falls on today + fromX.
+        This tightens that row to an unpaid installment, so a fully paid date is not sent as zero,
+        and switches the dated campaigns from the whole unpaid schedule to that installment.
+        Overdue wording is left on its own campaigns.
+    -->
+    <changeSet id="CGLT-739-sms-installment-due-on-named-date" author="inkomoko">
+        <sql>
+            <![CDATA[
+UPDATE stretchy_report
+SET report_sql = REPLACE(
+        REPLACE(report_sql,
+            'IFNULL(ls.interest_writtenoff_derived, 0)',
+            'IFNULL(ls.interest_writtenoff_derived, 0) - IFNULL(ls.interest_cancelled_derived, 0)'),
+        'AND ROUND(s.overdue + s.dueUpToDueDate, IFNULL(oc.decimal_places, 2)) > 0',
+        'AND ROUND(s.currentDue, IFNULL(oc.decimal_places, 2)) > 0')
+WHERE id = 216
+  AND report_name = 'Loan Due in X days'
+  AND report_sql NOT LIKE '%interest_cancelled_derived%';
+
+UPDATE sms_campaign
+SET message = REPLACE(message, '{{totalDue}}', '{{currentInstallmentDue}}')
+WHERE message LIKE '%{{totalDue}}%'
+  AND message LIKE '%{{paymentDueDate}}%'
+  AND message NOT LIKE '%{{totalDueFormatted}}%';
+            ]]>
+        </sql>
+    </changeSet>
+
+    <!--
+        The dated campaigns now quote {{currentInstallmentDue}}. Report 216 gave it as a plain number (100000.00) while
+        {{totalDue}} had a thousands separator (100,000.00). Give it the same format so the SMS reads as before.
+        Nothing else uses this column.
+    -->
+    <changeSet id="CGLT-739-sms-installment-due-amount-format" author="inkomoko">
+        <sql>
+            <![CDATA[
+UPDATE stretchy_report
+SET report_sql = REPLACE(report_sql,
+        'ROUND(s.currentDue, IFNULL(oc.decimal_places, 2)) AS `currentInstallmentDue`',
+        'FORMAT(s.currentDue, IFNULL(oc.decimal_places, 2)) AS `currentInstallmentDue`')
+WHERE id = 216
+  AND report_name = 'Loan Due in X days';
+            ]]>
+        </sql>
+    </changeSet>
+</databaseChangeLog>
