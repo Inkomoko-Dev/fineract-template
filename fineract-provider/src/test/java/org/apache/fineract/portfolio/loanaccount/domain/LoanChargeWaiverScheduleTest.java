@@ -217,6 +217,71 @@ public class LoanChargeWaiverScheduleTest {
                 "a legacy waiver must not be reversed and re-posted by the next replay");
     }
 
+    @Test
+    @DisplayName("undoing a waiver makes the penalty owed again on the charge, its rows and the schedule")
+    public void undoneWaiverIsOwedAgain() {
+        final LoanRepaymentScheduleInstallment first = installment(1, DISBURSED, LocalDate.of(2026, 2, 5));
+        final LoanRepaymentScheduleInstallment second = installment(2, LocalDate.of(2026, 2, 5), LocalDate.of(2026, 3, 5));
+        final LoanCharge penalty = overduePenalty(LocalDate.of(2026, 3, 11), "200");
+        final LoanInstallmentCharge firstRow = new LoanInstallmentCharge(new BigDecimal("80"), penalty, first);
+        final LoanInstallmentCharge secondRow = new LoanInstallmentCharge(new BigDecimal("120"), penalty, second);
+        penalty.addLoanInstallmentCharges(List.of(secondRow, firstRow));
+        final Money waived = penalty.waive(KES, null);
+
+        final Money restored = penalty.undoWaiver(KES, waived, null);
+        reprocess(Set.of(penalty), first, second);
+
+        assertAmount("200", restored.getAmount());
+        assertAmount("200", penalty.getAmountOutstanding(KES).getAmount());
+        assertAmount("0", penalty.getAmountWaived(KES).getAmount());
+        assertFalse(penalty.isWaived());
+        assertFalse(firstRow.isWaived());
+        assertAmount("80", first.getPenaltyChargesOutstanding(KES).getAmount());
+        assertAmount("120", second.getPenaltyChargesOutstanding(KES).getAmount());
+    }
+
+    @Test
+    @DisplayName("undoing one of two waivers on a penalty keeps the other")
+    public void undoingOneOfTwoWaiversKeepsTheOther() {
+        final LoanRepaymentScheduleInstallment first = installment(1, DISBURSED, LocalDate.of(2026, 2, 5));
+        final LoanRepaymentScheduleInstallment second = installment(2, LocalDate.of(2026, 2, 5), LocalDate.of(2026, 3, 5));
+        final LoanCharge penalty = overduePenalty(LocalDate.of(2026, 3, 11), "200");
+        final LoanInstallmentCharge firstRow = new LoanInstallmentCharge(new BigDecimal("80"), penalty, first);
+        final LoanInstallmentCharge secondRow = new LoanInstallmentCharge(new BigDecimal("120"), penalty, second);
+        penalty.addLoanInstallmentCharges(List.of(secondRow, firstRow));
+        penalty.waivePartially(KES, null, new BigDecimal("50"));
+        penalty.waivePartially(KES, null, new BigDecimal("150"));
+
+        penalty.undoWaiver(KES, Money.of(KES, new BigDecimal("150")), null);
+        reprocess(Set.of(penalty), first, second);
+
+        assertAmount("150", penalty.getAmountOutstanding(KES).getAmount());
+        assertAmount("50", penalty.getAmountWaived(KES).getAmount());
+        assertAmount("30", first.getPenaltyChargesOutstanding(KES).getAmount());
+        assertAmount("120", second.getPenaltyChargesOutstanding(KES).getAmount());
+    }
+
+    @Test
+    @DisplayName("undoing a waiver recorded before CGLT-797, whose rows were never waived, does not waive or owe twice")
+    public void undoingALegacyWaiverLeavesTheRowsOwedOnce() {
+        final LoanRepaymentScheduleInstallment first = installment(1, DISBURSED, LocalDate.of(2026, 2, 5));
+        final LoanCharge penalty = overduePenalty(LocalDate.of(2026, 2, 11), "125.83");
+        penalty.waive(KES, null);
+        final LoanInstallmentCharge row = new LoanInstallmentCharge(new BigDecimal("125.83"), penalty, first);
+        penalty.addLoanInstallmentCharges(List.of(row));
+
+        penalty.undoWaiver(KES, Money.of(KES, new BigDecimal("125.83")), null);
+        reprocess(Set.of(penalty), first);
+
+        assertAmount("125.83", penalty.getAmountOutstanding(KES).getAmount());
+        assertAmount("125.83", row.getAmountOutstanding());
+        assertAmount("125.83", first.getPenaltyChargesOutstanding(KES).getAmount());
+    }
+
+    private static void assertAmount(final String expected, final BigDecimal actual) {
+        assertEquals(0, new BigDecimal(expected).compareTo(actual), "expected " + expected + " but was " + actual);
+    }
+
     /** What the repayment processor does to an interest waiver: waive the scheduled interest, then keep the recognised part. */
     private void processWaiver(final LoanTransaction waiver, final Money interestWaivedOnSchedule) {
         waiver.resetDerivedComponents();

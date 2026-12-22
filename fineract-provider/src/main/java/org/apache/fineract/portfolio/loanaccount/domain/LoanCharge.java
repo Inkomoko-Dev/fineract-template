@@ -446,6 +446,47 @@ public class LoanCharge extends AbstractPersistableCustom {
     }
 
     /**
+     * CGLT-797: takes back a waiver of {@code amountToRestore}, so that part of the charge is owed again on the charge and
+     * on its per-installment rows. Rows are brought down to the charge's remaining waived amount, latest installment first
+     * (the reverse of {@link #waiveInstallmentCharges}), which also holds for rows a waiver recorded before CGLT-797 never
+     * reached. An instalment fee is waived one installment at a time, so only that installment's row is restored.
+     */
+    public Money undoWaiver(final MonetaryCurrency currency, final Money amountToRestore, final Integer loanInstallmentNumber) {
+        final Money waivedSoFar = getAmountWaived(currency);
+        final Money restored = amountToRestore.isGreaterThan(waivedSoFar) ? waivedSoFar : amountToRestore;
+        if (!isActive() || !restored.isGreaterThanZero()) {
+            return Money.zero(currency);
+        }
+        this.amountWaived = waivedSoFar.minus(restored).getAmount();
+        this.amountOutstanding = calculateOutstanding();
+        this.paid = false;
+        this.waived = false;
+
+        if (isInstalmentFee()) {
+            final LoanInstallmentCharge row = loanInstallmentNumber == null ? null : getInstallmentLoanCharge(loanInstallmentNumber);
+            if (row != null) {
+                row.undoWaiverUpTo(currency, restored);
+            }
+            return restored;
+        }
+
+        final List<LoanInstallmentCharge> rows = new ArrayList<>(this.loanInstallmentCharge);
+        rows.sort(Comparator.comparing((LoanInstallmentCharge row) -> row.getRepaymentInstallment().getInstallmentNumber()).reversed());
+        Money waivedOnRows = Money.zero(currency);
+        for (final LoanInstallmentCharge row : rows) {
+            waivedOnRows = waivedOnRows.plus(row.getAmountWaived(currency));
+        }
+        Money excess = waivedOnRows.minus(getAmountWaived(currency));
+        for (final LoanInstallmentCharge row : rows) {
+            if (!excess.isGreaterThanZero()) {
+                break;
+            }
+            excess = excess.minus(row.undoWaiverUpTo(currency, excess));
+        }
+        return restored;
+    }
+
+    /**
      * Waives part of the outstanding balance rather than all of it. Unlike {@link #waive(MonetaryCurrency, Integer)},
      * {@code waived} is set only once nothing remains outstanding, so a partially waived charge is not mistaken for a
      * CGLT-624 residual penalty ({@code isWaived() && amountOutstanding > 0}).

@@ -31,8 +31,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 /**
  * GL reversal review: flags loan transactions reversed recently whose GL does not net to zero per office and GL
- * account. A reversed transaction is checked on its own entries; a reversal transaction (e.g. a write-off reversal)
- * together with the original it undoes. Findings go to {@code m_gl_reversal_integrity_exception} for Finance; nothing
+ * account. A reversed transaction is checked on its own entries, unless a reversal transaction (e.g. a write-off reversal)
+ * undoes it; that one is checked together with its original. Findings go to {@code m_gl_reversal_integrity_exception} for Finance; nothing
  * is posted or changed.
  */
 @Slf4j
@@ -50,6 +50,10 @@ public class LoanGlReversalIntegrityCheckService {
             + " select t.id, t.loan_id, j.office_id, j.account_id, " + NET + ", ?"
             + " from m_loan_transaction t join acc_gl_journal_entry j on j.loan_transaction_id = t.id"
             + " where t.is_reversed = 1 and t.last_modified_on_utc >= ?"
+            // An undone write-off keeps its entries; the opposite ones sit on the reversal transaction. The pair is
+            // checked by REVERSAL_PAIR_SQL, so checking the original alone would always be a false alarm.
+            + " and not exists (select 1 from m_loan_transaction r where r.loan_id = t.loan_id"
+            + " and r.original_transaction_id = t.id and r.is_reversal = 1 and r.is_reversed = 0)"
             + " group by t.id, t.loan_id, j.office_id, j.account_id having abs(" + NET + ") > 0.005";
 
     static final String REVERSAL_PAIR_SQL = "insert ignore into m_gl_reversal_integrity_exception"
