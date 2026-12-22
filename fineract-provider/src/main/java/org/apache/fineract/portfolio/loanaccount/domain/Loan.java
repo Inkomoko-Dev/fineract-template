@@ -1649,6 +1649,21 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
     }
 
     /**
+     * Moves an active loan that owes nothing any more to overpaid (it holds a credit) or closed, by the same rules as a
+     * repayment. Unlike {@link #updateLoanSummarAndStatus()} it leaves the summary as it is, for callers that have
+     * already brought it up to date.
+     *
+     * @return true when the status changed
+     */
+    public boolean updateStatusIfSettled() {
+        if (!isOpen()) {
+            return false;
+        }
+        doPostLoanTransactionChecks(getLastUserTransactionDate(), loanLifecycleStateMachine);
+        return !isOpen();
+    }
+
+    /**
      * CGLT-649: A repayment that overpays a loan auto-creates a DEPOSIT_REDRAW (see the sweep in
      * {@code LoanWritePlatformServiceJpaRepositoryImpl.makeLoanRepayment}). When that repayment is later reversed /
      * adjusted / undone, the redraw it produced is orphaned: {@link #calculateTotalOverpayment()} keeps subtracting the
