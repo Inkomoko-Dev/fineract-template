@@ -365,9 +365,11 @@ public class LoanAssembler {
         final boolean allowTransactionsOnHoliday = this.configurationDomainService.allowTransactionsOnHolidayEnabled();
         final LoanScheduleModel loanScheduleModel = this.loanScheduleAssembler.assembleLoanScheduleFrom(loanApplicationTerms,
                 isHolidayEnabled, holidays, workingDays, element, disbursementDetails);
+        final Long configuredPenaltyWait = this.configurationDomainService.retrievePenaltyWaitPeriod();
+        final int penaltyWaitPeriod = configuredPenaltyWait == null ? 0 : configuredPenaltyWait.intValue();
         loanApplication.loanApplicationSubmittal(loanScheduleModel, loanApplicationTerms, defaultLoanLifecycleStateMachine(),
                 submittedOnDate, applicationDate, externalId, allowTransactionsOnHoliday, holidays, workingDays,
-                allowTransactionsOnNonWorkingDay);
+                allowTransactionsOnNonWorkingDay, penaltyWaitPeriod);
 
         //
         final Boolean isBnplLoan = this.fromApiJsonHelper.extractBooleanNamed(LoanApiConstants.isBnplLoanParamName, element);

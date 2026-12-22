@@ -68,24 +68,20 @@ class WriteOffReversalJournalEntryTest {
     }
 
     @Test
-    void accrualWriteOffReversalOffsetsEveryWriteOffLegOnTheUndoDate() {
+    void accrualWriteOffReversalUndoesTheBookedWriteOffOnTheUndoDate() {
+        // GL reversal review: the reversal mirrors what was booked for the write-off (L9), recorded under L77.
         new AccrualBasedAccountingProcessorForLoan(this.helper).createJournalEntriesForLoan(loan(false, writeOffReversal()));
 
-        verify(this.helper).createCreditJournalEntryOrReversalForLoan(this.office, CURRENCY, LOAN_ID, "L77", UNDO_DATE, PRINCIPAL, true,
-                this.loanPortfolio, false, null);
-        verify(this.helper).createCreditJournalEntryOrReversalForLoan(this.office, CURRENCY, LOAN_ID, "L77", UNDO_DATE, INTEREST, true,
-                this.interestReceivable, false, null);
-        verify(this.helper).createDebitJournalEntryOrReversalForLoan(this.office, CURRENCY, AccrualAccountsForLoan.LOSSES_WRITTEN_OFF.getValue(),
-                PRODUCT_ID, null, LOAN_ID, "L77", UNDO_DATE, TOTAL, true, false, null);
+        verify(this.helper).reverseJournalEntriesPostedForLoanTransaction(this.office, CURRENCY, LOAN_ID, "L77", 9L, UNDO_DATE, false,
+                null);
     }
 
     @Test
-    void cashWriteOffReversalOffsetsThePrincipalWriteOffOnTheUndoDate() {
+    void cashWriteOffReversalUndoesTheBookedWriteOffOnTheUndoDate() {
         new CashBasedAccountingProcessorForLoan(this.helper).createJournalEntriesForLoan(loan(true, writeOffReversal()));
 
-        verify(this.helper).createCashBasedJournalEntriesAndReversalsForLoan(this.office, CURRENCY,
-                CashAccountsForLoan.LOSSES_WRITTEN_OFF.getValue(), CashAccountsForLoan.LOAN_PORTFOLIO.getValue(), PRODUCT_ID, null, LOAN_ID,
-                "L77", UNDO_DATE, PRINCIPAL, true, false, null);
+        verify(this.helper).reverseJournalEntriesPostedForLoanTransaction(this.office, CURRENCY, LOAN_ID, "L77", 9L, UNDO_DATE, false,
+                null);
     }
 
     @Test
@@ -110,8 +106,11 @@ class WriteOffReversalJournalEntryTest {
     }
 
     private LoanTransactionDTO writeOffReversal() {
-        return new LoanTransactionDTO(OFFICE_ID, null, "L77", UNDO_DATE, LoanEnumerations.transactionType(WRITE_OFF_REVERSAL_TYPE), TOTAL,
-                PRINCIPAL, INTEREST, null, null, null, true, List.of(), List.of(), false);
+        final LoanTransactionDTO reversal = new LoanTransactionDTO(OFFICE_ID, null, "L77", UNDO_DATE,
+                LoanEnumerations.transactionType(WRITE_OFF_REVERSAL_TYPE), TOTAL, PRINCIPAL, INTEREST, null, null, null, true, List.of(),
+                List.of(), false);
+        reversal.setOriginalTransactionId(9L);
+        return reversal;
     }
 
     private LoanTransactionDTO writeOff() {

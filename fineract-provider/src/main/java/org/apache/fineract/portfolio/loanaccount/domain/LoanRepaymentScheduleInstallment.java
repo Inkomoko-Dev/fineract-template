@@ -893,6 +893,10 @@ public final class LoanRepaymentScheduleInstallment extends AbstractAuditableCus
         this.penaltyCharges = defaultToNullIfZero(penaltyChargesDue.getAmount());
         this.penaltyChargesWaived = defaultToNullIfZero(penaltyChargesWaived.getAmount());
         this.penaltyChargesWrittenOff = defaultToNullIfZero(penaltyChargesWrittenOff.getAmount());
+        if (this.loan != null && getTotalOutstanding(this.loan.getCurrency()).isGreaterThanZero()) {
+            this.obligationsMet = false;
+            this.obligationsMetOnDate = null;
+        }
     }
 
     public void updateAccrualPortion(final Money interest, final Money feeCharges, final Money penalityCharges) {
@@ -902,10 +906,15 @@ public final class LoanRepaymentScheduleInstallment extends AbstractAuditableCus
     }
 
     public void updateDerivedFields(final MonetaryCurrency currency, final LocalDate actualDisbursementDate) {
-        if (!this.obligationsMet && getTotalOutstanding(currency).isZero()) {
-            this.obligationsMet = true;
+        if (getTotalOutstanding(currency).isZero()) {
+            if (!this.obligationsMet) {
+                this.obligationsMet = true;
+            }
             // obligationsMetOnDate should only be set during actual payment transactions
             // via checkIfRepaymentPeriodObligationsAreMet, not during disbursement
+        } else if (this.obligationsMet) {
+            this.obligationsMet = false;
+            this.obligationsMetOnDate = null;
         }
     }
 

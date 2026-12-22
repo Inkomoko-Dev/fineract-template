@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+
+    Licensed to the Apache Software Foundation (ASF) under one
+    or more contributor license agreements. See the NOTICE file
+    distributed with this work for additional information
+    regarding copyright ownership. The ASF licenses this file
+    to you under the Apache License, Version 2.0 (the
+    "License"); you may not use this file except in compliance
+    with the License. You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing,
+    software distributed under the License is distributed on an
+    "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+    KIND, either express or implied. See the License for the
+    specific language governing permissions and limitations
+    under the License.
+
+-->
+<!--
+    CGLT-797: interest waivers saved with swapped arguments sometimes have amount 0 but an interest
+    portion equal to the requested waiver. Nothing was applied to the schedule and nothing was posted
+    to the GL. When the loan is next recalculated, the waiver no longer matches, is reversed, and the
+    reversal debits interest receivable for that interest although it was never credited (999 such
+    reversals in production by Dec 2026). Clearing the interest portion makes the record say what
+    happened (nothing was waived), so a recalculation leaves it alone and a reversal posts nothing.
+
+    unrecognized_income_portion is kept: it is the amount the client was granted but never received,
+    which the business still has to decide on (report_cglt797_waiver_corrections.py, group B).
+    The original values are copied to m_cglt797_zero_waiver_correction first; rollback restores them.
+-->
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.1.xsd">
+
+    <changeSet id="CGLT-797-1" author="inkomoko" dbms="mysql,mariadb">
+        <comment>CGLT-797: clear the never-applied interest portion on zero-amount interest waivers (backed up first)</comment>
+        <sql splitStatements="true">
+            CREATE TABLE IF NOT EXISTS m_cglt797_zero_waiver_correction (
+                loan_transaction_id BIGINT NOT NULL,
+                loan_id BIGINT NOT NULL,
+                transaction_date DATE NOT NULL,
+                interest_portion_before DECIMAL(19, 6) NOT NULL,
+                unrecognized_income_portion DECIMAL(19, 6) NULL,
+                corrected_on_utc DATETIME NOT NULL,
+                CONSTRAINT PK_M_CGLT797_ZERO_WAIVER_CORRECTION PRIMARY KEY (loan_transaction_id)
+            );
+
+            INSERT IGNORE INTO m_cglt797_zero_waiver_correction
+                (loan_transaction_id, loan_id, transaction_date, interest_portion_before, unrecognized_income_portion, corrected_on_utc)
+            SELECT t.id, t.loan_id, t.transaction_date, t.interest_portion_derived, t.unrecognized_income_portion, UTC_TIMESTAMP()
+              FROM m_loan_transaction t
+             WHERE t.transaction_type_enum = 4
+               AND t.is_reversed = 0
+               AND t.amount = 0
+               AND t.interest_portion_derived > 0
+               AND NOT EXISTS (SELECT 1 FROM acc_gl_journal_entry je WHERE je.loan_transaction_id = t.id)
+               AND NOT EXISTS (SELECT 1 FROM m_loan_transaction_repayment_schedule_mapping m
+                                WHERE m.loan_transaction_id = t.id AND IFNULL(m.interest_portion_derived, 0) &lt;&gt; 0);
+
+            UPDATE m_loan_transaction t
+              JOIN m_cglt797_zero_waiver_correction c ON c.loan_transaction_id = t.id
+               SET t.interest_portion_derived = NULL,
+                   t.last_modified_on_utc = UTC_TIMESTAMP()
+             WHERE t.transaction_type_enum = 4
+               AND t.is_reversed = 0
+               AND t.amount = 0
+               AND t.interest_portion_derived = c.interest_portion_before;
+        </sql>
+        <rollback>
+            <sql splitStatements="true">
+                UPDATE m_loan_transaction t
+                  JOIN m_cglt797_zero_waiver_correction c ON c.loan_transaction_id = t.id
+                   SET t.interest_portion_derived = c.interest_portion_before
+                 WHERE t.transaction_type_enum = 4
+                   AND t.amount = 0
+                   AND t.interest_portion_derived IS NULL;
+
+                DROP TABLE m_cglt797_zero_waiver_correction;
+            </sql>
+        </rollback>
+    </changeSet>
+</databaseChangeLog>

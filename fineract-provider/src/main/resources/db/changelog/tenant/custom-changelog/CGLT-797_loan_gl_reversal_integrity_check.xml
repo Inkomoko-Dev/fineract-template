@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+
+    Licensed to the Apache Software Foundation (ASF) under one
+    or more contributor license agreements. See the NOTICE file
+    distributed with this work for additional information
+    regarding copyright ownership. The ASF licenses this file
+    to you under the Apache License, Version 2.0 (the
+    "License"); you may not use this file except in compliance
+    with the License. You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing,
+    software distributed under the License is distributed on an
+    "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+    KIND, either express or implied. See the License for the
+    specific language governing permissions and limitations
+    under the License.
+
+-->
+<databaseChangeLog
+        xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:schemaLocation="
+            http://www.liquibase.org/xml/ns/dbchangelog
+            http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-3.8.xsd">
+
+    <!-- GL reversal review: daily check that every loan reversal nets to zero per office and GL account. -->
+    <changeSet id="CGLT-797-2-gl-reversal-integrity-table" author="CBS remediation">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <tableExists tableName="m_gl_reversal_integrity_exception"/>
+            </not>
+        </preConditions>
+        <createTable tableName="m_gl_reversal_integrity_exception">
+            <column name="id" type="BIGINT" autoIncrement="true">
+                <constraints primaryKey="true" nullable="false"/>
+            </column>
+            <column name="loan_transaction_id" type="BIGINT">
+                <constraints nullable="false"/>
+            </column>
+            <column name="loan_id" type="BIGINT">
+                <constraints nullable="false"/>
+            </column>
+            <column name="office_id" type="BIGINT">
+                <constraints nullable="false"/>
+            </column>
+            <column name="account_id" type="BIGINT">
+                <constraints nullable="false"/>
+            </column>
+            <column name="net_amount" type="DECIMAL(19, 6)">
+                <constraints nullable="false"/>
+            </column>
+            <column name="detected_on_utc" type="DATETIME">
+                <constraints nullable="false"/>
+            </column>
+        </createTable>
+        <addUniqueConstraint tableName="m_gl_reversal_integrity_exception"
+                columnNames="loan_transaction_id, office_id, account_id" constraintName="uq_gl_reversal_integrity_txn_office_account"/>
+    </changeSet>
+
+    <!-- Inserted switched off: Operations switch it on in Scheduler Jobs once they agree to run it (it only reads loan
+         reversals and writes m_gl_reversal_integrity_exception). The first version inserted it switched on; its checksum
+         stays valid so a server that already ran that version keeps its job as it is. -->
+    <changeSet id="CGLT-797-3-gl-reversal-integrity-job" author="CBS remediation">
+        <validCheckSum>8:63e06ce2af093cdde591952f1633d167</validCheckSum>
+        <preConditions onFail="MARK_RAN">
+            <sqlCheck expectedResult="0">
+                SELECT COUNT(*) FROM job WHERE name = 'Check Loan GL Reversal Integrity'
+            </sqlCheck>
+        </preConditions>
+        <insert tableName="job">
+            <column name="name" value="Check Loan GL Reversal Integrity"/>
+            <column name="display_name" value="Check Loan GL Reversal Integrity"/>
+            <column name="cron_expression" value="0 30 5 * * ?"/>
+            <column name="create_time" valueDate="NOW()"/>
+            <column name="task_priority" valueNumeric="5"/>
+            <column name="group_name"/>
+            <column name="job_key" value="Check Loan GL Reversal Integrity _ DEFAULT"/>
+            <column name="is_active" valueBoolean="false"/>
+            <column name="currently_running" valueBoolean="false"/>
+            <column name="updates_allowed" valueBoolean="true"/>
+            <column name="scheduler_group" valueNumeric="0"/>
+            <column name="is_misfired" valueBoolean="false"/>
+            <column name="node_id" valueNumeric="1"/>
+            <column name="is_mismatched_job" valueBoolean="false"/>
+        </insert>
+    </changeSet>
+
+</databaseChangeLog>

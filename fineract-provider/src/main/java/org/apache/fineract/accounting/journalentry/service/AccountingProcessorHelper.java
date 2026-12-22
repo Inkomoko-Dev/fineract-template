@@ -179,6 +179,7 @@ public class AccountingProcessorHelper {
                     penaltyPaymentDetails, feePaymentDetails, transactionIsAccountTransfer);
             transaction.setCorrectionDate(correctionDate);
             transaction.setLoanToLoanTransfer(transactionIsLoanToLoanTransfer);
+            transaction.setOriginalTransactionId((Long) map.get("originalTransactionId"));
             newLoanTransactions.add(transaction);
 
         }
@@ -881,6 +882,64 @@ public class AccountingProcessorHelper {
                 null, loanTransaction, savingsAccountTransaction, clientTransaction, shareTransactionId);
 
         JournalEntry JE = this.glJournalEntryRepository.saveAndFlush(journalEntry);
+    }
+
+    /**
+     * CGLT-797 / GL reversal review: posts the exact opposite of the entries still standing for a loan transaction,
+     * per office and GL account, and nothing when none were booked. Each leg goes to the office the original entry was
+     * booked in, not the loan's current office. Earlier reversals (posted as opposite entries) are netted in, so
+     * running it twice posts nothing the second time.
+     *
+     * @param office
+     *            used only for entries whose office is missing
+     * @return the number of entries posted
+     */
+    public int reverseJournalEntriesPostedForLoanTransaction(final Office office, final String currencyCode, final Long loanId,
+            final String transactionId, final LocalDate transactionDate, final boolean isCorrection, final LocalDate correctionDate) {
+        return reverseJournalEntriesPostedForLoanTransaction(office, currencyCode, loanId, transactionId, null, transactionDate,
+                isCorrection, correctionDate);
+    }
+
+    /**
+     * As above, for a reversal transaction: undoes the entries booked for {@code originalTransactionId} and records them
+     * under {@code transactionId}. With no original, the transaction's own entries are undone.
+     */
+    public int reverseJournalEntriesPostedForLoanTransaction(final Office office, final String currencyCode, final Long loanId,
+            final String transactionId, final Long originalTransactionId, final LocalDate transactionDate, final boolean isCorrection,
+            final LocalDate correctionDate) {
+        final String loanTransactionId = StringUtils.removeStart(transactionId, LOAN_TRANSACTION_IDENTIFIER);
+        if (!StringUtils.isNumeric(loanTransactionId)) {
+            return 0;
+        }
+        final String sourceTransactionId = originalTransactionId != null ? String.valueOf(originalTransactionId) : loanTransactionId;
+        final Map<String, Office> offices = new LinkedHashMap<>();
+        final Map<String, GLAccount> accounts = new LinkedHashMap<>();
+        final Map<String, BigDecimal> netDebit = new LinkedHashMap<>();
+        for (final JournalEntry entry : this.glJournalEntryRepository
+                .findJournalEntriesByLoanTransactionId(LOAN_TRANSACTION_IDENTIFIER + sourceTransactionId)) {
+            final Office entryOffice = entry.getOffice() != null ? entry.getOffice() : office;
+            final GLAccount account = entry.getGlAccount();
+            final String key = (entryOffice == null ? "-" : String.valueOf(entryOffice.getId())) + "/" + account.getId();
+            final BigDecimal signed = entry.isDebitEntry() ? entry.getAmount() : entry.getAmount().negate();
+            offices.putIfAbsent(key, entryOffice);
+            accounts.putIfAbsent(key, account);
+            netDebit.merge(key, signed, BigDecimal::add);
+        }
+        int posted = 0;
+        for (final Map.Entry<String, BigDecimal> net : netDebit.entrySet()) {
+            final Office entryOffice = offices.get(net.getKey());
+            final GLAccount account = accounts.get(net.getKey());
+            if (net.getValue().signum() > 0) {
+                createCreditJournalEntryForLoan(entryOffice, currencyCode, account, loanId, loanTransactionId, transactionDate,
+                        net.getValue(), isCorrection, correctionDate);
+                posted++;
+            } else if (net.getValue().signum() < 0) {
+                createDebitJournalEntryForLoan(entryOffice, currencyCode, account, loanId, loanTransactionId, transactionDate,
+                        net.getValue().negate(), isCorrection, correctionDate);
+                posted++;
+            }
+        }
+        return posted;
     }
 
     private void createCreditJournalEntryForLoan(final Office office, final String currencyCode, final GLAccount account, final Long loanId,

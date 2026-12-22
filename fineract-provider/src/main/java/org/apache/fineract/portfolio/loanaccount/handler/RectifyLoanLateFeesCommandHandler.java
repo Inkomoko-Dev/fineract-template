@@ -38,8 +38,8 @@ public class RectifyLoanLateFeesCommandHandler implements NewCommandSourceHandle
     private final DataIntegrityErrorHandler dataIntegrityErrorHandler;
 
     /**
-     * Not {@code @Transactional}: {@link LoanLateFeeRectifyService} opens short JDBC transactions itself and must not
-     * share a persistence context with the daily late-fee JPA engine.
+     * Not {@code @Transactional}: {@link LoanLateFeeRectifyService} runs each loan in its own new transaction, so a
+     * failed rectify changes nothing on the loan.
      */
     @Override
     public CommandProcessingResult processCommand(final JsonCommand command) {

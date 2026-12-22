@@ -34,6 +34,8 @@ import org.apache.fineract.infrastructure.core.domain.JdbcSupport;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
 import org.apache.fineract.organisation.monetary.data.CurrencyData;
 import org.apache.fineract.portfolio.charge.data.ChargeData;
+import org.apache.fineract.portfolio.charge.domain.ChargeCalculationType;
+import org.apache.fineract.portfolio.charge.domain.ChargeTimeType;
 import org.apache.fineract.portfolio.charge.service.ChargeDropdownReadPlatformService;
 import org.apache.fineract.portfolio.charge.service.ChargeEnumerations;
 import org.apache.fineract.portfolio.common.service.DropdownReadPlatformService;
@@ -276,6 +278,19 @@ public class LoanChargeReadPlatformServiceImpl implements LoanChargeReadPlatform
             params = new Object[] { loanId, periodNumber, chargeId };
         }
         return this.jdbcTemplate.queryForList(sql, Integer.class, params);
+    }
+
+    @Override
+    public boolean hasLateFeesAwaitingRectify(final Long loanId) {
+        // Same rows LoanLateFeeRectifyService removes: active, unwaived rows of the product's percentage
+        // overdue-installment late fee that are not themselves a percentage (the daily and flat monthly fees).
+        final Integer count = this.jdbcTemplate.queryForObject("select count(1) from m_loan_charge lc"
+                + " join m_charge c on c.id = lc.charge_id"
+                + " where lc.loan_id = ? and lc.is_active = true and lc.waived = false and lc.is_penalty = true"
+                + " and c.charge_time_enum = ? and c.charge_calculation_enum = ? and lc.charge_calculation_enum <> ?", Integer.class,
+                loanId, ChargeTimeType.OVERDUE_INSTALLMENT.getValue(), ChargeCalculationType.PERCENT_OF_AMOUNT.getValue(),
+                ChargeCalculationType.PERCENT_OF_AMOUNT.getValue());
+        return count != null && count > 0;
     }
 
     @Override

@@ -687,7 +687,9 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
             }
             LoanScheduleAccrualData accrualData = new LoanScheduleAccrualData(loanId, officeId, installment.getInstallmentNumber(),
                     accrualStartDate, repaymentFrequency, repayEvery, installment.getDueDate(), installment.getFromDate(),
-                    installment.getId(), loanProductId, installment.getInterestCharged(currency).getAmount(),
+                    installment.getId(), loanProductId,
+                    installment.getInterestCharged(currency).minus(installment.getInterestCancelled(currency))
+                            .minus(installment.getInterestWrittenOff(currency)).getAmount(),
                     installment.getFeeChargesCharged(currency).getAmount(), installment.getPenaltyChargesCharged(currency).getAmount(),
                     installment.getInterestAccrued(currency).getAmount(), installment.getFeeAccrued(currency).getAmount(),
                     installment.getPenaltyAccrued(currency).getAmount(), currencyData, interestCalculatedFrom,
@@ -834,7 +836,8 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
         Money feePayable = foreCloseDetail.getFeeChargesCharged(currency);
         Money penaltyPayable = foreCloseDetail.getPenaltyChargesCharged(currency);
         Money payPrincipal = foreCloseDetail.getPrincipal(currency);
-        loan.updateInstallmentsPostDate(foreClosureDate);
+        final Long penaltyWaitPeriod = this.configurationDomainService.retrievePenaltyWaitPeriod();
+        loan.updateInstallmentsPostDate(foreClosureDate, penaltyWaitPeriod == null ? 0 : penaltyWaitPeriod.intValue());
 
         LoanTransaction payment = null;
         final boolean isRepayGreater = payPrincipal.plus(interestPayable).plus(feePayable).plus(penaltyPayable).isGreaterThanZero();

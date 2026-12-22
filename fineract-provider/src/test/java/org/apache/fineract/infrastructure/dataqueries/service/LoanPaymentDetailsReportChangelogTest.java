@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.common.base.Splitter;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -169,8 +170,8 @@ class LoanPaymentDetailsReportChangelogTest {
         final Matcher matcher = TRANSACTION_TYPES.matcher(effectiveSql);
         while (matcher.find()) {
             if (matcher.group(1) != null) {
-                for (final String type : matcher.group(1).split(",")) {
-                    types.add(type.trim());
+                for (final String type : Splitter.on(',').trimResults().omitEmptyStrings().split(matcher.group(1))) {
+                    types.add(type);
                 }
             } else {
                 types.add(matcher.group(2));

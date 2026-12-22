@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import lombok.RequiredArgsConstructor;
 import org.apache.fineract.accounting.closure.domain.GLClosure;
 import org.apache.fineract.accounting.common.AccountingConstants.AccrualAccountsForLoan;
@@ -45,10 +46,19 @@ public class AccrualBasedAccountingProcessorForLoan implements AccountingProcess
 
     @Override
     public void createJournalEntriesForLoan(final LoanDTO loanDTO) {
-        final GLClosure latestGLClosure = this.helper.getLatestClosureByBranch(loanDTO.getOfficeId());
-        final Office office = this.helper.getOfficeById(loanDTO.getOfficeId());
+        final Map<Long, Office> offices = new HashMap<>();
+        final Map<Long, Optional<GLClosure>> closures = new HashMap<>();
         for (final LoanTransactionDTO loanTransactionDTO : loanDTO.getNewLoanTransactions()) {
             final LocalDate transactionDate = loanTransactionDTO.getTransactionDate();
+            // Moved-loan replay fix (KE/KC double booking): book each transaction in its own office, as the cash-based processor does. A loan moved to
+            // another office (e.g. Kenya -> Capital Kenya) keeps its old transactions' office; a replay copies that office
+            // onto the replacement (LoanTransaction.copyTransactionProperties). Using the loan's current office instead
+            // re-booked pre-move repayments into the new office (and the new entity in Odoo) while the original entries
+            // stayed in the old one.
+            final Long officeId = transactionOfficeId(loanDTO, loanTransactionDTO);
+            final Office office = offices.computeIfAbsent(officeId, this.helper::getOfficeById);
+            final GLClosure latestGLClosure = closures
+                    .computeIfAbsent(officeId, id -> Optional.ofNullable(this.helper.getLatestClosureByBranch(id))).orElse(null);
             final boolean correctionRequired = this.helper.checkForBranchClosures(latestGLClosure, transactionDate);
 
             if (correctionRequired) {
@@ -56,6 +66,15 @@ public class AccrualBasedAccountingProcessorForLoan implements AccountingProcess
                 if (loanTransactionDTO.getCorrectionDate() == null) {
                     loanTransactionDTO.setCorrectionDate(DateUtils.getStartOfCurrentMonth());
                 }
+            }
+            // CGLT-797 / GL reversal review: a reversal undoes exactly what was booked for the transaction, in the
+            // office and GL accounts it was booked to, and nothing if nothing was booked. Recomputing it from the
+            // transaction's current figures and today's office and mappings left GL unbalanced per account.
+            if (loanTransactionDTO.isReversed()) {
+                this.helper.reverseJournalEntriesPostedForLoanTransaction(office, loanDTO.getCurrencyCode(), loanDTO.getLoanId(),
+                        loanTransactionDTO.getTransactionId(), loanTransactionDTO.getOriginalTransactionId(), transactionDate, loanTransactionDTO.isCorrection(),
+                        loanTransactionDTO.getCorrectionDate());
+                continue;
             }
             /** Handle Disbursements **/
             if (loanTransactionDTO.getTransactionType().isDisbursement()) {
@@ -119,6 +138,11 @@ public class AccrualBasedAccountingProcessorForLoan implements AccountingProcess
                 // journal entries are posted directly in LoanWritePlatformServiceJpaRepositoryImpl
             }
         }
+    }
+
+    /** The transaction's own office; the loan's office only when the transaction carries none. */
+    static Long transactionOfficeId(final LoanDTO loanDTO, final LoanTransactionDTO loanTransactionDTO) {
+        return loanTransactionDTO.getOfficeId() != null ? loanTransactionDTO.getOfficeId() : loanDTO.getOfficeId();
     }
 
     /**
