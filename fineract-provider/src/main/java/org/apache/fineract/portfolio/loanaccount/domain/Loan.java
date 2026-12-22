@@ -4247,6 +4247,15 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
                     "adjustment.is.only.allowed.to.repayment.or.waiver.or.creditbalancerefund.transactions", errorMessage);
         }
 
+        // CGLT-797: reversing only the waiver transaction left the charge waived, so the client did not owe it although the
+        // GL entries of the waiver had been reversed. Make the charge owed again before the replay below.
+        if (transactionForAdjustment.isChargesWaiver()) {
+            for (final LoanChargePaidBy waived : transactionForAdjustment.getLoanChargesPaid()) {
+                waived.getLoanCharge().undoWaiver(getCurrency(), Money.of(getCurrency(), waived.getAmount()),
+                        waived.getInstallmentNumber());
+            }
+        }
+
         transactionForAdjustment.reverse();
         transactionForAdjustment.manuallyAdjustedOrReversed();
 

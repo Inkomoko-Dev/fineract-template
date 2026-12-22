@@ -116,6 +116,23 @@ public class LoanInstallmentCharge extends AbstractPersistableCustom implements 
         return amountWaived;
     }
 
+    /**
+     * CGLT-797: takes back at most {@code maxAmount} of what was waived on this row, so it is owed again, and returns what
+     * was taken back.
+     */
+    public Money undoWaiverUpTo(final MonetaryCurrency currency, final Money maxAmount) {
+        final Money waivedSoFar = getAmountWaived(currency);
+        final Money restored = maxAmount.isGreaterThan(waivedSoFar) ? waivedSoFar : maxAmount;
+        if (!restored.isGreaterThanZero()) {
+            return Money.zero(currency);
+        }
+        this.amountWaived = waivedSoFar.minus(restored).getAmount();
+        this.amountOutstanding = calculateOutstanding();
+        this.paid = false;
+        this.waived = false;
+        return restored;
+    }
+
     public Money getAmountWaived(final MonetaryCurrency currency) {
         return Money.of(currency, this.amountWaived);
     }

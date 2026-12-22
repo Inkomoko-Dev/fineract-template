@@ -47,6 +47,8 @@ import org.apache.fineract.portfolio.charge.domain.Charge;
 import org.apache.fineract.portfolio.charge.domain.ChargeCalculationType;
 import org.apache.fineract.portfolio.charge.domain.ChargePaymentMode;
 import org.apache.fineract.portfolio.charge.domain.ChargeTimeType;
+import org.apache.fineract.portfolio.loanaccount.data.HolidayDetailDTO;
+import org.apache.fineract.portfolio.loanaccount.data.ScheduleGeneratorDTO;
 import org.apache.fineract.portfolio.loanproduct.domain.LoanProductRelatedDetail;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -302,6 +304,33 @@ public class LoanHistoricalPenaltyWaiverTest {
                     .add(transaction.getOverPaymentPortion(KES).getAmount());
             assertAmount(transaction.getAmount(KES).getAmount().toPlainString(), split);
         }
+    }
+
+    @Test
+    @DisplayName("undoing the waiver reverses it and makes the penalty owed again, so the repayments settle it as before")
+    public void undoingTheWaiverMakesThePenaltyOwedAgain() {
+        final Fixture fixture = new Fixture();
+        final HistoricalPenaltyWaiverResult result = fixture.loan.waiveLoanChargeHistorically(fixture.penalty, new LinkedHashMap<>(),
+                new ArrayList<>(), new ArrayList<>(), null, null, JANUARY_DUE, Money.zero(KES));
+        adoptReplacements(fixture.loan, result);
+        final LoanTransaction waiver = result.getWaiveTransaction();
+        assertAmount("0.00", penaltyPortionOfEveryLiveRepayment(fixture.loan));
+        ReflectionTestUtils.setField(fixture.loan, "loanStatus", LoanStatus.ACTIVE.getValue());
+        final HolidayDetailDTO holidays = mock(HolidayDetailDTO.class);
+        when(holidays.isAllowTransactionsOnHoliday()).thenReturn(true);
+        when(holidays.isAllowTransactionsOnNonWorkingDay()).thenReturn(true);
+        final ScheduleGeneratorDTO schedule = mock(ScheduleGeneratorDTO.class);
+        when(schedule.getHolidayDetailDTO()).thenReturn(holidays);
+        final LoanTransaction nothing = LoanTransaction.repayment(fixture.loan.getOffice(), Money.zero(KES), null,
+                waiver.getTransactionDate(), null);
+
+        final LoanLifecycleStateMachine lifecycle = mock(LoanLifecycleStateMachine.class, call -> LoanStatus.ACTIVE);
+        fixture.loan.adjustExistingTransaction(nothing, lifecycle, waiver, new ArrayList<>(), new ArrayList<>(), schedule, false);
+
+        assertTrue(waiver.isReversed());
+        assertAmount("0.00", fixture.penalty.getAmountWaived(KES).getAmount());
+        assertFalse(fixture.penalty.isWaived());
+        assertAmount("5000.00", fixture.penalty.getAmountPaid(KES).add(fixture.penalty.getAmountOutstanding(KES)).getAmount());
     }
 
     private LoanTransaction activeCancellationTransaction(final Loan loan) {

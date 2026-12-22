@@ -1461,14 +1461,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         ScheduleGeneratorDTO scheduleGeneratorDTO = this.loanUtilService.buildScheduleGeneratorDTO(loan, recalculateFrom);
 
         // Determine if this is a post-transfer correction that should bypass transfer date validation
-        boolean bypassTransferDateValidation = false;
-        Client client = loan.client();
-        if (client != null && client.getOfficeJoiningLocalDate() != null) {
-            final LocalDate clientOfficeJoiningDate = client.getOfficeJoiningLocalDate();
-            if (transactionToAdjust.getTransactionDate().isBefore(clientOfficeJoiningDate)) {
-                bypassTransferDateValidation = true;
-            }
-        }
+        final boolean bypassTransferDateValidation = isBeforeClientJoinedOffice(loan, transactionToAdjust);
 
         final ChangedTransactionDetail changedTransactionDetail = loan.adjustExistingTransaction(newTransactionDetail,
                 defaultLoanLifecycleStateMachine(), transactionToAdjust, existingTransactionIds, existingReversedTransactionIds,
@@ -2374,9 +2367,23 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
         final Map<String, Object> changes = new LinkedHashMap<>(3);
 
+        // CGLT-797: a late fee is not an instalment fee, so its undo used to skip everything below and still report success.
+        if (!loanCharge.isInstalmentFee()) {
+            if (loanTransaction.isReversed()) {
+                throw new LoanChargeWaiveCannotBeReversedException(LoanChargeWaiveCannotUndoReason.ALREADY_REVERSED,
+                        loanTransaction.getId());
+            }
+            if (!loanCharge.isActive() || !loanCharge.getAmountWaived(loan.getCurrency()).isGreaterThanZero()) {
+                throw new LoanChargeWaiveCannotBeReversedException(LoanChargeWaiveCannotUndoReason.NOT_WAIVED, loanChargeId);
+            }
+        }
+
         businessEventNotifierService.notifyPreBusinessEvent(new LoanWaiveChargeUndoBusinessEvent(loanCharge));
 
-        if (loanCharge.isInstalmentFee()) {
+        if (!loanCharge.isInstalmentFee()) {
+            changes.put("amount", loanTransaction.getAmount(loan.getCurrency()).getAmount());
+            undoChargeWaiverAndReplay(loan, loanTransaction);
+        } else {
             LoanInstallmentCharge chargePerInstallment = null;
 
             // final Integer installmentNumber = command.integerValueOfParameterNamed("installmentNumber");
@@ -2478,6 +2485,35 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 .withEntityId(loanChargeId) //
                 .withLoanId(loanId) //
                 .with(changes).build();
+    }
+
+    /** Same steps as undoing the waiver from the transaction screen ({@link #adjustLoanTransaction}) with no new amount. */
+    private void undoChargeWaiverAndReplay(final Loan loan, final LoanTransaction waiver) {
+        final List<Long> existingTransactionIds = new ArrayList<>();
+        final List<Long> existingReversedTransactionIds = new ArrayList<>();
+        final LocalDate today = DateUtils.getBusinessLocalDate();
+        final LocalDate recalculateFrom = loan.repaymentScheduleDetail().isInterestRecalculationEnabled() ? waiver.getTransactionDate()
+                : null;
+        final LoanTransaction nothing = LoanTransaction.repayment(loan.getOffice(), Money.zero(loan.getCurrency()), null, today, null);
+        final ChangedTransactionDetail changedTransactionDetail = loan.adjustExistingTransaction(nothing,
+                defaultLoanLifecycleStateMachine(), waiver, existingTransactionIds, existingReversedTransactionIds,
+                this.loanUtilService.buildScheduleGeneratorDTO(loan, recalculateFrom), isBeforeClientJoinedOffice(loan, waiver));
+        saveAndFlushLoanWithDataIntegrityViolationChecks(loan);
+        if (changedTransactionDetail != null) {
+            for (final Map.Entry<Long, LoanTransaction> mapEntry : changedTransactionDetail.getNewTransactionMappings().entrySet()) {
+                this.loanTransactionRepository.save(mapEntry.getValue());
+                loan.addLoanTransaction(mapEntry.getValue());
+                this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
+            }
+        }
+        postJournalEntries(loan, existingTransactionIds, existingReversedTransactionIds);
+        this.loanAccountDomainService.recalculateAccruals(loan);
+    }
+
+    private boolean isBeforeClientJoinedOffice(final Loan loan, final LoanTransaction transaction) {
+        final Client client = loan.client();
+        return client != null && client.getOfficeJoiningLocalDate() != null
+                && transaction.getTransactionDate().isBefore(client.getOfficeJoiningLocalDate());
     }
 
     @Transactional
