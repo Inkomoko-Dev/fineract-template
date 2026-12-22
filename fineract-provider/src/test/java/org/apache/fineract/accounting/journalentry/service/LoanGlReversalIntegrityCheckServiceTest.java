@@ -26,10 +26,12 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 /**
@@ -97,5 +99,73 @@ class LoanGlReversalIntegrityCheckServiceTest {
         assertTrue(LoanGlReversalIntegrityCheckService.REVERSAL_PAIR_SQL
                 .contains("j.loan_transaction_id in (t.id, t.original_transaction_id)"));
         assertTrue(LoanGlReversalIntegrityCheckService.REVERSAL_PAIR_SQL.contains("t.is_reversal = 1 and t.is_reversed = 0"));
+    }
+
+    @Test
+    void undoneWriteOffThatBalancesIsNotFlagged() {
+        final JdbcTemplate db = database();
+        writeOff(db, "100.00");
+
+        new LoanGlReversalIntegrityCheckService(db).checkReversalsSince(NOW);
+
+        assertEquals(0, findings(db, 1L) + findings(db, 2L), "the write-off and its reversal cancel each other");
+    }
+
+    @Test
+    void undoneWriteOffThatDoesNotBalanceIsFlaggedOnceOnTheReversal() {
+        final JdbcTemplate db = database();
+        writeOff(db, "60.00");
+
+        new LoanGlReversalIntegrityCheckService(db).checkReversalsSince(NOW);
+
+        assertEquals(0, findings(db, 1L));
+        assertEquals(2, findings(db, 2L), "one row per GL account");
+    }
+
+    @Test
+    void reversedTransactionLeftInTheGlIsStillFlagged() {
+        final JdbcTemplate db = database();
+        db.update("insert into m_loan_transaction values (3, 10, null, true, false, ?, ?)", NOW.minusDays(30), NOW.minusHours(1));
+        entry(db, 3L, 1L, 1, "40.00");
+        entry(db, 3L, 2L, 2, "40.00");
+
+        new LoanGlReversalIntegrityCheckService(db).checkReversalsSince(NOW);
+
+        assertEquals(2, findings(db, 3L));
+    }
+
+    /** Write-off 1 of 100, undone by reversal transaction 2, which books {@code reversedAmount} the other way round. */
+    private static void writeOff(final JdbcTemplate db, final String reversedAmount) {
+        db.update("insert into m_loan_transaction values (1, 10, null, true, false, ?, ?)", NOW.minusDays(30), NOW.minusHours(1));
+        db.update("insert into m_loan_transaction values (2, 10, 1, false, true, ?, ?)", NOW.minusHours(1), NOW.minusHours(1));
+        entry(db, 1L, 1L, 2, "100.00");
+        entry(db, 1L, 2L, 1, "100.00");
+        entry(db, 2L, 1L, 1, reversedAmount);
+        entry(db, 2L, 2L, 2, reversedAmount);
+    }
+
+    private static void entry(final JdbcTemplate db, final long transactionId, final long accountId, final int type,
+            final String amount) {
+        db.update("insert into acc_gl_journal_entry values (?, 3, ?, ?, ?)", transactionId, accountId, type, new BigDecimal(amount));
+    }
+
+    private static int findings(final JdbcTemplate db, final long transactionId) {
+        return db.queryForObject("select count(*) from m_gl_reversal_integrity_exception where loan_transaction_id = ?", Integer.class,
+                transactionId);
+    }
+
+    private static JdbcTemplate database() {
+        final DriverManagerDataSource dataSource = new DriverManagerDataSource();
+        dataSource.setDriverClassName("org.h2.Driver");
+        dataSource.setUrl("jdbc:h2:mem:glcheck" + System.nanoTime() + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE");
+        final JdbcTemplate db = new JdbcTemplate(dataSource);
+        db.execute("create table m_loan_transaction (id bigint primary key, loan_id bigint, original_transaction_id bigint,"
+                + " is_reversed boolean, is_reversal boolean, created_on_utc timestamp, last_modified_on_utc timestamp)");
+        db.execute("create table acc_gl_journal_entry (loan_transaction_id bigint, office_id bigint, account_id bigint,"
+                + " type_enum int, amount decimal(19,6))");
+        db.execute("create table m_gl_reversal_integrity_exception (id bigint auto_increment primary key, loan_transaction_id bigint,"
+                + " loan_id bigint, office_id bigint, account_id bigint, net_amount decimal(19,6), detected_on_utc timestamp,"
+                + " unique (loan_transaction_id, office_id, account_id))");
+        return db;
     }
 }
