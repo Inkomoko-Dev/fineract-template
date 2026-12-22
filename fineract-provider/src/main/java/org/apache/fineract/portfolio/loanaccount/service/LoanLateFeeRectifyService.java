@@ -164,6 +164,7 @@ public class LoanLateFeeRectifyService {
         changes.put("penaltyPercentFromCharge", ctx.monthlyRate);
         changes.put("feeIntervalMonths", ctx.monthInterval);
         changes.put("penaltyGraceDays", ctx.gracePeriod);
+        changes.put("loanStatusId", refresh.get("loanStatusId"));
         changes.put("arrearsRefreshed", true);
         changes.put("recomputed", true);
         return new CommandProcessingResultBuilder().withLoanId(loanId).with(changes).build();
@@ -683,6 +684,11 @@ public class LoanLateFeeRectifyService {
 
             refreshPersistenceContext();
             final Loan refreshed = this.loanAssembler.assembleFrom(loanId);
+            // The replay can settle the loan: cash parked as overpayment now pays a fee it could not reach before. A
+            // repayment would then mark the loan overpaid or closed, so rectify does too.
+            if (refreshed.updateStatusIfSettled()) {
+                this.loanRepositoryWrapper.saveAndFlush(refreshed);
+            }
             if (refreshed.isOpen() && refreshed.repaymentScheduleDetail().isInterestRecalculationEnabled()
                     && refreshed.loanProduct().isArrearsBasedOnOriginalSchedule()) {
                 this.loanArrearsAgingService.updateLoanArrearsAgeingDetailsWithOriginalSchedule(refreshed);
@@ -693,6 +699,7 @@ public class LoanLateFeeRectifyService {
             final Map<String, Object> result = new LinkedHashMap<>();
             result.put("repaymentsReprocessed", true);
             result.put("penaltyTotals", totals);
+            result.put("loanStatusId", refreshed.getLoanStatus());
             return result;
         });
     }
