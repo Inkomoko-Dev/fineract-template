@@ -1169,6 +1169,7 @@ public class OdooServiceImpl implements OdooService {
             }
             List<JournalEntry> JE = this.journalEntryRepository.findJournalEntriesByIsOddoPosted(false,
                     transaction.getLoanTransactionId());
+            // Posted originals are excluded by the query. Reversed rows still in this list are unposted originals.
             if (Boolean.TRUE.equals(transaction.getIsReversed())
                     && Long.valueOf(LoanTransactionType.ACCRUAL.getValue().longValue()).equals(transaction.getTransactionType())
                     && JE.stream().anyMatch(JournalEntry::isReversed)) {

@@ -564,6 +564,7 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
             throw new GeneralPlatformDomainRuleException("error.msg.loan.accrual.journals.already.reversed",
                     "One or more original accrual journal entries have already been reversed.");
         }
+        // Match the Odoo journal sweep, which excludes ETB loans from posting.
         if (this.configurationDomainService.isOdooIntegrationEnabled()
                 && originalEntries.stream().anyMatch(entry -> !"ETB".equals(entry.getCurrencyCode()) && !entry.isOddoPosted())) {
             throw new GeneralPlatformDomainRuleException("error.msg.loan.accrual.original.journals.not.posted.to.odoo",

@@ -500,6 +500,33 @@ public class OdooServiceImplTest {
         verify(sweep, never()).createJournalEntryToOddo(any(), any(), any(), any(), any(), any(), any());
     }
 
+    @Test
+    void sweepSendsOnlyPendingAccrualReversalLinesWhenOriginalsArePosted() throws Exception {
+        ReflectionTestUtils.setField(odooService, "integrationLayerEnabled", true);
+        final Long transactionId = 42L;
+        final Long accrualType = LoanTransactionType.ACCRUAL.getValue().longValue();
+        given(configurationDomainService.isOdooIntegrationEnabled()).willReturn(true);
+        given(loanReadPlatformService.retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo())
+                .willReturn(List.of(new LoanTransactionNotPostedToOdooInstanceData(transactionId, 7L, "000000007", accrualType, true,
+                        "4", LocalDate.of(2026, 5, 25), "KES", "Nairobi", 1L)));
+        given(dispatchClaim.claim(transactionId)).willReturn(true);
+
+        // The repository's isOddoPosted=false filter excludes the posted originals, even though they are reversed.
+        final List<JournalEntry> pendingReversals = List.of(mock(JournalEntry.class), mock(JournalEntry.class));
+        given(journalEntryRepository.findJournalEntriesByIsOddoPosted(false, transactionId)).willReturn(pendingReversals);
+        final OdooServiceImpl sweep = org.mockito.Mockito.spy(odooService);
+        final JsonObject queued = new JsonObject();
+        queued.addProperty("success", true);
+        queued.addProperty("ack", true);
+        org.mockito.Mockito.doReturn(queued).when(sweep).createJournalEntryToOddo(pendingReversals, transactionId, accrualType, true,
+                "000000007", "Nairobi", 1L);
+
+        sweep.postJournalEntryToOddo();
+
+        verify(sweep).createJournalEntryToOddo(pendingReversals, transactionId, accrualType, true, "000000007", "Nairobi", 1L);
+        verify(dispatchClaim, never()).release(transactionId);
+    }
+
     private static JournalEntry reversalLine(final Office office, final LoanTransaction accrual, final LocalDate date,
             final String accountCode, final JournalEntryType type) {
         final GLAccount account = mock(GLAccount.class);
