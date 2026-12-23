@@ -22,6 +22,7 @@ import static org.apache.fineract.portfolio.savings.domain.SavingsAccountStatusT
 
 import java.time.LocalDate;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -30,7 +31,6 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.accounting.journalentry.exception.JournalEntryInvalidException;
 import org.apache.fineract.infrastructure.configuration.domain.ConfigurationDomainService;
-import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant;
 import org.apache.fineract.infrastructure.core.exception.ExceptionHelper;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
@@ -55,8 +55,6 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
-import org.springframework.security.core.Authentication;
-import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -135,50 +133,22 @@ public class SavingsSchedularServiceImpl implements SavingsSchedularService {
     @Override
     @CronTarget(jobName = JobName.POST_INTEREST_FOR_SAVINGS)
     public void postInterestForAccountsThreaded(Map<String, String> jobParameters) throws JobExecutionException {
-
+        final List<Long> activeSavingsAccounts = new ArrayList<>(
+                this.savingAccountReadPlatformService.retrieveActiveSavingAccountsWithZeroInterest());
+        activeSavingsAccounts.addAll(this.savingAccountReadPlatformService.retrieveActiveOverdraftSavingAccounts());
+        final JobRunner<List<Long>> runner = new SavingsInterestJobRunner(DateUtils.getLocalDateOfTenant());
         try {
-            Thread nonInterestRecalculationThread = new Thread(new SavingsInterestRunnable());
-            nonInterestRecalculationThread.start();
-            nonInterestRecalculationThread.join();
-        } catch (InterruptedException e) {
-            logger.error("Thread Interrupted for Post  : " + e.getMessage());
-        }
-    }
-
-    private class SavingsInterestRunnable implements Runnable {
-
-        final FineractPlatformTenant tenant;
-        final Authentication auth;
-        final Map<String, Object> jobParams;
-        final LocalDate jobRunDate;
-
-        public SavingsInterestRunnable() {
-            this.tenant = ThreadLocalContextUtil.getTenant();
-            if (SecurityContextHolder.getContext() == null) {
-                this.auth = null;
-            } else {
-                this.auth = SecurityContextHolder.getContext().getAuthentication();
+            final String errors = this.jobExecuter.executeJob(activeSavingsAccounts, runner);
+            if (errors != null && !errors.isBlank()) {
+                throw new JobExecutionException(List.of(new IllegalStateException(errors.trim())));
             }
-
-            this.jobParams = ThreadLocalContextUtil.getJobParams();
-            this.jobRunDate = DateUtils.getLocalDateOfTenant();
-        }
-
-        @Override
-        public void run() {
-            ThreadLocalContextUtil.setTenant(tenant);
-            ThreadLocalContextUtil.setJobParams(jobParams);
-            if (this.auth != null) {
-                SecurityContextHolder.getContext().setAuthentication(this.auth);
+            if (Thread.currentThread().isInterrupted()) {
+                throw new JobExecutionException(List.of(new InterruptedException("Post Interest For Savings was interrupted")));
             }
-            final List<Long> activeSavingsAccounts = savingAccountReadPlatformService.retrieveActiveSavingAccountsWithZeroInterest();
-            activeSavingsAccounts.addAll(savingAccountReadPlatformService.retrieveActiveOverdraftSavingAccounts());
-            JobRunner<List<Long>> runner = new SavingsInterestJobRunner(jobRunDate);
-            try {
-                jobExecuter.executeJob(activeSavingsAccounts, runner);
-            } catch (JobExecutionException ex) {
-                throw new RuntimeException(ex);
-            }
+        } catch (final JobExecutionException ex) {
+            throw ex;
+        } catch (final RuntimeException ex) {
+            throw new JobExecutionException(List.of(ex));
         }
     }
 
@@ -243,8 +213,8 @@ public class SavingsSchedularServiceImpl implements SavingsSchedularService {
                         Thread.sleep(1000 + (randomNum * 1000));
                         numberOfRetries = numberOfRetries + 1;
                     } catch (InterruptedException e) {
-                        sb.append("Post interest for savings failed " + exception.getMessage());
-                        break;
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("Post interest for savings interrupted", e);
                     }
                 } catch (Exception e) {
                     if (e instanceof JournalEntryInvalidException) {
