@@ -134,7 +134,7 @@ public class SmsPhoneWhitelistService {
             return;
         }
         SmsMessage sms = optionalSms.get();
-        sms.setStatusType(SmsMessageStatusType.FAILED.getValue());
+        sms.updateStatus(SmsMessageStatusType.FAILED.getValue());
         sms.setErrorMessage(BLOCKED_ERROR_MESSAGE);
         smsMessageRepository.saveAndFlush(sms);
     }

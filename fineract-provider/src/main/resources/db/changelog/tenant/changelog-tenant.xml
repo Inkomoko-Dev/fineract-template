@@ -202,4 +202,5 @@
     <include file="parts/CGLT-774_whatsapp_sla_notified.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-774_stagger_sms_and_reminder_crons.xml" relativeToChangelogFile="true"/>
     <include file="parts/CGLT-774_provisioning_month_end_cron.xml" relativeToChangelogFile="true"/>
+    <include file="parts/CGLT-774_sms_status_updated_on.xml" relativeToChangelogFile="true"/>
 </databaseChangeLog>

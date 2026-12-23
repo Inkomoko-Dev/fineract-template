@@ -18,7 +18,7 @@
  */
 package org.apache.fineract.infrastructure.sms.domain;
 
-import java.time.LocalDate;
+import java.time.LocalDateTime;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -32,10 +32,13 @@ public interface SmsMessageRepository extends JpaRepository<SmsMessage, Long>, J
 
     Page<SmsMessage> findByStatusType(Integer status, Pageable pageable);
 
+    Page<SmsMessage> findByStatusTypeAndIdGreaterThanOrderByIdAsc(Integer status, Long afterId, Pageable pageable);
+
     @Transactional
     @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("UPDATE SmsMessage sms SET sms.statusType = :pendingStatus WHERE sms.statusType = :waitingStatus "
-            + "AND (sms.externalId is null OR sms.externalId = '') AND sms.submittedOnDate < :businessDate")
-    int reclaimStuckWaitingMessages(@Param("pendingStatus") int pendingStatus, @Param("waitingStatus") int waitingStatus,
-            @Param("businessDate") LocalDate businessDate);
+    @Query("UPDATE SmsMessage sms SET sms.statusType = :pendingStatus, sms.statusUpdatedOn = :reclaimedOn "
+            + "WHERE sms.statusType = :waitingStatus AND (sms.externalId is null OR sms.externalId = '') "
+            + "AND sms.statusUpdatedOn is null")
+    int reclaimLegacyWaitingMessages(@Param("pendingStatus") int pendingStatus, @Param("waitingStatus") int waitingStatus,
+            @Param("reclaimedOn") LocalDateTime reclaimedOn);
 }

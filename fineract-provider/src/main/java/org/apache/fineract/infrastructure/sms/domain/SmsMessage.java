@@ -77,6 +77,9 @@ public class SmsMessage extends AbstractPersistableCustom {
     @Column(name = "submittedon_date")
     private LocalDate submittedOnDate;
 
+    @Column(name = "status_updated_on")
+    private LocalDateTime statusUpdatedOn;
+
     @Column(name = "error_message", length = 1000)
     private String errorMessage;
 
@@ -120,7 +123,13 @@ public class SmsMessage extends AbstractPersistableCustom {
         this.message = message;
         this.smsCampaign = smsCampaign;
         this.submittedOnDate = DateUtils.getBusinessLocalDate();
+        this.statusUpdatedOn = DateUtils.getLocalDateTimeOfTenant();
         this.isNotification = isNotification;
+    }
+
+    public void updateStatus(final Integer statusType) {
+        this.statusType = statusType;
+        this.statusUpdatedOn = DateUtils.getLocalDateTimeOfTenant();
     }
 
     public Map<String, Object> update(final JsonCommand command) {

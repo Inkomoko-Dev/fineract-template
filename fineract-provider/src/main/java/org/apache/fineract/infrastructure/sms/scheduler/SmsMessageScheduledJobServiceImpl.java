@@ -112,60 +112,61 @@ public class SmsMessageScheduledJobServiceImpl implements SmsMessageScheduledJob
      * Send batches of SMS messages to the SMS gateway (or intermediate gateway)
      **/
     @Override
-    @Transactional
     @CronTarget(jobName = JobName.SEND_MESSAGES_TO_SMS_GATEWAY)
     public void sendMessagesToGateway() throws JobExecutionException {
         int pageLimit = 200;
         List<Throwable> batchErrors = new ArrayList<>();
+        long afterId = 0L;
 
-        int reclaimedCount = this.smsMessageRepository.reclaimStuckWaitingMessages(SmsMessageStatusType.PENDING.getValue(),
-                SmsMessageStatusType.WAITING_FOR_DELIVERY_REPORT.getValue(), DateUtils.getBusinessLocalDate());
+        int reclaimedCount = this.smsMessageRepository.reclaimLegacyWaitingMessages(SmsMessageStatusType.PENDING.getValue(),
+                SmsMessageStatusType.WAITING_FOR_DELIVERY_REPORT.getValue(), DateUtils.getLocalDateTimeOfTenant());
         if (reclaimedCount > 0) {
-            log.info("Reclaimed {} SMS messages stuck in WAITING (no external id) back to PENDING", reclaimedCount);
+            log.info("Reclaimed {} legacy SMS messages stuck in WAITING (no gateway ACK stamp) back to PENDING", reclaimedCount);
         }
 
         while (true) {
             PageRequest pageRequest = PageRequest.of(0, pageLimit);
             org.springframework.data.domain.Page<SmsMessage> pendingMessages = this.smsMessageRepository
-                    .findByStatusType(SmsMessageStatusType.PENDING.getValue(), pageRequest);
+                    .findByStatusTypeAndIdGreaterThanOrderByIdAsc(SmsMessageStatusType.PENDING.getValue(), afterId, pageRequest);
 
             if (pendingMessages.getContent().isEmpty()) {
                 break;
             }
 
             List<SmsMessage> toSendNotificationMessages = new ArrayList<>();
-            try {
-                Map<Long, List<SmsMessage>> messagesByProvider = new HashMap<>();
+            Map<Long, List<SmsMessage>> messagesByProvider = new HashMap<>();
 
-                for (SmsMessage smsData : pendingMessages) {
-                    if (smsData.isNotification()) {
-                        smsData.setStatusType(SmsMessageStatusType.WAITING_FOR_DELIVERY_REPORT.getValue());
-                        toSendNotificationMessages.add(smsData);
-                    } else {
-                        Long providerId = smsData.getSmsCampaign().getProviderId();
-                        messagesByProvider.computeIfAbsent(providerId, k -> new ArrayList<>()).add(smsData);
-                    }
+            for (SmsMessage smsData : pendingMessages) {
+                afterId = smsData.getId();
+                if (smsData.isNotification()) {
+                    toSendNotificationMessages.add(smsData);
+                } else if (smsData.getSmsCampaign() == null || smsData.getSmsCampaign().getProviderId() == null) {
+                    batchErrors.add(new ConnectionFailureException(SmsCampaignConstants.SMS,
+                            new IllegalStateException("SMS " + smsData.getId() + " has no campaign provider")));
+                } else {
+                    Long providerId = smsData.getSmsCampaign().getProviderId();
+                    messagesByProvider.computeIfAbsent(providerId, k -> new ArrayList<>()).add(smsData);
                 }
+            }
 
-                for (Map.Entry<Long, List<SmsMessage>> entry : messagesByProvider.entrySet()) {
-                    Long providerId = entry.getKey();
-                    List<SmsMessage> providerMessages = entry.getValue();
-
-                    Collection<SmsMessageApiQueueResourceData> apiQueue = providerMessages.stream()
-                            .map(msg -> SmsMessageApiQueueResourceData.instance(msg.getId(), null, msg.getMobileNo(), msg.getMessage(),
-                                    FINERACT_SERVICE_NAME))
-                            .toList();
-
-                    this.genericExecutorService.execute(
-                            new SmsTask(apiQueue, providerId, ThreadLocalContextUtil.getContext(), true));
+            for (Map.Entry<Long, List<SmsMessage>> entry : messagesByProvider.entrySet()) {
+                Long providerId = entry.getKey();
+                Collection<SmsMessageApiQueueResourceData> apiQueue = toApiQueueResourceDatas(entry.getValue());
+                try {
+                    connectAndSendToIntermediateServer(apiQueue, providerId);
+                } catch (Exception e) {
+                    batchErrors.add(new ConnectionFailureException(SmsCampaignConstants.SMS, e));
                 }
+            }
 
-                if (!toSendNotificationMessages.isEmpty()) {
-                    this.smsMessageRepository.saveAllAndFlush(toSendNotificationMessages);
+            if (!toSendNotificationMessages.isEmpty()) {
+                try {
                     this.notificationSenderService.sendNotification(toSendNotificationMessages);
+                    markPendingMessagesAsWaitingForDeliveryReport(
+                            toSendNotificationMessages.stream().map(SmsMessage::getId).toList());
+                } catch (Exception e) {
+                    batchErrors.add(new ConnectionFailureException(SmsCampaignConstants.SMS, e));
                 }
-            } catch (Exception e) {
-                batchErrors.add(new ConnectionFailureException(SmsCampaignConstants.SMS, e));
             }
         }
 
@@ -174,8 +175,7 @@ public class SmsMessageScheduledJobServiceImpl implements SmsMessageScheduledJob
         }
     }
 
-    private void connectAndSendToIntermediateServer(Collection<SmsMessageApiQueueResourceData> apiQueueResourceData, Long providerId,
-            boolean markPendingAsWaitingOnGatewayAccept) {
+    private void connectAndSendToIntermediateServer(Collection<SmsMessageApiQueueResourceData> apiQueueResourceData, Long providerId) {
         try {
             Collection<SmsMessageApiQueueResourceData> allowedMessages = this.smsPhoneWhitelistService
                     .filterAllowedOrMarkBlocked(apiQueueResourceData);
@@ -199,10 +199,8 @@ public class SmsMessageScheduledJobServiceImpl implements SmsMessageScheduledJob
                 throw new ConnectionFailureException(SmsCampaignConstants.SMS);
             }
 
-            if (markPendingAsWaitingOnGatewayAccept) {
-                List<Long> acceptedMessageIds = allowedMessages.stream().map(SmsMessageApiQueueResourceData::getInternalId).toList();
-                markPendingMessagesAsWaitingForDeliveryReport(acceptedMessageIds);
-            }
+            List<Long> acceptedMessageIds = allowedMessages.stream().map(SmsMessageApiQueueResourceData::getInternalId).toList();
+            markPendingMessagesAsWaitingForDeliveryReport(acceptedMessageIds);
 
             if (response.hasBody() && response.getBody() != null && !response.getBody().isBlank()) {
                 // Push response to processor thread
@@ -237,7 +235,7 @@ public class SmsMessageScheduledJobServiceImpl implements SmsMessageScheduledJob
         for (Long messageId : messageIds) {
             this.smsMessageRepository.findById(messageId).ifPresent(sms -> {
                 if (sms.getStatusType() == pendingStatus) {
-                    sms.setStatusType(waitingStatus);
+                    sms.updateStatus(waitingStatus);
                     toUpdate.add(sms);
                 }
             });
@@ -272,7 +270,7 @@ public class SmsMessageScheduledJobServiceImpl implements SmsMessageScheduledJob
                 Optional<SmsMessage> optionalSms = smsMessageRepository.findById(internalId);
                 if (optionalSms.isPresent()) {
                     SmsMessage sms = optionalSms.get();
-                    sms.setStatusType(mapDeliveryStatusToEnum(status, sms.getStatusType()));
+                    sms.updateStatus(mapDeliveryStatusToEnum(status, sms.getStatusType()));
                     if (error != null || "FAILED".equalsIgnoreCase(status)) {
                         sms.setErrorMessage(error);
                     }
@@ -297,7 +295,7 @@ public class SmsMessageScheduledJobServiceImpl implements SmsMessageScheduledJob
                     Iterator<SmsMessage> smsMessageIterator = entry.getValue().iterator();
                     while (smsMessageIterator.hasNext()) {
                         SmsMessage smsMessage = smsMessageIterator.next();
-                        smsMessage.setStatusType(SmsMessageStatusType.WAITING_FOR_DELIVERY_REPORT.getValue());
+                        smsMessage.updateStatus(SmsMessageStatusType.PENDING.getValue());
                         if (smsMessage.isNotification()) {
                             toSendNotificationMessages.add(smsMessage);
                         } else {
@@ -309,10 +307,12 @@ public class SmsMessageScheduledJobServiceImpl implements SmsMessageScheduledJob
                         Collection<SmsMessageApiQueueResourceData> apiQueueResourceDatas = toApiQueueResourceDatas(persistedMessages);
                         long providerId = entry.getKey().getProviderId();
                         AfterCommitExecutor.execute(() -> this.triggeredExecutorService
-                                .execute(new SmsTask(apiQueueResourceDatas, providerId, ThreadLocalContextUtil.getContext(), false)));
+                                .execute(new SmsTask(apiQueueResourceDatas, providerId, ThreadLocalContextUtil.getContext())));
                     }
                     if (!toSendNotificationMessages.isEmpty()) {
-                        this.notificationSenderService.sendNotification(toSendNotificationMessages);
+                        List<SmsMessage> persistedNotifications = this.smsMessageRepository.saveAllAndFlush(toSendNotificationMessages);
+                        this.notificationSenderService.sendNotification(persistedNotifications);
+                        markPendingMessagesAsWaitingForDeliveryReport(persistedNotifications.stream().map(SmsMessage::getId).toList());
                     }
 
                 }
@@ -327,14 +327,14 @@ public class SmsMessageScheduledJobServiceImpl implements SmsMessageScheduledJob
         try {
             StringBuilder request = new StringBuilder();
             for (SmsMessage smsMessage : smsMessages) {
-                smsMessage.setStatusType(SmsMessageStatusType.WAITING_FOR_DELIVERY_REPORT.getValue());
+                smsMessage.updateStatus(SmsMessageStatusType.PENDING.getValue());
             }
             List<SmsMessage> persistedMessages = this.smsMessageRepository.saveAllAndFlush(new ArrayList<>(smsMessages));
             Collection<SmsMessageApiQueueResourceData> apiQueueResourceDatas = toApiQueueResourceDatas(persistedMessages);
             request.append(SmsMessageApiQueueResourceData.toJsonString(apiQueueResourceDatas));
             log.info("Sending triggered SMS to specific provider with request - {}", request);
             AfterCommitExecutor.execute(() -> this.triggeredExecutorService
-                    .execute(new SmsTask(apiQueueResourceDatas, providerId, ThreadLocalContextUtil.getContext(), false)));
+                    .execute(new SmsTask(apiQueueResourceDatas, providerId, ThreadLocalContextUtil.getContext())));
         } catch (Exception e) {
             log.error("Error occurred while sending triggered messages.", e);
         }
@@ -392,7 +392,7 @@ public class SmsMessageScheduledJobServiceImpl implements SmsMessageScheduledJob
                     int newStatus = mapDeliveryStatusToEnum(deliveryStatus, sms.getStatusType());
 
                     if (sms.getStatusType() != newStatus) {
-                        sms.setStatusType(newStatus);
+                        sms.updateStatus(newStatus);
                         sms.setExternalId(report.getExternalId());
                         if (report.getHasError()) {
                             sms.setErrorMessage(errorMessage);
@@ -445,21 +445,23 @@ public class SmsMessageScheduledJobServiceImpl implements SmsMessageScheduledJob
         private final FineractContext context;
         private final Collection<SmsMessageApiQueueResourceData> apiQueueResourceDatas;
         private final long providerId;
-        private final boolean markPendingAsWaitingOnGatewayAccept;
 
         SmsTask(final Collection<SmsMessageApiQueueResourceData> apiQueueResourceDatas, final long providerId,
-                final FineractContext context, final boolean markPendingAsWaitingOnGatewayAccept) {
+                final FineractContext context) {
             this.context = context;
             this.apiQueueResourceDatas = apiQueueResourceDatas;
             this.providerId = providerId;
-            this.markPendingAsWaitingOnGatewayAccept = markPendingAsWaitingOnGatewayAccept;
         }
 
         @Override
         public void run() {
             ThreadLocalContextUtil.init(context);
             log.info("Using schema {}", ThreadLocalContextUtil.getTenant().getConnection().getSchemaName());
-            connectAndSendToIntermediateServer(apiQueueResourceDatas, providerId, markPendingAsWaitingOnGatewayAccept);
+            try {
+                connectAndSendToIntermediateServer(apiQueueResourceDatas, providerId);
+            } catch (Exception e) {
+                log.error("Triggered SMS send failed; messages remain PENDING for retry", e);
+            }
         }
 
         @Override

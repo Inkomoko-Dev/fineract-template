@@ -229,26 +229,34 @@ public class ScheduledJobRunnerServiceImpl implements ScheduledJobRunnerService 
 
     @Override
     @CronTarget(jobName = JobName.UPDATE_DEPOSITS_ACCOUNT_MATURITY_DETAILS)
-    public void updateMaturityDetailsOfDepositAccounts() {
+    public void updateMaturityDetailsOfDepositAccounts() throws JobExecutionException {
 
         final Collection<DepositAccountData> depositAccounts = this.depositAccountReadPlatformService.retrieveForMaturityUpdate();
+        final List<Throwable> exceptions = new ArrayList<>();
+        int updated = 0;
 
         for (final DepositAccountData depositAccount : depositAccounts) {
             try {
                 this.depositAccountWritePlatformService.updateMaturityDetails(depositAccount);
+                updated++;
             } catch (final PlatformApiDataValidationException e) {
+                exceptions.add(e);
                 final List<ApiParameterError> errors = e.getErrors();
                 for (final ApiParameterError error : errors) {
                     LOG.error("Update maturity details failed for account: {} with message {}", depositAccount.accountNo(),
                             error.getDeveloperMessage());
                 }
             } catch (final Exception ex) {
+                exceptions.add(ex);
                 LOG.error("Update maturity details failed for account: {}", depositAccount.accountNo(), ex);
             }
         }
 
-        LOG.info("{}: Records affected by updateMaturityDetailsOfDepositAccounts: {}", ThreadLocalContextUtil.getTenant().getName(),
-                depositAccounts.size());
+        LOG.info("{}: Deposit maturity details updated: {}, failed: {}, selected: {}", ThreadLocalContextUtil.getTenant().getName(),
+                updated, exceptions.size(), depositAccounts.size());
+        if (!exceptions.isEmpty()) {
+            throw new JobExecutionException(exceptions);
+        }
     }
 
     @Override
