@@ -7,6 +7,20 @@ Set CBS_API_BASE (through /api/v1), CBS_TENANT, CBS_USERNAME and CBS_PASSWORD.
 Use --execute --limit 1 for the single approved QA reversal. Hold all bulk
 execution until QA verifies that Odoo posted that reversal on the approved
 date and offset the original journal on each GL account.
+
+CBS returns a JSON object with an integer resourceId matching the duplicate
+transaction ID. commandId is optional. The response alone does not establish
+success. The runner also verifies the CBS journal, CBS's Odoo acknowledgement,
+and the remaining active accruals.
+
+Save the JSON lines emitted by the runner. It stops on a timeout, unexpected
+response, or failed verification without resending the POST. CBS may already
+have committed the last reversal, and earlier verified rows remain applied.
+For a row marked submitting without cbs_verified, reconcile the loan, the
+original and reversal journals in CBS, and the actual Odoo posting. Get any
+unresolved posting reviewed before resuming. Rerun read-only preflight with
+an updated approved CSV containing only the duplicates still active. Keep
+the same retained accrual IDs and approved dates for those remaining rows.
 """
 
 import argparse
@@ -167,8 +181,11 @@ def apply_correction(api, row, original, wait_seconds):
         result = api.request(row.transaction_path + "?command=reverseaccrual", {
             "transactionDate": row.reversal_date.isoformat(), "locale": "en", "dateFormat": "yyyy-MM-dd",
             "note": "CGLT-672: reverse approved duplicate interest accrual"})
-        if result.get("resourceId") != row.duplicate_id:
-            raise StopRun("CBS did not confirm the transaction ID")
+        if not isinstance(result, dict):
+            raise StopRun("CBS reversal response was not a JSON object")
+        resource_id = result.get("resourceId")
+        if type(resource_id) is not int or resource_id != row.duplicate_id:
+            raise StopRun("CBS reversal response did not confirm the expected integer resourceId")
         entries = api.journals(row.duplicate_id)
         reversal = {key: entry for key, entry in entries.items() if key not in original}
         if any(entries.get(key, {}).get("reversed") is not True for key in original):
