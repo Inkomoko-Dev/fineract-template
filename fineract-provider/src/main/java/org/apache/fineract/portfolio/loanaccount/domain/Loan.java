@@ -342,6 +342,8 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
     private LoanLifecycleStateMachine loanLifecycleStateMachine;
     @Transient
     private LoanSummaryWrapper loanSummaryWrapper;
+    @Transient
+    private Boolean futureInterestCancellationInStepBeforeScheduleChange;
 
     @Column(name = "principal_amount_proposed", scale = 6, precision = 19, nullable = false)
     private BigDecimal proposedPrincipal;
@@ -762,6 +764,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
     }
 
     public ChangedTransactionDetail reprocessTransactions() {
+        rememberWhetherFutureInterestCancellationIsInStep();
         ChangedTransactionDetail changedTransactionDetail = null;
         final LoanRepaymentScheduleTransactionProcessor loanRepaymentScheduleTransactionProcessor = this.transactionProcessorFactory
                 .determineProcessor(this.transactionProcessingStrategy);
@@ -774,6 +777,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
         }
         this.loanTransactions.addAll(changedTransactionDetail.getNewTransactionMappings().values());
         updateLoanSummaryDerivedFields();
+        keepFutureInterestCancellationInStep();
         this.loanTransactions.removeAll(changedTransactionDetail.getNewTransactionMappings().values());
         return changedTransactionDetail;
     }
@@ -1591,6 +1595,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
     public void updateLoanSchedule(final Collection<LoanRepaymentScheduleInstallment> newInstallments) {
         final LocalDate originalMaturity = this.expectedMaturityDate;
         validateNoDuplicateInstallmentNumbers(newInstallments);
+        rememberWhetherFutureInterestCancellationIsInStep();
         for (final LoanRepaymentScheduleInstallment installment : newInstallments) {
             LoanRepaymentScheduleInstallment existingInstallment = findByInstallmentNumber(getRepaymentScheduleInstallments(),
                     installment.getInstallmentNumber());
@@ -3624,6 +3629,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
      * Ability to regenerate the repayment schedule based on the loans current details/state.
      */
     public void regenerateRepaymentSchedule(final ScheduleGeneratorDTO scheduleGeneratorDTO) {
+        rememberWhetherFutureInterestCancellationIsInStep();
         final LoanScheduleModel loanSchedule = regenerateScheduleModel(scheduleGeneratorDTO);
         if (loanSchedule == null) {
             return;
@@ -4095,6 +4101,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
         this.loanStatus = statusEnum.getValue();
 
         loanTransaction.updateLoan(this);
+        loanTransaction.markAsBeingEntered();
 
         final boolean isTransactionChronologicallyLatest = isChronologicallyLatestRepaymentOrWaiver(loanTransaction, getLoanTransactions());
 
@@ -4575,7 +4582,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
                 transactionForAdjustment.getTransactionDate(), bypassTransferDateValidation);
 
         if (transactionForAdjustment.isNotRepaymentType() && transactionForAdjustment.isNotWaiver()
-                && transactionForAdjustment.isNotCreditBalanceRefund()) {
+                && transactionForAdjustment.isNotCreditBalanceRefund() && !transactionForAdjustment.isPayoff()) {
             final String errorMessage = "Only transactions of type repayment, waiver or credit balance refund can be adjusted.";
             throw new InvalidLoanTransactionTypeException("transaction",
                     "adjustment.is.only.allowed.to.repayment.or.waiver.or.creditbalancerefund.transactions", errorMessage);
@@ -4597,7 +4604,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
             this.actualMaturityDate = this.expectedMaturityDate;
         }
 
-        if (newTransactionDetail.isRepaymentType() || newTransactionDetail.isInterestWaiver()) {
+        if (newTransactionDetail.isRepaymentType() || newTransactionDetail.isPayoff() || newTransactionDetail.isInterestWaiver()) {
             changedTransactionDetail = handleRepaymentOrRecoveryOrWaiverTransaction(newTransactionDetail, loanLifecycleStateMachine,
                     transactionForAdjustment, scheduleGeneratorDTO);
         }
@@ -6060,13 +6067,46 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
         return total;
     }
 
+    private void reverseAccrualsOfCancelledInterestAfter(final LocalDate settlementDate) {
+        final MonetaryCurrency currency = getCurrency();
+        boolean reversedAny = false;
+        for (final LoanRepaymentScheduleInstallment installment : getRepaymentScheduleInstallments()) {
+            if (!installment.getInterestAccrued(currency).isGreaterThan(installment.getInterestAccruable(currency))) {
+                continue;
+            }
+            for (final LoanTransaction transaction : this.loanTransactions) {
+                if (installment.isAccrualDatedAfter(transaction, settlementDate)) {
+                    installment.updateAccrualPortion(
+                            installment.getInterestAccrued(currency).minus(transaction.getInterestPortion(currency)),
+                            installment.getFeeAccrued(currency).minus(transaction.getFeeChargesPortion(currency)),
+                            installment.getPenaltyAccrued(currency).minus(transaction.getPenaltyChargesPortion(currency)));
+                    transaction.reverse();
+                    reversedAny = true;
+                }
+            }
+        }
+        if (reversedAny) {
+            LocalDate latestAccrual = null;
+            for (final LoanTransaction transaction : this.loanTransactions) {
+                if (transaction.isAccrual() && (latestAccrual == null || transaction.getTransactionDate().isAfter(latestAccrual))) {
+                    latestAccrual = transaction.getTransactionDate();
+                }
+            }
+            this.accruedTill = latestAccrual;
+        }
+    }
+
     // CGLT-658: keep the audit trail's FUTURE_INTEREST_CANCELLATION row(s) in step with the schedule's cancelled
     // interest, linked to the settling transaction. Idempotent under reprocessing; reverses down on adjustment.
     public LoanTransaction reconcileFutureInterestCancellation(final LoanTransaction settlingTransaction,
             final LocalDate cancellationDate) {
+        if (settlingTransaction.isNotReversed() && getTotalInterestCancelled().isGreaterThanZero()) {
+            reverseAccrualsOfCancelledInterestAfter(cancellationDate);
+        }
         final Money scheduleCancelled = getTotalInterestCancelled();
         final Money activeCancelled = getActiveFutureInterestCancellationTotal();
         if (scheduleCancelled.isEqualTo(activeCancelled)) {
+            linkFutureInterestCancellationTo(settlingTransaction);
             return null;
         }
         for (final LoanTransaction transaction : this.loanTransactions) {
@@ -6537,6 +6577,8 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
             mapEntry.getValue().updateLoan(this);
             addLoanTransaction(mapEntry.getValue());
         }
+        updateLoanSummaryDerivedFields();
+        keepFutureInterestCancellationInStep();
 
         return changedTransactionDetail;
     }
@@ -6741,6 +6783,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
     }
 
     public ChangedTransactionDetail processTransactions() {
+        rememberWhetherFutureInterestCancellationIsInStep();
         final LoanRepaymentScheduleTransactionProcessor loanRepaymentScheduleTransactionProcessor = this.transactionProcessorFactory
                 .determineProcessor(this.transactionProcessingStrategy);
         final List<LoanTransaction> allNonContraTransactionsPostDisbursement = retreiveListOfTransactionsPostDisbursement();
@@ -6756,6 +6799,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
          */
         this.loanTransactions.addAll(changedTransactionDetail.getNewTransactionMappings().values());
         updateLoanSummaryDerivedFields();
+        keepFutureInterestCancellationInStep();
 
         this.loanTransactions.removeAll(changedTransactionDetail.getNewTransactionMappings().values());
 
@@ -6806,6 +6850,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
     }
 
     public void regenerateRepaymentScheduleWithInterestRecalculation(final ScheduleGeneratorDTO generatorDTO) {
+        rememberWhetherFutureInterestCancellationIsInStep();
 
         LocalDate lastTransactionDate = getLastUserTransactionDate();
         final LoanScheduleDTO loanSchedule = getRecalculatedSchedule(generatorDTO);
@@ -7022,6 +7067,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
     }
 
     public void processPostDisbursementTransactions() {
+        rememberWhetherFutureInterestCancellationIsInStep();
         final LoanRepaymentScheduleTransactionProcessor loanRepaymentScheduleTransactionProcessor = this.transactionProcessorFactory
                 .determineProcessor(this.transactionProcessingStrategy);
         final List<LoanTransaction> allNonContraTransactionsPostDisbursement = retreiveListOfTransactionsPostDisbursement();
@@ -7035,6 +7081,7 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
 
             updateLoanSummaryDerivedFields();
         }
+        keepFutureInterestCancellationInStep();
     }
 
     private LoanScheduleDTO getRecalculatedSchedule(final ScheduleGeneratorDTO generatorDTO) {
@@ -7191,27 +7238,12 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
             feeCharges = feeCharges.plus(scheduledRepayment.getFeeChargesOutstanding(loanCurrency()));
             penaltyCharges = penaltyCharges.plus(scheduledRepayment.getPenaltyChargesOutstanding(loanCurrency()));
 
-            // Calculate interest based on the installment's relationship to the effective date
             if (scheduledRepayment.isObligationsMet()) {
-                // Installment already paid - no interest to add
                 continue;
             }
 
-            if (scheduledRepayment.isFutureInstallment(effectiveDate)) {
-                // Future installment - do NOT include any interest (not yet accrued)
-                // Principal is already included above
-                continue;
-            }
-
-            if (scheduledRepayment.getDueDate() != null && !effectiveDate.isBefore(scheduledRepayment.getDueDate())) {
-                // Past due installment - include full outstanding interest
-                totalAccruedInterest = totalAccruedInterest.plus(scheduledRepayment.getInterestOutstanding(loanCurrency()));
-            } else {
-                // Current period installment (prepayment date falls within this period)
-                // Calculate pro-rata accrued interest up to the effective date
-                Money accruedInterestForPeriod = scheduledRepayment.calculateAccruedInterestToDate(loanCurrency(), effectiveDate);
-                totalAccruedInterest = totalAccruedInterest.plus(accruedInterestForPeriod);
-            }
+            totalAccruedInterest = totalAccruedInterest
+                    .plus(scheduledRepayment.getInterestPayableOnEarlySettlement(loanCurrency(), effectiveDate));
         }
 
         // Defence in depth for multi-disbursement loans. An old or incorrectly regenerated schedule can contain the
@@ -8363,10 +8395,70 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
             }
         }
 
-        final LoanTransaction settlingTransaction = getLatestLivePayment();
+        this.futureInterestCancellationInStepBeforeScheduleChange = null;
+        final LoanTransaction settlingTransaction = findLiveSettlementOfFutureInterestCancellation();
         if (settlingTransaction != null) {
             reconcileFutureInterestCancellation(settlingTransaction, settlingTransaction.getTransactionDate());
         }
+    }
+
+    private void linkFutureInterestCancellationTo(final LoanTransaction settlingTransaction) {
+        if (settlingTransaction.isReversed() || settlingTransaction.getId() == null
+                || !(settlingTransaction.isRepaymentType() || settlingTransaction.isPayoff())) {
+            return;
+        }
+        for (final LoanTransaction transaction : this.loanTransactions) {
+            if (transaction.isFutureInterestCancellation() && transaction.isNotReversed()
+                    && transaction.getTransactionDate().isEqual(settlingTransaction.getTransactionDate())
+                    && !settlingTransaction.getId().equals(transaction.getOriginalTransactionId())) {
+                transaction.setOriginalTransactionId(settlingTransaction.getId());
+            }
+        }
+    }
+
+    public void rememberWhetherFutureInterestCancellationIsInStep() {
+        if (this.futureInterestCancellationInStepBeforeScheduleChange == null) {
+            final Money recorded = getActiveFutureInterestCancellationTotal();
+            this.futureInterestCancellationInStepBeforeScheduleChange = recorded.isGreaterThanZero()
+                    && getTotalInterestCancelled().isEqualTo(recorded);
+        }
+    }
+
+    private void keepFutureInterestCancellationInStep() {
+        final boolean wasInStep = Boolean.TRUE.equals(this.futureInterestCancellationInStepBeforeScheduleChange);
+        this.futureInterestCancellationInStepBeforeScheduleChange = null;
+        if (!wasInStep) {
+            return;
+        }
+        final LoanTransaction settlingTransaction = findLiveSettlementOfFutureInterestCancellation();
+        if (settlingTransaction != null) {
+            reconcileFutureInterestCancellation(settlingTransaction, settlingTransaction.getTransactionDate());
+        } else if (getTotalInterestCancelled().isZero()) {
+            for (final LoanTransaction transaction : this.loanTransactions) {
+                if (transaction.isFutureInterestCancellation()) {
+                    transaction.reverse();
+                }
+            }
+        }
+    }
+
+    private LoanTransaction findLiveSettlementOfFutureInterestCancellation() {
+        LocalDate cancelledOn = null;
+        for (final LoanTransaction transaction : this.loanTransactions) {
+            if (transaction.isFutureInterestCancellation() && transaction.isNotReversed()
+                    && (cancelledOn == null || transaction.getTransactionDate().isAfter(cancelledOn))) {
+                cancelledOn = transaction.getTransactionDate();
+            }
+        }
+        if (cancelledOn != null) {
+            for (final LoanTransaction transaction : this.loanTransactions) {
+                if (transaction.isNotReversed() && (transaction.isRepaymentType() || transaction.isPayoff())
+                        && transaction.getTransactionDate().isEqual(cancelledOn)) {
+                    return transaction;
+                }
+            }
+        }
+        return getLatestLivePayment();
     }
 
     public LoanTransaction getLatestLivePayment() {

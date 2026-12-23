@@ -155,7 +155,8 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
                 Collections.sort(installments, byDate);
             }
 
-            if (loanTransaction.isRepaymentType() || loanTransaction.isInterestWaiver() || loanTransaction.isRecoveryRepayment()) {
+            if (loanTransaction.isRepaymentType() || loanTransaction.isPayoff() || loanTransaction.isInterestWaiver()
+                    || loanTransaction.isRecoveryRepayment()) {
                 // pass through for new transactions
                 if (loanTransaction.getId() == null) {
                     handleTransaction(loanTransaction, currency, installments, charges);
@@ -166,6 +167,7 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
                      * has changed.<br>
                      **/
                     final LoanTransaction newLoanTransaction = LoanTransaction.copyTransactionProperties(loanTransaction);
+                    newLoanTransaction.markAsReplayOfBookedTransaction();
 
                     // Reset derived component of new loan transaction and
                     // re-process transaction
@@ -382,14 +384,15 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
                         // installment's contractual interest and principal before any amount is carried onto a later
                         // installment. Pro-rata interest and future-interest cancellation apply only to that
                         // settlement, so a few days' unearned interest is not pushed forward as a false advance.
-                        if (loanTransaction.isWaiver() || currentInstallment.isLoanPastMaturity()
-                                || !isEarlySettlementOfRemainingPrincipal(currentInstallment, installments, transactionDate,
+                        if (loanTransaction.isWaiver() || currentInstallment.isMaturedReplayOf(loanTransaction)
+                                || !isEarlySettlementOfRemainingPrincipal(loanTransaction, currentInstallment, installments,
                                         transactionAmountUnprocessed)) {
                             transactionAmountUnprocessed = handleTransactionThatIsOnTimePaymentOfInstallment(currentInstallment,
                                     loanTransaction, transactionAmountUnprocessed, transactionMappings);
                         } else {
                             transactionAmountUnprocessed = handleTransactionThatIsPaymentInAdvanceOfInstallment(currentInstallment,
                                     installments, loanTransaction, transactionDate, transactionAmountUnprocessed, transactionMappings);
+                            cancelUnearnedInterestOfLaterInstallments(currentInstallment, installments, transactionDate, currency);
                         }
                     } else if (isTransactionALateRepaymentOnInstallment(installmentIndex, installments,
                             loanTransaction.getTransactionDate())) {
@@ -412,23 +415,40 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
     }
 
     /**
-     * True when {@code payment} covers the principal still outstanding from this installment onward, plus interest
-     * already earned and any fees or penalties still due. That is an early settlement of the loan, not a payment of
-     * the current contractual installment.
+     * True when the payment is an early settlement of the loan: a pay-off, or a payment that covers all principal still
+     * outstanding from this installment onward. Unearned interest is then cancelled and only what is short of the
+     * earned interest, fees and penalties stays owing. Anything less is an installment payment.
      */
-    private boolean isEarlySettlementOfRemainingPrincipal(final LoanRepaymentScheduleInstallment currentInstallment,
-            final List<LoanRepaymentScheduleInstallment> installments, final LocalDate transactionDate, final Money payment) {
+    private boolean isEarlySettlementOfRemainingPrincipal(final LoanTransaction loanTransaction,
+            final LoanRepaymentScheduleInstallment currentInstallment, final List<LoanRepaymentScheduleInstallment> installments,
+            final Money payment) {
         final MonetaryCurrency currency = payment.getCurrency();
+        final boolean bookedAsSettlement = currentInstallment.isBookedAsSettlement(loanTransaction);
+        if (bookedAsSettlement && loanTransaction.isPayoff()) {
+            return true;
+        }
+        final LocalDate transactionDate = loanTransaction.getTransactionDate();
         Money amountToSettle = Money.zero(currency);
         for (final LoanRepaymentScheduleInstallment installment : installments) {
             if (installment.getInstallmentNumber() < currentInstallment.getInstallmentNumber() || installment.isObligationsMet()) {
                 continue;
             }
-            amountToSettle = amountToSettle.plus(installment.getPrincipalOutstanding(currency))
-                    .plus(installment.getInterestPayableOnEarlySettlement(currency, transactionDate))
-                    .plus(installment.getFeeChargesOutstanding(currency)).plus(installment.getPenaltyChargesOutstanding(currency));
+            amountToSettle = amountToSettle.plus(installment.getPrincipalOutstanding(currency));
+            if (!bookedAsSettlement) {
+                amountToSettle = amountToSettle.plus(installment.getInterestPayableOnEarlySettlement(currency, transactionDate))
+                        .plus(installment.getFeeChargesOutstanding(currency)).plus(installment.getPenaltyChargesOutstanding(currency));
+            }
         }
-        return payment.isGreaterThanOrEqualTo(amountToSettle) && amountToSettle.isGreaterThanZero();
+        return amountToSettle.isGreaterThanZero() && payment.isGreaterThanOrEqualTo(amountToSettle);
+    }
+
+    private void cancelUnearnedInterestOfLaterInstallments(final LoanRepaymentScheduleInstallment currentInstallment,
+            final List<LoanRepaymentScheduleInstallment> installments, final LocalDate transactionDate, final MonetaryCurrency currency) {
+        for (final LoanRepaymentScheduleInstallment installment : installments) {
+            if (installment.getInstallmentNumber() > currentInstallment.getInstallmentNumber() && installment.isNotFullyPaidOff()) {
+                installment.payAccruedInterestComponentAndCancelUnearned(transactionDate, Money.zero(currency));
+            }
+        }
     }
 
     private Set<LoanCharge> extractFeeCharges(final Set<LoanCharge> loanCharges) {

@@ -2266,6 +2266,7 @@ public abstract class AbstractLoanScheduleGenerator implements LoanScheduleGener
             final HolidayDetailDTO holidayDetailDTO,
             final LoanRepaymentScheduleTransactionProcessor loanRepaymentScheduleTransactionProcessor, final LocalDate rescheduleFrom) {
 
+        loan.rememberWhetherFutureInterestCancellationIsInStep();
         // Fixed schedule End Date for generating schedule
         final LocalDate scheduleTillDate = null;
         return rescheduleNextInstallments(mc, loanApplicationTerms, loan, holidayDetailDTO, loanRepaymentScheduleTransactionProcessor,
