@@ -19,6 +19,8 @@
 package org.apache.fineract.infrastructure.Odoo;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -29,6 +31,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.Collections;
@@ -57,6 +60,11 @@ import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.infrastructure.ingestion.LogReporter;
 import org.apache.fineract.infrastructure.jobs.exception.JobExecutionException;
 import org.apache.fineract.infrastructure.Odoo.event.ClientEventPublisher;
+import org.apache.fineract.infrastructure.Odoo.event.JournalEntryEventPublisher;
+import org.apache.fineract.accounting.glaccount.domain.GLAccount;
+import org.apache.fineract.accounting.journalentry.domain.JournalEntryType;
+import org.apache.fineract.portfolio.loanaccount.data.LoanTransactionNotPostedToOdooInstanceData;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionType;
 import org.apache.fineract.portfolio.client.api.ClientApiConstants;
 import org.apache.fineract.portfolio.client.domain.Client;
 import org.apache.fineract.portfolio.client.domain.ClientRepositoryWrapper;
@@ -427,6 +435,107 @@ public class OdooServiceImplTest {
         sweep.postJournalEntryToOddo();
 
         verify(dispatchClaim, never()).release(3493919L);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void accrualReversalPublishesApprovedDateAndOriginalAccountCodes() throws Exception {
+        final LocalDate originalDate = LocalDate.of(2026, 5, 25);
+        final LocalDate approvedDate = LocalDate.of(2026, 6, 5);
+        ReflectionTestUtils.setField(odooService, "integrationLayerEnabled", true);
+        ReflectionTestUtils.setField(odooService, "integrationLayerDeliveryMode", "ASYNC");
+        final JournalEntryEventPublisher publisher = mock(JournalEntryEventPublisher.class);
+        final ObjectProvider<JournalEntryEventPublisher> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(publisher);
+        ReflectionTestUtils.setField(odooService, "journalEntryEventPublisher", provider);
+
+        final Office office = mock(Office.class);
+        final Client client = mock(Client.class);
+        final Loan loan = mock(Loan.class);
+        final LoanTransaction accrual = mock(LoanTransaction.class);
+        when(office.getId()).thenReturn(4L);
+        when(client.getOdooCustomerId()).thenReturn(70);
+        when(loan.getClient()).thenReturn(client);
+        when(accrual.getLoan()).thenReturn(loan);
+        when(accrual.getTransactionDate()).thenReturn(originalDate);
+        when(loanTransactionRepository.findById(42L)).thenReturn(Optional.of(accrual));
+        final JournalEntry debit = reversalLine(office, accrual, approvedDate, "101-6001", JournalEntryType.DEBIT);
+        final JournalEntry credit = reversalLine(office, accrual, approvedDate, "201-6002", JournalEntryType.CREDIT);
+
+        final JsonObject ack = odooService.createJournalEntryToOddo(List.of(debit, credit), 42L,
+                LoanTransactionType.ACCRUAL.getValue().longValue(), true, "000426216", "Nairobi", null);
+
+        assertTrue(ack.get("queued").getAsBoolean());
+        final ArgumentCaptor<String> payload = ArgumentCaptor.forClass(String.class);
+        verify(publisher).publish(eq("42"), payload.capture());
+        final JsonObject journal = JsonParser.parseString(payload.getValue()).getAsJsonObject().getAsJsonObject("resource");
+        assertEquals(approvedDate.toString(), journal.get("entryDate").getAsString());
+        assertEquals(approvedDate.toString(), journal.get("correctionDate").getAsString());
+        assertTrue(journal.get("reversed").getAsBoolean());
+        assertEquals(4L, journal.get("officeId").getAsLong());
+        assertTrue(journal.get("ref").getAsString().endsWith(originalDate.toString()));
+        final JsonObject debitItem = journal.getAsJsonArray("journalItems").get(0).getAsJsonObject();
+        final JsonObject creditItem = journal.getAsJsonArray("journalItems").get(1).getAsJsonObject();
+        assertEquals("101-6001", debitItem.get("accountId").getAsString());
+        assertEquals("201-6002", creditItem.get("accountId").getAsString());
+        assertEquals(50.0, debitItem.get("debit").getAsDouble());
+        assertEquals(50.0, creditItem.get("credit").getAsDouble());
+    }
+
+    @Test
+    void accrualReversalIsHeldWhenAnOriginalLineIsUnposted() throws Exception {
+        given(configurationDomainService.isOdooIntegrationEnabled()).willReturn(true);
+        given(loanReadPlatformService.retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo())
+                .willReturn(List.of(new LoanTransactionNotPostedToOdooInstanceData(42L, 426216L, "000426216",
+                        LoanTransactionType.ACCRUAL.getValue().longValue(), true, "4", LocalDate.of(2026, 5, 25), "KES", "Nairobi", 1L)));
+        given(dispatchClaim.claim(42L)).willReturn(true);
+        final JournalEntry original = mock(JournalEntry.class);
+        when(original.isReversed()).thenReturn(true);
+        given(journalEntryRepository.findJournalEntriesByIsOddoPosted(false, 42L)).willReturn(List.of(original));
+        final OdooServiceImpl sweep = org.mockito.Mockito.spy(odooService);
+
+        assertThrows(JobExecutionException.class, sweep::postJournalEntryToOddo);
+
+        verify(dispatchClaim).release(42L);
+        verify(sweep, never()).createJournalEntryToOddo(any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void sweepSendsOnlyPendingAccrualReversalLinesWhenOriginalsArePosted() throws Exception {
+        ReflectionTestUtils.setField(odooService, "integrationLayerEnabled", true);
+        final Long transactionId = 42L;
+        final Long accrualType = LoanTransactionType.ACCRUAL.getValue().longValue();
+        given(configurationDomainService.isOdooIntegrationEnabled()).willReturn(true);
+        given(loanReadPlatformService.retrieveLoanTransactionWhoseJournalEntriesAreNotPostedToOdoo())
+                .willReturn(List.of(new LoanTransactionNotPostedToOdooInstanceData(transactionId, 7L, "000000007", accrualType, true,
+                        "4", LocalDate.of(2026, 5, 25), "KES", "Nairobi", 1L)));
+        given(dispatchClaim.claim(transactionId)).willReturn(true);
+
+        // The repository's isOddoPosted=false filter excludes the posted originals, even though they are reversed.
+        final List<JournalEntry> pendingReversals = List.of(mock(JournalEntry.class), mock(JournalEntry.class));
+        given(journalEntryRepository.findJournalEntriesByIsOddoPosted(false, transactionId)).willReturn(pendingReversals);
+        final OdooServiceImpl sweep = org.mockito.Mockito.spy(odooService);
+        final JsonObject queued = new JsonObject();
+        queued.addProperty("success", true);
+        queued.addProperty("ack", true);
+        org.mockito.Mockito.doReturn(queued).when(sweep).createJournalEntryToOddo(pendingReversals, transactionId, accrualType, true,
+                "000000007", "Nairobi", 1L);
+
+        sweep.postJournalEntryToOddo();
+
+        verify(sweep).createJournalEntryToOddo(pendingReversals, transactionId, accrualType, true, "000000007", "Nairobi", 1L);
+        verify(dispatchClaim, never()).release(transactionId);
+    }
+
+    private static JournalEntry reversalLine(final Office office, final LoanTransaction accrual, final LocalDate date,
+            final String accountCode, final JournalEntryType type) {
+        final GLAccount account = mock(GLAccount.class);
+        when(account.getGlCode()).thenReturn(accountCode);
+        final JournalEntry line = JournalEntry.createNew(office, null, account, "KES", "L42", false, date, type,
+                BigDecimal.valueOf(50), null, 1, 426216L, null, accrual, null, null, null);
+        line.setCorrection(true);
+        line.setCorrectionDate(date);
+        return line;
     }
 
     @Test

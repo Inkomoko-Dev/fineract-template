@@ -1742,6 +1742,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
     public CommandProcessingResult reverseLoanAccrual(final Long loanId, final Long transactionId, final JsonCommand command) {
 
         this.loanEventApiJsonValidator.validateAccrualReversal(command.json());
+        final LocalDate postingDate = command.localDateValueOfParameterNamed("transactionDate");
 
         this.loanRepositoryWrapper.findOneForUpdate(loanId);
         final Loan loan = this.loanAssembler.assembleFrom(loanId);
@@ -1775,6 +1776,11 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             throw new GeneralPlatformDomainRuleException("error.msg.loan.accrual.already.reversed",
                     "The selected accrual has already been reversed.");
         }
+        if (postingDate.isBefore(transactionToReverse.getTransactionDate()) || postingDate.isAfter(DateUtils.getBusinessLocalDate())) {
+            throwTransactionValidationError("error.msg.loan.accrual.reversal.date.out.of.range",
+                    "The accrual reversal date must be between the original accrual date and the current business date.", "transactionDate",
+                    postingDate);
+        }
 
         final List<Long> existingTransactionIds = new ArrayList<>();
         final List<Long> existingReversedTransactionIds = new ArrayList<>();
@@ -1802,7 +1808,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
         // Do not call recalculateAccruals — that can re-post accrual through accrued_till.
         this.journalEntryWritePlatformService.reverseLoanAccrualJournalEntries(
-                loanAccountingBridgeData(loan, existingTransactionIds, existingReversedTransactionIds));
+                loanAccountingBridgeData(loan, existingTransactionIds, existingReversedTransactionIds), postingDate);
 
         final LoanAdjustTransactionBusinessEvent.Data eventData = new LoanAdjustTransactionBusinessEvent.Data(transactionToReverse);
         businessEventNotifierService.notifyPostBusinessEvent(new LoanAdjustTransactionBusinessEvent(eventData));

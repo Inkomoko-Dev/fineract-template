@@ -566,6 +566,7 @@ public class OdooServiceImpl implements OdooService {
 
         final boolean residualBalanceAdjustment = Long
                 .valueOf(LoanTransactionType.RESIDUAL_BALANCE_ADJUSTMENT.getValue().longValue()).equals(transactionType);
+        final LoanTransaction loanTransaction = this.loanTransactionRepository.findById(loanTransactionId).orElse(null);
         String ref;
         if (residualBalanceAdjustment) {
             ref = (isReversed ? "Reversal of " : "") + "Residual Balance Adjustment - Loan Account: " + loanAccountNo
@@ -576,8 +577,13 @@ public class OdooServiceImpl implements OdooService {
                     : "Journal Entry made by CBS for Loan ID : " + loanAccountNo + "; Transaction ID : L" + loanTransactionId;
         }
 
-        if (journalData.getIsCorrection() != null && journalData.getIsCorrection())
-            ref = ref + "; Original Transaction Date: " + journalData.getCorrectionDate();
+        if (Boolean.TRUE.equals(journalData.getIsCorrection())) {
+            final boolean accrualReversal = Boolean.TRUE.equals(isReversed)
+                    && Long.valueOf(LoanTransactionType.ACCRUAL.getValue().longValue()).equals(transactionType);
+            ref = ref + "; Original Transaction Date: "
+                    + (accrualReversal && loanTransaction != null ? loanTransaction.getTransactionDate().toString()
+                            : journalData.getCorrectionDate());
+        }
 
         Integer partnerId = client.getOdooCustomerId();
         if (partnerId == null) {
@@ -605,7 +611,6 @@ public class OdooServiceImpl implements OdooService {
             journalData.setFundSource(fundSource);
         }
 
-        LoanTransaction loanTransaction = this.loanTransactionRepository.findById(loanTransactionId).orElse(null);
         if (loanTransaction != null) {
             Loan loan = loanTransaction.getLoan();
             journalData.setLoanId(loan.getAccountNumber());
@@ -1164,6 +1169,16 @@ public class OdooServiceImpl implements OdooService {
             }
             List<JournalEntry> JE = this.journalEntryRepository.findJournalEntriesByIsOddoPosted(false,
                     transaction.getLoanTransactionId());
+            // Posted originals are excluded by the query. Reversed rows still in this list are unposted originals.
+            if (Boolean.TRUE.equals(transaction.getIsReversed())
+                    && Long.valueOf(LoanTransactionType.ACCRUAL.getValue().longValue()).equals(transaction.getTransactionType())
+                    && JE.stream().anyMatch(JournalEntry::isReversed)) {
+                dispatchClaim.release(transaction.getLoanTransactionId());
+                final String message = "Original accrual journals are not confirmed in Odoo. Reconcile the originals before posting the reversal.";
+                logReporter.odooSyncFailed("JOURNALENTRY", transaction.getLoanTransactionId(), message);
+                errors.add(new IllegalStateException(message + " CBS transaction ID: " + transaction.getLoanTransactionId()));
+                continue;
+            }
             postJournalEntries(errors, JE, transaction.getLoanTransactionId(), transaction.getTransactionType(),
                     transaction.getIsReversed(), transaction.getLoanAccountNo(), transaction.getLocation(),transaction.getFundId());
             transactions +=1;

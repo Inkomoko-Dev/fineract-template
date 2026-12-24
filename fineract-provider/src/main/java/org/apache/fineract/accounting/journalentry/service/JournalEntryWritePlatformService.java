@@ -36,7 +36,7 @@ public interface JournalEntryWritePlatformService {
     /**
      * Offset the original journal lines for the reversed accrual in the accounting bridge.
      */
-    void reverseLoanAccrualJournalEntries(Map<String, Object> accountingBridgeData);
+    void reverseLoanAccrualJournalEntries(Map<String, Object> accountingBridgeData, LocalDate postingDate);
 
     void createJournalEntriesForSavings(Map<String, Object> accountingBridgeData);
 

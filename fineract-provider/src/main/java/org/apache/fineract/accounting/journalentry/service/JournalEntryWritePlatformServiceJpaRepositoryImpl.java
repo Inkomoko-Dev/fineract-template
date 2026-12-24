@@ -71,6 +71,7 @@ import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRu
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
 import org.apache.fineract.infrastructure.core.exception.PlatformDataIntegrityException;
 import org.apache.fineract.infrastructure.core.persistence.AfterCommitExecutor;
+import org.apache.fineract.infrastructure.configuration.domain.ConfigurationDomainService;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.infrastructure.Odoo.OdooJournalDispatchClaim;
@@ -111,6 +112,7 @@ import java.util.Map;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Objects;
@@ -147,6 +149,7 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
     private final HookRepository hookRepository;
     private final OdooJournalDispatchClaim odooJournalDispatchClaim;
     private final ObjectProvider<OdooService> odooService;
+    private final ConfigurationDomainService configurationDomainService;
 
     private static final List<Long> ODOO_POSTABLE_TRANSACTION_TYPES = Arrays.asList(1L, 2L, 4L, 5L, 6L, 8L, 9L, 10L, 19L, 20L,
             26L, 27L, 31L, 33L);
@@ -538,7 +541,7 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
 
     @Transactional
     @Override
-    public void reverseLoanAccrualJournalEntries(final Map<String, Object> accountingBridgeData) {
+    public void reverseLoanAccrualJournalEntries(final Map<String, Object> accountingBridgeData, final LocalDate postingDate) {
         final boolean cashBased = (Boolean) accountingBridgeData.get("cashBasedAccountingEnabled");
         final boolean upfrontAccrual = (Boolean) accountingBridgeData.get("upfrontAccrualBasedAccountingEnabled");
         final boolean periodicAccrual = (Boolean) accountingBridgeData.get("periodicAccrualBasedAccountingEnabled");
@@ -561,9 +564,25 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
             throw new GeneralPlatformDomainRuleException("error.msg.loan.accrual.journals.already.reversed",
                     "One or more original accrual journal entries have already been reversed.");
         }
+        // Match the Odoo journal sweep, which excludes ETB loans from posting.
+        if (this.configurationDomainService.isOdooIntegrationEnabled()
+                && originalEntries.stream().anyMatch(entry -> !"ETB".equals(entry.getCurrencyCode()) && !entry.isOddoPosted())) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.accrual.original.journals.not.posted.to.odoo",
+                    "Confirm that all original accrual journal entries have posted to Odoo before reversing the accrual.");
+        }
 
         final Map<String, BigDecimal> originalBalances = new HashMap<>();
+        final Set<Long> correctionOffices = new HashSet<>();
         for (final JournalEntry original : originalEntries) {
+            final Long officeId = original.getOffice().getId();
+            final GLClosure closure = this.helper.getLatestClosureByBranch(officeId);
+            if (closure != null && !postingDate.isAfter(closure.getClosingDate())) {
+                throw new GeneralPlatformDomainRuleException("error.msg.loan.accrual.reversal.date.must.be.in.open.period",
+                        "The approved accrual reversal date must be after the latest accounting closure for every original journal office.");
+            }
+            if (this.helper.checkForBranchClosures(closure, original.getTransactionDate())) {
+                correctionOffices.add(officeId);
+            }
             final BigDecimal signedAmount = original.isDebitEntry() ? original.getAmount() : original.getAmount().negate();
             originalBalances.merge(original.getCurrencyCode(), signedAmount, BigDecimal::add);
         }
@@ -575,22 +594,22 @@ public class JournalEntryWritePlatformServiceJpaRepositoryImpl implements Journa
         for (final JournalEntry original : originalEntries) {
             final JournalEntryType reversalType = original.isDebitEntry() ? JournalEntryType.CREDIT : JournalEntryType.DEBIT;
             final JournalEntry reversal = JournalEntry.createNew(original.getOffice(), original.getPaymentDetail(), original.getGlAccount(),
-                    original.getCurrencyCode(), original.getTransactionId(), false, original.getTransactionDate(), reversalType,
+                    original.getCurrencyCode(), original.getTransactionId(), false, postingDate, reversalType,
                     original.getAmount(), "Reversal of accrual journal entry " + original.getId(), original.getEntityType(),
                     original.getEntityId(), original.getReferenceNumber(), original.getLoanTransaction(), original.getSavingsTransaction(),
                     original.getClientTransaction(), original.getShareTransactionId());
-            final GLClosure closure = this.helper.getLatestClosureByBranch(original.getOffice().getId());
-            if (this.helper.checkForBranchClosures(closure, original.getTransactionDate())) {
+            if (correctionOffices.contains(original.getOffice().getId())) {
                 reversal.setCorrection(true);
-                reversal.setCorrectionDate(DateUtils.getStartOfCurrentMonth());
+                reversal.setCorrectionDate(postingDate);
             }
-
             this.glJournalEntryRepository.save(reversal);
             original.setReversed(true);
             original.setReversalJournalEntry(reversal);
         }
 
-        this.afterCommitExecutor.execute(() -> postHookForLoanJournalEntries(loan));
+        final Long transactionId = Long.valueOf(accrual.getTransactionId());
+        // Use the same delivery and acknowledgement path as scheduled Odoo retries.
+        AfterCommitExecutor.execute(() -> this.odooService.getObject().postJournalEntryToOddoTask(transactionId));
     }
 
     public void postHookForLoanJournalEntries(LoanDTO loanDTO){
