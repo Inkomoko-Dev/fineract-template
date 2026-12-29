@@ -179,7 +179,7 @@ public class HistoricalPenaltyWaiverWriteServiceTest {
                     this.noteRepository,
                     this.businessEventNotifierService, this.loanChargeReadPlatformService, this.journalEntryWritePlatformService,
                     this.applicationCurrencyRepository, this.loanRepositoryWrapper, this.loanRepaymentReminderRepository,
-                    this.notificationService);
+                    this.notificationService, mock(LoanReplayNoteWriter.class));
         }
 
         private void approverHoldsThePermission(final boolean holds) {

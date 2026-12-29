@@ -107,6 +107,7 @@ public class LoanDailyLateFeeService {
     private final LoanScheduleHistoryWritePlatformService loanScheduleHistoryWritePlatformService;
     private final LoanAccountDomainService loanAccountDomainService;
     private final JdbcTemplate jdbcTemplate;
+    private final LoanReplayNoteWriter loanReplayNoteWriter;
 
     private static final class PrincipalReductionEvent {
 
@@ -528,6 +529,7 @@ public class LoanDailyLateFeeService {
                     loan.addLoanTransaction(mapEntry.getValue());
                     updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
                 }
+                this.loanReplayNoteWriter.record(loan, changedTransactionDetail, "daily late fee");
             }
             saveLoanWithDataIntegrityViolationChecks(loan);
         }
@@ -731,6 +733,7 @@ public class LoanDailyLateFeeService {
                     loan.addLoanTransaction(mapEntry.getValue());
                     updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
                 }
+                this.loanReplayNoteWriter.record(loan, changedTransactionDetail, "daily late fee schedule recalculation");
             }
         }
     }

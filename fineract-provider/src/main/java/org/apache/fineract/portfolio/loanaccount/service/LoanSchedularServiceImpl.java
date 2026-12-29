@@ -154,22 +154,26 @@ public class LoanSchedularServiceImpl implements LoanSchedularService {
 
         Callable<Void> fetchData = () -> {
             ThreadLocalContextUtil.init(context);
-            Long maxId = maxLoanIdInList;
-            if (!queue.isEmpty()) {
-                maxId = Math.max(maxLoanIdInList, queue.element().get(queue.element().size() - 1));
-            }
-            while (queue.size() <= queueSize) {
-                LOG.info("Fetching while threads are running!");
-                List<Long> loanIds = this.loanReadPlatformService.retrieveAllLoanIdsWithOverdueInstallments(penaltyWaitPeriodValue,
-                        backdatePenalties, maxId, pageSize);
-
-                if (loanIds.isEmpty()) {
-                    break;
+            try {
+                Long maxId = maxLoanIdInList;
+                if (!queue.isEmpty()) {
+                    maxId = Math.max(maxLoanIdInList, queue.element().get(queue.element().size() - 1));
                 }
-                maxId = loanIds.get(loanIds.size() - 1);
-                queue.add(loanIds);
+                while (queue.size() <= queueSize) {
+                    LOG.info("Fetching while threads are running!");
+                    List<Long> loanIds = this.loanReadPlatformService.retrieveAllLoanIdsWithOverdueInstallments(penaltyWaitPeriodValue,
+                            backdatePenalties, maxId, pageSize);
+
+                    if (loanIds.isEmpty()) {
+                        break;
+                    }
+                    maxId = loanIds.get(loanIds.size() - 1);
+                    queue.add(loanIds);
+                }
+                return null;
+            } finally {
+                ThreadLocalContextUtil.clearJobTrigger();
             }
-            return null;
         };
         posters.add(fetchData);
 
@@ -372,6 +376,7 @@ public class LoanSchedularServiceImpl implements LoanSchedularService {
             RecalculateInterestPoster poster = (RecalculateInterestPoster) this.applicationContext.getBean("recalculateInterestPoster");
             poster.setLoanIds(subList);
             poster.setLoanWritePlatformService(loanWritePlatformService);
+            poster.setJobRun(ThreadLocalContextUtil.getJobName(), ThreadLocalContextUtil.getJobStartedAt());
             posters.add(poster);
             if (lastBatch) {
                 break;

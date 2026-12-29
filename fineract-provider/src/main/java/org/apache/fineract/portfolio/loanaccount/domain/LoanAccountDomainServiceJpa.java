@@ -89,6 +89,7 @@ import org.apache.fineract.portfolio.loanaccount.excessrefund.domain.LoanExcessR
 import org.apache.fineract.portfolio.loanaccount.excessrefund.repository.LoanExcessRefundRepository;
 import org.apache.fineract.portfolio.loanaccount.service.LoanAccrualPlatformService;
 import org.apache.fineract.portfolio.loanaccount.service.LoanAssembler;
+import org.apache.fineract.portfolio.loanaccount.service.LoanReplayNoteWriter;
 import org.apache.fineract.portfolio.loanaccount.service.LoanUtilService;
 import org.apache.fineract.portfolio.note.domain.Note;
 import org.apache.fineract.portfolio.note.domain.NoteRepository;
@@ -131,6 +132,7 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
 
     private final LoanExcessRefundRepository loanExcessRefundRepository;
     private final PaymentDetailRepository paymentDetailRepository;
+    private final LoanReplayNoteWriter loanReplayNoteWriter;
 
     @Transactional
     @Override
@@ -283,6 +285,8 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
                 loan.addLoanTransaction(mapEntry.getValue());
                 updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
+            this.loanReplayNoteWriter.record(loan, changedTransactionDetail,
+                    isRecoveryRepayment ? "recovery repayment" : "loan repayment");
         }
 
         // CGLT-658: record any future unaccrued interest cancelled by this settlement as its own audit transaction.
@@ -936,9 +940,14 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
                 loan.getLoanTransactions().add(mapEntry.getValue());
                 updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
+            this.loanReplayNoteWriter.record(loan, changedTransactionDetail, "loan foreclosure");
         }
 
         saveAndFlushLoanWithDataIntegrityViolationChecks(loan);
+        final ChangedTransactionDetail restoredReplay = loan.takeLatestReplayDetail();
+        if (restoredReplay != null && restoredReplay != changedTransactionDetail) {
+            this.loanReplayNoteWriter.record(loan, restoredReplay, "loan foreclosure");
+        }
 
         if (StringUtils.isNotBlank(noteText)) {
             changes.put("note", noteText);

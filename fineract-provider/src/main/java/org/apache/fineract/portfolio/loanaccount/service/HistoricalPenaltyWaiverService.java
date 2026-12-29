@@ -98,6 +98,7 @@ public class HistoricalPenaltyWaiverService {
     private final LoanRepositoryWrapper loanRepositoryWrapper;
     private final LoanRepaymentReminderRepository loanRepaymentReminderRepository;
     private final HistoricalPenaltyWaiverNotificationService notificationService;
+    private final LoanReplayNoteWriter loanReplayNoteWriter;
 
     @Transactional
     public CommandProcessingResult submit(final Long loanId, final Long loanChargeId, final HistoricalPenaltyWaiverRequest request,
@@ -232,6 +233,7 @@ public class HistoricalPenaltyWaiverService {
             recordReversedTransaction(waiver, mapEntry.getKey());
             recordTouchedTransaction(waiver, replacement, LoanHistoricalPenaltyWaiverTxn.ROLE_REPLACEMENT, currency);
         }
+        this.loanReplayNoteWriter.record(loan, changedTransactionDetail, "historical penalty waiver");
 
         this.noteRepository.save(Note.loanTransactionNote(loan, waiveTransaction, waiver.getCorrectionReference() + ": "
                 + waiver.getReason()));

@@ -71,6 +71,14 @@ public class ApplyChargeToOverdueLoansPoster implements Callable<Void> {
             "DMI_RANDOM_USED_ONLY_ONCE" }, justification = "False positive for random object created and used only once")
     public Void call() throws JobExecutionException {
         ThreadLocalContextUtil.init(this.context);
+        try {
+            return applyCharges();
+        } finally {
+            ThreadLocalContextUtil.clearJobTrigger();
+        }
+    }
+
+    private Void applyCharges() throws JobExecutionException {
         Integer maxNumberOfRetries = this.context.getTenantContext().getConnection().getMaxRetriesOnDeadlock();
         Integer maxIntervalBetweenRetries = this.context.getTenantContext().getConnection().getMaxIntervalBetweenRetries();
         int i = 0;
