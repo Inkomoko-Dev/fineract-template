@@ -19,6 +19,7 @@
 package org.apache.fineract.portfolio.loanaccount.domain;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -546,6 +547,84 @@ class LoanEarlySettlementFutureInterestTest {
         assertEquals(edited.getId(), activeCancellations(loan).get(0).getOriginalTransactionId());
     }
 
+    @Test
+    void editingAnEarlierPaymentKeepsTheCancellationWithTheSettlement() {
+        final Loan loan = loanDueForSettlement(PRINCIPAL_FIRST);
+        accrueDailyThrough(loan, SETTLED_ON);
+        repay(loan, SETTLED_ON, SETTLEMENT_AMOUNT, SETTLED_ON);
+        replaceCancellationWithStaleAmount(loan);
+
+        final LoanTransaction edited = adjust(loan, liveRepaymentOn(loan, CURRENT_FROM), "124000.00", CURRENT_FROM);
+
+        assertCancellationBelongsTo(loan, liveRepaymentOn(loan, SETTLED_ON));
+        assertFalse(edited.hasCancelledFutureInterest());
+    }
+
+    @Test
+    void editingAnEarlierPaymentWithoutACancellationRecordDatesItOnTheSettlement() {
+        final Loan loan = shortSettledLikeLoan407050();
+        repay(loan, LocalDate.of(2026, 10, 14), "1000.00", LocalDate.of(2026, 10, 14));
+        for (final LoanTransaction cancellation : activeCancellations(loan)) {
+            cancellation.reverse();
+        }
+
+        adjust(loan, liveRepaymentOn(loan, CURRENT_FROM), "125000.00", CURRENT_FROM);
+
+        assertCancellationBelongsTo(loan, liveRepaymentOn(loan, SETTLED_ON));
+    }
+
+    @Test
+    void undoingALaterPaymentKeepsTheCancellationWithTheSettlement() {
+        final Loan loan = shortSettledLikeLoan407050();
+        final LoanTransaction later = repay(loan, LocalDate.of(2026, 10, 14), "1000.00", LocalDate.of(2026, 10, 14));
+        replaceCancellationWithStaleAmount(loan);
+
+        adjust(loan, later, "0.00", LocalDate.of(2026, 10, 14));
+
+        assertCancellationBelongsTo(loan, liveRepaymentOn(loan, SETTLED_ON));
+    }
+
+    @Test
+    void movingTheSettlementDateMovesTheCancellationWithIt() {
+        final Loan loan = loanDueForSettlement(PRINCIPAL_FIRST);
+        accrueDailyThrough(loan, SETTLED_ON);
+        final LoanTransaction settlement = repay(loan, SETTLED_ON, SETTLEMENT_AMOUNT, SETTLED_ON);
+
+        final LoanTransaction moved = adjust(loan, settlement, SETTLEMENT_AMOUNT, SETTLED_ON.minusDays(2));
+
+        assertEquals(SETTLED_ON.minusDays(2), activeCancellations(loan).get(0).getTransactionDate());
+        assertCancellationBelongsTo(loan, moved);
+    }
+
+    private void replaceCancellationWithStaleAmount(final Loan loan) {
+        final LoanTransaction settlement = liveRepaymentOn(loan, SETTLED_ON);
+        for (final LoanTransaction cancellation : activeCancellations(loan)) {
+            cancellation.reverse();
+        }
+        loan.addLoanTransaction(LoanTransaction.futureInterestCancellation(loan, loan.getOffice(),
+                Money.of(RWF, new BigDecimal("1000.00")), SETTLED_ON, settlement));
+        persist(loan);
+    }
+
+    private LoanTransaction adjust(final Loan loan, final LoanTransaction original, final String amount, final LocalDate date) {
+        businessDate(LocalDate.of(2026, 10, 20));
+        final LoanTransaction edited = LoanTransaction.repayment(loan.getOffice(), Money.of(RWF, new BigDecimal(amount)), null, date,
+                null);
+        attachReplacements(loan, loan.adjustExistingTransaction(edited, stateMachine(), original, new ArrayList<>(), new ArrayList<>(),
+                scheduleGeneratorDTO(), false));
+        loan.reconcileFutureInterestCancellationAfterAdjustment(original);
+        persist(loan);
+        return edited;
+    }
+
+    private void assertCancellationBelongsTo(final Loan loan, final LoanTransaction settlement) {
+        assertEquals(1, activeCancellations(loan).size());
+        final LoanTransaction cancellation = activeCancellations(loan).get(0);
+        assertEquals(settlement.getTransactionDate(), cancellation.getTransactionDate());
+        assertEquals(settlement.getId(), cancellation.getOriginalTransactionId());
+        assertAmount(loan.getTotalInterestCancelled().getAmount().toPlainString(), activeCancellationTotal(loan));
+    }
+
     private Loan shortSettledLikeLoan407050() {
         final Loan loan = loanDueForSettlement(PRINCIPAL_FIRST);
         accrueDailyThrough(loan, SETTLED_ON);
@@ -665,9 +744,8 @@ class LoanEarlySettlementFutureInterestTest {
                 DateUtils.getBusinessLocalDate(), null);
         attachReplacements(loan, loan.adjustExistingTransaction(zeroAdjustment, stateMachine(), transaction, new ArrayList<>(),
                 new ArrayList<>(), scheduleGeneratorDTO(), false));
-        final LoanTransaction latestLive = loan.getLatestLivePayment();
-        reconcile(loan, latestLive == null ? transaction : latestLive,
-                latestLive == null ? transaction.getTransactionDate() : latestLive.getTransactionDate());
+        loan.reconcileFutureInterestCancellationAfterAdjustment(transaction);
+        persist(loan);
     }
 
     private void attachReplacements(final Loan loan, final ChangedTransactionDetail changed) {

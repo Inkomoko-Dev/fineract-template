@@ -178,6 +178,7 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
                      * changedTransactionDetail accordingly
                      **/
                     if (LoanTransaction.transactionAmountsMatch(currency, loanTransaction, newLoanTransaction)) {
+                        loanTransaction.setCancelledFutureInterest(newLoanTransaction.hasCancelledFutureInterest());
                         loanTransaction.updateLoanTransactionToRepaymentScheduleMappings(
                                 newLoanTransaction.getLoanTransactionToRepaymentScheduleMappings());
                         loanTransaction.updateLoanChargesPaid(newLoanTransaction.getLoanChargesPaid());
@@ -369,6 +370,7 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
             transactionAmountUnprocessed = amountToProcess;
         }
         List<LoanTransactionToRepaymentScheduleMapping> transactionMappings = new ArrayList<>();
+        loanTransaction.setCancelledFutureInterest(false);
 
         for (final LoanRepaymentScheduleInstallment currentInstallment : installments) {
             if (transactionAmountUnprocessed.isGreaterThanZero()) {
@@ -390,9 +392,13 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
                             transactionAmountUnprocessed = handleTransactionThatIsOnTimePaymentOfInstallment(currentInstallment,
                                     loanTransaction, transactionAmountUnprocessed, transactionMappings);
                         } else {
+                            final Money cancelledBefore = totalInterestCancelled(installments, currency);
                             transactionAmountUnprocessed = handleTransactionThatIsPaymentInAdvanceOfInstallment(currentInstallment,
                                     installments, loanTransaction, transactionDate, transactionAmountUnprocessed, transactionMappings);
                             cancelUnearnedInterestOfLaterInstallments(currentInstallment, installments, transactionDate, currency);
+                            if (totalInterestCancelled(installments, currency).isGreaterThan(cancelledBefore)) {
+                                loanTransaction.setCancelledFutureInterest(true);
+                            }
                         }
                     } else if (isTransactionALateRepaymentOnInstallment(installmentIndex, installments,
                             loanTransaction.getTransactionDate())) {
@@ -440,6 +446,15 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
             }
         }
         return amountToSettle.isGreaterThanZero() && payment.isGreaterThanOrEqualTo(amountToSettle);
+    }
+
+    private static Money totalInterestCancelled(final List<LoanRepaymentScheduleInstallment> installments,
+            final MonetaryCurrency currency) {
+        Money total = Money.zero(currency);
+        for (final LoanRepaymentScheduleInstallment installment : installments) {
+            total = total.plus(installment.getInterestCancelled(currency));
+        }
+        return total;
     }
 
     private void cancelUnearnedInterestOfLaterInstallments(final LoanRepaymentScheduleInstallment currentInstallment,

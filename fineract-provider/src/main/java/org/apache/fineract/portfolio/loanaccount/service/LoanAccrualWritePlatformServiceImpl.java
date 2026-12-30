@@ -186,7 +186,8 @@ public class LoanAccrualWritePlatformServiceImpl implements LoanAccrualWritePlat
             if (totalAccInterest == null) {
                 totalAccInterest = BigDecimal.ZERO;
             }
-            interestportion = interestportion.subtract(totalAccInterest);
+            // Interest already accrued can exceed today's share, e.g. after part of the period's interest was cancelled.
+            interestportion = interestportion.subtract(totalAccInterest).max(BigDecimal.ZERO);
             amount = amount.add(interestportion);
             totalAccInterest = totalAccInterest.add(interestportion);
             if (interestportion.compareTo(BigDecimal.ZERO) == 0) {
@@ -233,7 +234,11 @@ public class LoanAccrualWritePlatformServiceImpl implements LoanAccrualWritePlat
             totalAccInterest = interestportion;
             if (scheduleAccrualData.getAccruedInterestIncome() != null) {
                 interestportion = interestportion.subtract(scheduleAccrualData.getAccruedInterestIncome());
+                if (interestportion.signum() < 0) {
+                    totalAccInterest = scheduleAccrualData.getAccruedInterestIncome();
+                }
             }
+            interestportion = interestportion.max(BigDecimal.ZERO);
             amount = amount.add(interestportion);
             if (interestportion.compareTo(BigDecimal.ZERO) == 0) {
                 interestportion = null;

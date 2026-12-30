@@ -778,11 +778,6 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
     }
 
-    private static LoanTransaction latestLivePayment(final Loan loan, final LoanTransaction fallback) {
-        final LoanTransaction latest = loan.getLatestLivePayment();
-        return latest == null ? fallback : latest;
-    }
-
     private void saveAndFlushLoanWithDataIntegrityViolationChecks(final Loan loan) {
         try {
             this.loanRepositoryWrapper.saveAndFlush(loan);
@@ -1496,11 +1491,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             }
         }
 
-        final LoanTransaction settlingTransaction = newTransactionDetail.isGreaterThanZero(loan.getPrincpal().getCurrency())
-                ? newTransactionDetail
-                : latestLivePayment(loan, transactionToAdjust);
-        final LoanTransaction futureInterestCancellation = loan.reconcileFutureInterestCancellation(settlingTransaction,
-                settlingTransaction.getTransactionDate());
+        final LoanTransaction futureInterestCancellation = loan.reconcileFutureInterestCancellationAfterAdjustment(transactionToAdjust);
         if (futureInterestCancellation != null) {
             this.loanTransactionRepository.saveAndFlush(futureInterestCancellation);
         }
@@ -1555,7 +1546,8 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
         this.loanAccountDomainService.recalculateAccruals(loan);
         LoanAdjustTransactionBusinessEvent.Data eventData = new LoanAdjustTransactionBusinessEvent.Data(transactionToAdjust);
-        if (newTransactionDetail.isRepaymentType() && newTransactionDetail.isGreaterThanZero(loan.getPrincpal().getCurrency())) {
+        if ((newTransactionDetail.isRepaymentType() || newTransactionDetail.isPayoff())
+                && newTransactionDetail.isGreaterThanZero(loan.getPrincpal().getCurrency())) {
             eventData.setNewTransactionDetail(newTransactionDetail);
         }
         businessEventNotifierService.notifyPostBusinessEvent(new LoanAdjustTransactionBusinessEvent(eventData));
