@@ -8070,6 +8070,30 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom {
         return getLatestLivePayment();
     }
 
+    // After an adjustment has replayed the loan, the cancellation belongs to the payment that cancelled the interest in
+    // that replay, which is often not the payment that was edited. Call once the replacements are back on the loan.
+    public LoanTransaction reconcileFutureInterestCancellationAfterAdjustment(final LoanTransaction adjustedTransaction) {
+        LoanTransaction settlingTransaction = findPaymentThatCancelledFutureInterest();
+        if (settlingTransaction == null) {
+            settlingTransaction = findLiveSettlementOfFutureInterestCancellation();
+        }
+        if (settlingTransaction == null) {
+            settlingTransaction = adjustedTransaction;
+        }
+        return reconcileFutureInterestCancellation(settlingTransaction, settlingTransaction.getTransactionDate());
+    }
+
+    private LoanTransaction findPaymentThatCancelledFutureInterest() {
+        LoanTransaction settlement = null;
+        for (final LoanTransaction transaction : this.loanTransactions) {
+            if (transaction.hasCancelledFutureInterest() && (transaction.isRepaymentType() || transaction.isPayoff())
+                    && (settlement == null || transaction.getTransactionDate().isBefore(settlement.getTransactionDate()))) {
+                settlement = transaction;
+            }
+        }
+        return settlement;
+    }
+
     public LoanTransaction getLatestLivePayment() {
         LoanTransaction latest = null;
         for (final LoanTransaction transaction : this.loanTransactions) {

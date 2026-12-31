@@ -3530,8 +3530,20 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
     public List<LoanOverdueReminderData> findLoanOverdueReminderData(Integer numberOfDaysToDueDate) {
         final LoanOverdueReminderDataMapper mapper = new LoanOverdueReminderDataMapper(sqlGenerator);
         String sql = "select " + mapper.schema(numberOfDaysToDueDate);
-        List<LoanOverdueReminderData> overdueReminderData = this.jdbcTemplate.query(sql, mapper);
-        return overdueReminderData;
+        final OverdueReminderAdvanceCover advanceCover = new OverdueReminderAdvanceCover();
+        final ResultSetExtractor<List<LoanOverdueReminderData>> uncovered = rs -> {
+            final List<LoanOverdueReminderData> reminders = new ArrayList<>();
+            int rowNum = 0;
+            while (rs.next()) {
+                final LoanOverdueReminderData reminder = mapper.mapRow(rs, rowNum++);
+                final BigDecimal paidInAdvance = JdbcSupport.getBigDecimalDefaultToZeroIfNull(rs, "paidInAdvanceLater");
+                if (!advanceCover.covers(reminder.getLoanId(), reminder.getTotalAmountOutStanding(), paidInAdvance)) {
+                    reminders.add(reminder);
+                }
+            }
+            return reminders;
+        };
+        return this.jdbcTemplate.query(sql, uncovered); // NOSONAR
     }
 
     @Override
@@ -3908,7 +3920,11 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
                     " (COALESCE(sch.penalty_charges_amount, 0.0) - (COALESCE(sch.penalty_charges_completed_derived, 0.0) + COALESCE(sch.penalty_charges_waived_derived, 0.0) +COALESCE(sch.penalty_charges_writtenoff_derived, 0.0))))  AS totalAmountOutStanding, ");
 
             sqlBuilder.append(
-                    " mpl.name productName, mc.display_name as clientName, grp.display_name as groupName,aging.total_overdue_derived    as totalOverdueAmount ");
+                    " mpl.name productName, mc.display_name as clientName, grp.display_name as groupName,aging.total_overdue_derived    as totalOverdueAmount, ");
+            // Money applied in advance on later installments; findLoanOverdueReminderData spends it once per loan.
+            sqlBuilder.append(" COALESCE((SELECT SUM(COALESCE(later.total_paid_in_advance_derived, 0))");
+            sqlBuilder.append(" FROM m_loan_repayment_schedule later WHERE later.loan_id = sch.loan_id");
+            sqlBuilder.append(" AND later.installment > sch.installment), 0) as paidInAdvanceLater ");
             sqlBuilder.append(
                     " FROM m_loan_repayment_schedule sch   INNER JOIN m_loan l on sch.loan_id = l.id  LEFT JOIN  m_client mc on l.client_id = mc.id  LEFT JOIN m_loan_arrears_aging aging on l.id = aging.loan_id  ");
             sqlBuilder.append(
@@ -3916,21 +3932,7 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
             sqlBuilder.append(" sch.duedate < ");
             sqlBuilder.append(sqlGenerator.addDate(sqlGenerator.currentBusinessDate(), numberOfDaysToDueDate.toString()));
             sqlBuilder.append(
-                    " and sch.completed_derived = false   and sch.obligations_met_on_date is null   and l.loan_status_id = 300 ");
-            // Skip the reminder when money already applied in advance on a later installment covers this balance.
-            sqlBuilder.append(" and (");
-            sqlBuilder.append(
-                    " (COALESCE(sch.principal_amount, 0.0) - (COALESCE(sch.principal_completed_derived, 0.0) + COALESCE(sch.principal_writtenoff_derived, 0.0))) + ");
-            sqlBuilder.append(
-                    " (COALESCE(sch.interest_amount, 0.0) - (COALESCE(sch.interest_completed_derived, 0.0) + COALESCE(sch.interest_waived_derived, 0.0) + COALESCE(sch.interest_writtenoff_derived, 0.0) + COALESCE(sch.interest_cancelled_derived, 0.0))) + ");
-            sqlBuilder.append(
-                    " (COALESCE(sch.fee_charges_amount, 0.0) - (COALESCE(sch.fee_charges_completed_derived, 0.0) + COALESCE(sch.fee_charges_waived_derived, 0.0) +COALESCE(sch.fee_charges_writtenoff_derived, 0.0))) + ");
-            sqlBuilder.append(
-                    " (COALESCE(sch.penalty_charges_amount, 0.0) - (COALESCE(sch.penalty_charges_completed_derived, 0.0) + COALESCE(sch.penalty_charges_waived_derived, 0.0) +COALESCE(sch.penalty_charges_writtenoff_derived, 0.0)))");
-            sqlBuilder.append(") > COALESCE((SELECT SUM(COALESCE(later.total_paid_in_advance_derived, 0))");
-            sqlBuilder.append(" FROM m_loan_repayment_schedule later WHERE later.loan_id = sch.loan_id");
-            sqlBuilder.append(" AND later.installment > sch.installment), 0)");
-            sqlBuilder.append(" ORDER BY l.id ,sch.duedate,sch.installment ASC ");
+                    " and sch.completed_derived = false   and sch.obligations_met_on_date is null   and l.loan_status_id = 300 ORDER BY l.id ,sch.duedate,sch.installment ASC ");
 
             return sqlBuilder.toString();
         }

@@ -23,18 +23,27 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDate;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.apache.fineract.accounting.journalentry.service.JournalEntryWritePlatformService;
+import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
 import org.apache.fineract.infrastructure.core.data.EnumOptionData;
+import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant;
+import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.infrastructure.core.service.database.DatabaseSpecificSQLGenerator;
 import org.apache.fineract.organisation.monetary.data.CurrencyData;
+import org.apache.fineract.organisation.monetary.domain.MoneyHelper;
 import org.apache.fineract.portfolio.charge.domain.ChargeTimeType;
 import org.apache.fineract.portfolio.common.domain.PeriodFrequencyType;
 import org.apache.fineract.portfolio.loanaccount.data.LoanChargeData;
@@ -139,6 +148,49 @@ class LoanAccrualWritePlatformServiceImplTest {
                 eq(new BigDecimal("100.00")), any(), any(), eq(1L));
         verify(jdbcTemplate).update(org.mockito.ArgumentMatchers.startsWith("UPDATE m_loan  SET accrued_till"), eq(DUE_DATE), eq(1L));
         verify(journalEntryWritePlatformService).createJournalEntriesForLoan(any());
+    }
+
+    @Test
+    void midPeriodAccrualPostsNoNegativeInterestWhenMoreWasAlreadyAccrued() throws Exception {
+        assertOnlyTheFeeIsAccrued(START_DATE.plusDays(6));
+    }
+
+    @Test
+    void dueDateAccrualPostsNoNegativeInterestWhenMoreWasAlreadyAccrued() throws Exception {
+        assertOnlyTheFeeIsAccrued(DUE_DATE);
+    }
+
+    private void assertOnlyTheFeeIsAccrued(final LocalDate tillDate) throws Exception {
+        final Object originalRoundingMode = ReflectionTestUtils.getField(MoneyHelper.class, "roundingMode");
+        ReflectionTestUtils.setField(MoneyHelper.class, "roundingMode", RoundingMode.HALF_EVEN);
+        ThreadLocalContextUtil.setTenant(new FineractPlatformTenant(1L, "default", "Default", "Africa/Kigali", null));
+        ThreadLocalContextUtil.setBusinessDates(new HashMap<>(Map.of(BusinessDateType.BUSINESS_DATE, DUE_DATE)));
+        try {
+            final JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+            final DatabaseSpecificSQLGenerator sqlGenerator = mock(DatabaseSpecificSQLGenerator.class);
+            when(sqlGenerator.lastInsertId()).thenReturn("LAST_INSERT_ID()");
+            when(jdbcTemplate.queryForObject(eq("SELECT LAST_INSERT_ID()"), eq(Long.class))).thenReturn(99L);
+            final BigDecimal fee = new BigDecimal("500.00");
+            final BigDecimal alreadyAccrued = new BigDecimal("200.00");
+            final LoanChargeReadPlatformService charges = mock(LoanChargeReadPlatformService.class);
+            when(charges.retrieveLoanChargesForAccural(1L))
+                    .thenReturn(List.of(new LoanChargeData(1L, 1L, tillDate, SPECIFIED_DUE_DATE, fee, null, null, false)));
+            final LoanAccrualWritePlatformServiceImpl service = new LoanAccrualWritePlatformServiceImpl(jdbcTemplate, null,
+                    mock(JournalEntryWritePlatformService.class), charges, null, null, null, sqlGenerator,
+                    mock(LoanTransactionRepository.class));
+            final LoanScheduleAccrualData accrualData = new LoanScheduleAccrualData(1L, 1L, 1, START_DATE, PeriodFrequencyType.MONTHS, 1,
+                    DUE_DATE, START_DATE, 1L, 1L, new BigDecimal("130.00"), fee, BigDecimal.ZERO, alreadyAccrued, null, null, SSP, null,
+                    null);
+
+            service.addPeriodicAccruals(tillDate, 1L, List.of(accrualData));
+
+            verify(jdbcTemplate).update(startsWith("INSERT INTO m_loan_transaction"), eq(1L), eq(1L),
+                    eq(LoanTransactionType.ACCRUAL.getValue()), eq(tillDate), eq(fee), isNull(), eq(fee), isNull(), any(LocalDate.class));
+            verify(jdbcTemplate).update(startsWith("UPDATE m_loan_repayment_schedule SET accrual_interest_derived"), eq(alreadyAccrued),
+                    eq(fee), any(), eq(1L));
+        } finally {
+            ReflectionTestUtils.setField(MoneyHelper.class, "roundingMode", originalRoundingMode);
+        }
     }
 
     private void updateCharges(final LoanChargeData penaltyCharge, final LoanScheduleAccrualData accrualData) {
