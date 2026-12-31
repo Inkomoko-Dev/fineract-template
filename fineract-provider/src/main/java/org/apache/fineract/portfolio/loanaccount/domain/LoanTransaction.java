@@ -37,6 +37,7 @@ import javax.persistence.JoinColumn;
 import javax.persistence.ManyToOne;
 import javax.persistence.OneToMany;
 import javax.persistence.Table;
+import javax.persistence.Transient;
 import javax.persistence.UniqueConstraint;
 import org.apache.fineract.infrastructure.core.domain.AbstractAuditableWithUTCDateTimeCustom;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
@@ -119,6 +120,12 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
 
     @Column(name = "original_transaction_id")
     private Long originalTxnId;
+
+    @Transient
+    private boolean beingEntered;
+
+    @Transient
+    private boolean replayOfBookedTransaction;
 
     @Column(name = "is_reversal", nullable = false)
     private boolean reversalTransaction;
@@ -292,6 +299,22 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom {
             final LocalDate paymentDate, final String externalId, final Loan loan) {
         return new LoanTransaction(loan, office, LoanTransactionType.DEPOSIT_REDRAW, paymentDetail, amount.getAmount(), paymentDate,
                 externalId);
+    }
+
+    public void markAsBeingEntered() {
+        this.beingEntered = true;
+    }
+
+    public boolean isBeingEntered() {
+        return this.beingEntered;
+    }
+
+    public void markAsReplayOfBookedTransaction() {
+        this.replayOfBookedTransaction = true;
+    }
+
+    public boolean isReplayOfBookedTransaction() {
+        return this.replayOfBookedTransaction;
     }
 
     public static LoanTransaction copyTransactionProperties(final LoanTransaction loanTransaction) {

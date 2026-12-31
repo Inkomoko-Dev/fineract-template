@@ -778,6 +778,11 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
     }
 
+    private static LoanTransaction latestLivePayment(final Loan loan, final LoanTransaction fallback) {
+        final LoanTransaction latest = loan.getLatestLivePayment();
+        return latest == null ? fallback : latest;
+    }
+
     private void saveAndFlushLoanWithDataIntegrityViolationChecks(final Loan loan) {
         try {
             this.loanRepositoryWrapper.saveAndFlush(loan);
@@ -1405,7 +1410,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         checkClientOrGroupActive(loan);
         final LoanTransaction transactionToAdjust = this.loanTransactionRepository.findById(transactionId)
                 .orElseThrow(() -> new LoanTransactionNotFoundException(transactionId));
-        if (transactionToAdjust.isRepaymentType() || transactionToAdjust.isRecoveryRepayment()) {
+        if (transactionToAdjust.isRepaymentType() || transactionToAdjust.isRecoveryRepayment() || transactionToAdjust.isPayoff()) {
             this.loanEventApiJsonValidator.validateRepaymentAdjustment(command.json());
         }
         businessEventNotifierService.notifyPreBusinessEvent(
@@ -1435,8 +1440,10 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
 
         final Money transactionAmountAsMoney = Money.of(loan.getCurrency(), transactionAmount);
         final PaymentDetail paymentDetail = this.paymentDetailWritePlatformService.createPaymentDetail(command, changes);
-        LoanTransaction newTransactionDetail = LoanTransaction.repayment(loan.getOffice(), transactionAmountAsMoney, paymentDetail,
-                transactionDate, txnExternalId);
+        LoanTransaction newTransactionDetail = transactionToAdjust.isPayoff()
+                ? LoanTransaction.repaymentType(LoanTransactionType.PAY_OFF, loan.getOffice(), transactionAmountAsMoney, paymentDetail,
+                        transactionDate, txnExternalId)
+                : LoanTransaction.repayment(loan.getOffice(), transactionAmountAsMoney, paymentDetail, transactionDate, txnExternalId);
         if (transactionToAdjust.isInterestWaiver()) {
             Money unrecognizedIncome = transactionAmountAsMoney.zero();
             Money interestComponent = transactionAmountAsMoney;
@@ -1488,6 +1495,16 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
         }
+
+        final LoanTransaction settlingTransaction = newTransactionDetail.isGreaterThanZero(loan.getPrincpal().getCurrency())
+                ? newTransactionDetail
+                : latestLivePayment(loan, transactionToAdjust);
+        final LoanTransaction futureInterestCancellation = loan.reconcileFutureInterestCancellation(settlingTransaction,
+                settlingTransaction.getTransactionDate());
+        if (futureInterestCancellation != null) {
+            this.loanTransactionRepository.saveAndFlush(futureInterestCancellation);
+        }
+        saveAndFlushLoanWithDataIntegrityViolationChecks(loan);
 
         // CGLT-649: symmetric counterpart to the makeLoanRepayment redraw sweep. If reversing/adjusting this
         // repayment has left the loan owing money again (outstanding > 0) while a deposit-redraw is still live,
@@ -1769,6 +1786,8 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
         }
+        loan.resyncFutureInterestCancellation();
+        saveAndFlushLoanWithDataIntegrityViolationChecks(loan);
 
         final String noteText = command.stringValueOfParameterNamed("note");
         if (StringUtils.isNotBlank(noteText)) {
@@ -2506,6 +2525,8 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 this.accountTransfersWritePlatformService.updateLoanTransaction(mapEntry.getKey(), mapEntry.getValue());
             }
         }
+        loan.resyncFutureInterestCancellation();
+        saveAndFlushLoanWithDataIntegrityViolationChecks(loan);
         postJournalEntries(loan, existingTransactionIds, existingReversedTransactionIds);
         this.loanAccountDomainService.recalculateAccruals(loan);
     }

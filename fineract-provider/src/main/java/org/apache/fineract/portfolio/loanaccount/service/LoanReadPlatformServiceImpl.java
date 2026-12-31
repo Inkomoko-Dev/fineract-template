@@ -2687,7 +2687,8 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
                 " where (recaldet.is_compounding_to_be_posted_as_transaction is null or recaldet.is_compounding_to_be_posted_as_transaction = false) ")
                 .append(" and (((ls.fee_charges_amount <> COALESCE(ls.accrual_fee_charges_derived, 0))")
                 .append(" or ( ls.penalty_charges_amount <> COALESCE(ls.accrual_penalty_charges_derived, 0))")
-                .append(" or ( ls.interest_amount <> COALESCE(ls.accrual_interest_derived, 0)))")
+                .append(" or ((ls.interest_amount - COALESCE(ls.interest_cancelled_derived, 0) - COALESCE(ls.interest_waived_derived, 0)")
+                .append(" - COALESCE(ls.interest_writtenoff_derived, 0)) <> COALESCE(ls.accrual_interest_derived, 0)))")
                 .append(" and loan.loan_status_id=:active and mpl.accounting_type=:type and loan.is_npa=false and ls.duedate <= :currentDate) ");
         if (organisationStartDate != null) {
             sqlBuilder.append(" and ls.duedate > :organisationStartDate ");
@@ -2712,7 +2713,8 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
                 " where  (recaldet.is_compounding_to_be_posted_as_transaction is null or recaldet.is_compounding_to_be_posted_as_transaction = false) ")
                 .append(" and (((ls.fee_charges_amount <> COALESCE(ls.accrual_fee_charges_derived, 0))")
                 .append(" or (ls.penalty_charges_amount <> COALESCE(ls.accrual_penalty_charges_derived, 0))")
-                .append(" or (ls.interest_amount <> COALESCE(ls.accrual_interest_derived, 0)))")
+                .append(" or ((ls.interest_amount - COALESCE(ls.interest_cancelled_derived, 0) - COALESCE(ls.interest_waived_derived, 0)")
+                .append(" - COALESCE(ls.interest_writtenoff_derived, 0)) <> COALESCE(ls.accrual_interest_derived, 0)))")
                 .append(" and loan.loan_status_id=:active and mpl.accounting_type=:type and (loan.closedon_date <= :tillDate or loan.closedon_date is null)")
                 .append(" and loan.is_npa=false and (ls.duedate <= :tillDate or (ls.duedate > :tillDate and ls.fromdate < :tillDate))) ");
         Map<String, Object> paramMap = new HashMap<>(4);
@@ -2728,6 +2730,17 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
         return this.namedParameterJdbcTemplate.query(sqlBuilder.toString(), paramMap, mapper);
     }
 
+    private static BigDecimal interestIncomeNetOfCancelledAndWrittenOff(final java.sql.ResultSet rs) throws SQLException {
+        final BigDecimal interest = JdbcSupport.getBigDecimalDefaultToZeroIfNull(rs, "interest");
+        final BigDecimal cancelled = JdbcSupport.getBigDecimalDefaultToZeroIfNull(rs, "interestCancelled");
+        final BigDecimal writtenOff = JdbcSupport.getBigDecimalDefaultToZeroIfNull(rs, "interestWrittenOff");
+        final BigDecimal net = interest.subtract(cancelled).subtract(writtenOff);
+        if (net.compareTo(BigDecimal.ZERO) <= 0) {
+            return null;
+        }
+        return net;
+    }
+
     private static final class LoanSchedulePeriodicAccrualMapper implements RowMapper<LoanScheduleAccrualData> {
 
         public String schema() {
@@ -2738,6 +2751,7 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
                     .append("ls.installment as installmentNumber, ")
                     .append("ls.duedate as duedate,ls.fromdate as fromdate ,ls.id as scheduleId,loan.product_id as productId,")
                     .append("ls.interest_amount as interest, ls.interest_waived_derived as interestWaived,")
+                    .append("ls.interest_cancelled_derived as interestCancelled, ls.interest_writtenoff_derived as interestWrittenOff,")
                     .append("ls.penalty_charges_amount as penalty, ").append("ls.fee_charges_amount as charges, ")
                     .append("ls.accrual_interest_derived as accinterest,ls.accrual_fee_charges_derived as accfeecharege,ls.accrual_penalty_charges_derived as accpenalty,")
                     .append(" loan.currency_code as currencyCode,loan.currency_digits as currencyDigits,loan.currency_multiplesof as inMultiplesOf,")
@@ -2766,7 +2780,7 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
             final LocalDate fromDate = JdbcSupport.getLocalDate(rs, "fromdate");
             final Long repaymentScheduleId = rs.getLong("scheduleId");
             final Long loanProductId = rs.getLong("productId");
-            final BigDecimal interestIncome = JdbcSupport.getBigDecimalDefaultToNullIfZero(rs, "interest");
+            final BigDecimal interestIncome = interestIncomeNetOfCancelledAndWrittenOff(rs);
             final BigDecimal feeIncome = JdbcSupport.getBigDecimalDefaultToNullIfZero(rs, "charges");
             final BigDecimal penaltyIncome = JdbcSupport.getBigDecimalDefaultToNullIfZero(rs, "penalty");
             final BigDecimal interestIncomeWaived = JdbcSupport.getBigDecimalDefaultToNullIfZero(rs, "interestWaived");
@@ -2798,6 +2812,7 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
                     .append("ls.duedate as duedate,ls.fromdate as fromdate,ls.id as scheduleId,loan.product_id as productId,")
                     .append("ls.installment as installmentNumber, ")
                     .append("ls.interest_amount as interest, ls.interest_waived_derived as interestWaived,")
+                    .append("ls.interest_cancelled_derived as interestCancelled, ls.interest_writtenoff_derived as interestWrittenOff,")
                     .append("ls.penalty_charges_amount as penalty, ").append("ls.fee_charges_amount as charges, ")
                     .append("ls.accrual_interest_derived as accinterest,ls.accrual_fee_charges_derived as accfeecharege,ls.accrual_penalty_charges_derived as accpenalty,")
                     .append(" loan.currency_code as currencyCode,loan.currency_digits as currencyDigits,loan.currency_multiplesof as inMultiplesOf,")
@@ -2820,7 +2835,7 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
             final LocalDate fromdate = JdbcSupport.getLocalDate(rs, "fromdate");
             final Long repaymentScheduleId = rs.getLong("scheduleId");
             final Long loanProductId = rs.getLong("productId");
-            final BigDecimal interestIncome = JdbcSupport.getBigDecimalDefaultToNullIfZero(rs, "interest");
+            final BigDecimal interestIncome = interestIncomeNetOfCancelledAndWrittenOff(rs);
             final BigDecimal feeIncome = JdbcSupport.getBigDecimalDefaultToNullIfZero(rs, "charges");
             final BigDecimal penaltyIncome = JdbcSupport.getBigDecimalDefaultToNullIfZero(rs, "penalty");
             final BigDecimal interestIncomeWaived = JdbcSupport.getBigDecimalDefaultToNullIfZero(rs, "interestWaived");
@@ -3400,7 +3415,8 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
                     + " coalesce(ls.principal_amount, 0) - coalesce(ls.principal_writtenoff_derived, 0)"
                     + " - coalesce(ls.principal_completed_derived, 0) as principalDue,"
                     + " coalesce(ls.interest_amount, 0) - coalesce(ls.interest_completed_derived, 0)"
-                    + " - coalesce(ls.interest_waived_derived, 0) - coalesce(ls.interest_writtenoff_derived, 0) as interestDue,"
+                    + " - coalesce(ls.interest_waived_derived, 0) - coalesce(ls.interest_writtenoff_derived, 0)"
+                    + " - coalesce(ls.interest_cancelled_derived, 0) as interestDue,"
                     + " coalesce(ls.fee_charges_amount, 0) - coalesce(ls.fee_charges_completed_derived, 0)"
                     + " - coalesce(ls.fee_charges_writtenoff_derived, 0) - coalesce(ls.fee_charges_waived_derived, 0) as feeDue,"
                     + " coalesce(ls.penalty_charges_amount, 0) - coalesce(ls.penalty_charges_completed_derived, 0)"
@@ -3560,10 +3576,10 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
     }
 
     @Override
-    public LoanTransactionData retrieveLoanPayoffTemplate(Long loanId) {
+    public LoanTransactionData retrieveLoanPayoffTemplate(final Long loanId, final LocalDate requestedPayoffDate) {
         // Use the prepayment calculation to ensure only accrued interest is included
         // This prevents overcharging clients with future/unearned interest on loan payoff
-        final LocalDate payoffDate = DateUtils.getBusinessLocalDate();
+        final LocalDate payoffDate = requestedPayoffDate == null ? DateUtils.getBusinessLocalDate() : requestedPayoffDate;
         final LoanTransactionData loanTransactionData = this.retrieveLoanPrePaymentTemplate(LoanTransactionType.PAY_OFF, loanId,
                 payoffDate);
 
@@ -3900,7 +3916,21 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService {
             sqlBuilder.append(" sch.duedate < ");
             sqlBuilder.append(sqlGenerator.addDate(sqlGenerator.currentBusinessDate(), numberOfDaysToDueDate.toString()));
             sqlBuilder.append(
-                    " and sch.completed_derived = false   and sch.obligations_met_on_date is null   and l.loan_status_id = 300 ORDER BY l.id ,sch.duedate,sch.installment ASC ");
+                    " and sch.completed_derived = false   and sch.obligations_met_on_date is null   and l.loan_status_id = 300 ");
+            // Skip the reminder when money already applied in advance on a later installment covers this balance.
+            sqlBuilder.append(" and (");
+            sqlBuilder.append(
+                    " (COALESCE(sch.principal_amount, 0.0) - (COALESCE(sch.principal_completed_derived, 0.0) + COALESCE(sch.principal_writtenoff_derived, 0.0))) + ");
+            sqlBuilder.append(
+                    " (COALESCE(sch.interest_amount, 0.0) - (COALESCE(sch.interest_completed_derived, 0.0) + COALESCE(sch.interest_waived_derived, 0.0) + COALESCE(sch.interest_writtenoff_derived, 0.0) + COALESCE(sch.interest_cancelled_derived, 0.0))) + ");
+            sqlBuilder.append(
+                    " (COALESCE(sch.fee_charges_amount, 0.0) - (COALESCE(sch.fee_charges_completed_derived, 0.0) + COALESCE(sch.fee_charges_waived_derived, 0.0) +COALESCE(sch.fee_charges_writtenoff_derived, 0.0))) + ");
+            sqlBuilder.append(
+                    " (COALESCE(sch.penalty_charges_amount, 0.0) - (COALESCE(sch.penalty_charges_completed_derived, 0.0) + COALESCE(sch.penalty_charges_waived_derived, 0.0) +COALESCE(sch.penalty_charges_writtenoff_derived, 0.0)))");
+            sqlBuilder.append(") > COALESCE((SELECT SUM(COALESCE(later.total_paid_in_advance_derived, 0))");
+            sqlBuilder.append(" FROM m_loan_repayment_schedule later WHERE later.loan_id = sch.loan_id");
+            sqlBuilder.append(" AND later.installment > sch.installment), 0)");
+            sqlBuilder.append(" ORDER BY l.id ,sch.duedate,sch.installment ASC ");
 
             return sqlBuilder.toString();
         }

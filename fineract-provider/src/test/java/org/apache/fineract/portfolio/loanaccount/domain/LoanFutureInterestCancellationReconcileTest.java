@@ -88,7 +88,7 @@ class LoanFutureInterestCancellationReconcileTest {
 
         loan.reprocessTransactions();
 
-        final LoanTransaction cancellation = activeFutureInterestCancellation(loan);
+        final LoanTransaction cancellation = loan.reconcileFutureInterestCancellation(payoff, DISBURSEMENT_DATE);
 
         assertNotNull(cancellation);
         assertEquals(LoanTransactionType.FUTURE_INTEREST_CANCELLATION, cancellation.getTypeOf());
@@ -116,7 +116,7 @@ class LoanFutureInterestCancellationReconcileTest {
         final Loan loan = loan(disbursement(1L, "500000.00"), payoff(2L, "500000.00"));
         loan.reprocessTransactions();
 
-        assertNotNull(activeFutureInterestCancellation(loan));
+        assertNotNull(loan.reconcileFutureInterestCancellation(byId(loan, 2L), DISBURSEMENT_DATE));
         assertNull(loan.reconcileFutureInterestCancellation(byId(loan, 2L), DISBURSEMENT_DATE));
     }
 
@@ -126,7 +126,7 @@ class LoanFutureInterestCancellationReconcileTest {
         final LoanTransaction payoff = payoff(2L, "500000.00");
         final Loan loan = loan(disbursement, payoff);
         loan.reprocessTransactions();
-        final LoanTransaction cancellation = activeFutureInterestCancellation(loan);
+        final LoanTransaction cancellation = loan.reconcileFutureInterestCancellation(payoff, DISBURSEMENT_DATE);
         assertNotNull(cancellation);
 
         payoff.reverse();
@@ -142,7 +142,7 @@ class LoanFutureInterestCancellationReconcileTest {
         final LoanTransaction payoff = payoff(2L, "500000.00");
         final Loan loan = loan(disbursement, payoff);
         loan.reprocessTransactions();
-        final LoanTransaction cancellation = activeFutureInterestCancellation(loan);
+        final LoanTransaction cancellation = loan.reconcileFutureInterestCancellation(payoff, DISBURSEMENT_DATE);
         assertNotNull(cancellation);
 
         payoff.reverse();
@@ -155,7 +155,8 @@ class LoanFutureInterestCancellationReconcileTest {
         loan.addLoanTransaction(repostedPayoff);
         loan.reprocessTransactions();
 
-        final LoanTransaction recreated = activeFutureInterestCancellation(loan);
+        // As makeRepayment does after saving the reposted payment.
+        final LoanTransaction recreated = loan.reconcileFutureInterestCancellation(repostedPayoff, DISBURSEMENT_DATE);
         assertNotNull(recreated);
         assertTrue(cancellation.isReversed());
         assertEquals(LoanTransactionType.FUTURE_INTEREST_CANCELLATION, recreated.getTypeOf());
@@ -196,16 +197,6 @@ class LoanFutureInterestCancellationReconcileTest {
                 new BigDecimal("500000.00"), new BigDecimal("50000.00"), BigDecimal.ZERO, BigDecimal.ZERO, false, null)));
     }
 
-    private LoanTransaction activeFutureInterestCancellation(final Loan loan) {
-        LoanTransaction active = null;
-        for (final LoanTransaction transaction : loan.getLoanTransactions()) {
-            if (transaction.isFutureInterestCancellation()) {
-                active = transaction;
-            }
-        }
-        return active;
-    }
-
     @SuppressWarnings("unchecked")
     private LoanTransaction byId(final Loan loan, final long id) {
         for (final LoanTransaction transaction : (List<LoanTransaction>) ReflectionTestUtils.getField(loan, "loanTransactions")) {
@@ -222,8 +213,7 @@ class LoanFutureInterestCancellationReconcileTest {
     }
 
     private LoanTransaction payoff(final Long id, final String amount) {
-        // An early full repayment; the advance handler settles principal and cancels the unearned interest. (A live
-        // PAY_OFF is allocated directly in makeRepayment, not via the reprocess loop which filters on isRepaymentType.)
+        // An early full repayment; the advance handler settles principal and cancels the unearned interest.
         return transaction(id,
                 LoanTransaction.repayment(mock(Office.class), Money.of(KES, new BigDecimal(amount)), null, DISBURSEMENT_DATE, null));
     }

@@ -50,6 +50,17 @@ public interface LoanTransactionRepository extends JpaRepository<LoanTransaction
     boolean existsActiveCorrectedRecoveryTransaction(@Param("originalTransactionId") Long originalTransactionId);
 
     @Query("""
+            select tx
+            from LoanTransaction tx
+            where tx.loan.id = :loanId
+                and tx.typeOf = :#{#type.value}
+                and tx.reversed = false
+                and (tx.originalTxnId = :replacedTransactionId or (tx.originalTxnId is null and tx.dateOf = :transactionDate))
+            """)
+    List<LoanTransaction> findActiveLinkedToReplacedTransaction(@Param("loanId") Long loanId, @Param("type") LoanTransactionType type,
+            @Param("replacedTransactionId") Long replacedTransactionId, @Param("transactionDate") LocalDate transactionDate);
+
+    @Query("""
             select case when count(tx) > 0 then true else false end
             from LoanTransaction tx
             where tx.loan.id = :loanId
